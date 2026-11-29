@@ -46,9 +46,9 @@ impl StateLock {
     pub(crate) fn revision(&self) -> Option<u64> {
         self.0.lock().ok().map(|slot| slot.revision)
     }
-    /// Nonblocking lock for deterministic projection ownership tests.
+    /// Nonblocking lock for deterministic mount concurrency tests.
     #[cfg(test)]
-    pub(super) fn try_lock(&self) -> Option<StateGuard<'_>> {
+    pub(in crate::mount) fn try_lock(&self) -> Option<StateGuard<'_>> {
         self.0.try_lock().ok().map(StateGuard)
     }
     /// Locks the namespace; a poisoned lock still yields a guard (in the error).
@@ -79,8 +79,8 @@ impl std::ops::DerefMut for StateGuard<'_> {
 }
 
 impl StateGuard<'_> {
-    /// Mutation token for revalidating an off-lock prepared copy.
-    pub(super) fn revision(&self) -> u64 {
+    /// Mutation token for revalidating prepared work or a recovery checkpoint.
+    pub(in crate::mount) fn revision(&self) -> u64 {
         self.0.revision
     }
     /// Cached committed-file projection, if any (validity is checked by the

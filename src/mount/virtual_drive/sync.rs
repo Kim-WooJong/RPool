@@ -85,18 +85,21 @@ impl VirtualDrive {
         self.publish_and_clean()?;
         Ok(report)
     }
-    /// Publishes committed metadata and removes committed spool images; one
-    /// caller at a time (the uploader, the publisher thread, `sync`).
-    pub(crate) fn publish_and_clean(&self) -> Result<()> {
+    /// Serializes remote metadata publication, not local disk reclamation.
+    pub(crate) fn publish_committed(&self) -> Result<()> {
         let _publishing = self
             .publish_gate
             .lock()
             .map_err(|_| anyhow!("publish lock poisoned"))?;
-        let publication = if self.pool_sync_roots.is_empty() {
+        if self.pool_sync_roots.is_empty() {
             Ok(())
         } else {
             self.publish_pool()
-        };
+        }
+    }
+    /// One-shot sync completes both phases before returning.
+    fn publish_and_clean(&self) -> Result<()> {
+        let publication = self.publish_committed();
         // Cleanup independently checks that each file event was published.
         // A folder-only publication failure must not retain safe-to-remove
         // committed file spool images indefinitely.

@@ -21,6 +21,8 @@ const CAPACITY_INTERVAL_MAX: Duration = Duration::from_secs(60);
 const KEEPALIVE_CHECK: Duration = Duration::from_secs(3600);
 /// How often waiting drive history requests (`rpool drive …`) are picked up.
 const HISTORY_REQUESTS: Duration = Duration::from_secs(2);
+/// Retry local reclamation independently of the network and history cleanup.
+const SPOOL_RECLAIM_INTERVAL: Duration = Duration::from_secs(15);
 /// Automatic drive cleanup (`drive_history::cleanup`): daily, the first pass
 /// a while after the mount starts (not during the start-up sync).
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
@@ -136,6 +138,8 @@ pub(super) struct Maintenance {
     keepalive: Periodic,
     /// Drive history requests of other processes (`drive_history::request`).
     history: Periodic,
+    /// Local cleanup of published, unused spool images.
+    reclaim_spool: Periodic,
     /// Daily drive cleanup pass (`drive_history::cleanup::auto`).
     cleanup: Periodic,
 }
@@ -158,6 +162,7 @@ impl Maintenance {
             compaction: Periodic::delayed(Duration::from_secs(minutes.saturating_mul(60))),
             keepalive: Periodic::new(KEEPALIVE_CHECK),
             history: Periodic::new(HISTORY_REQUESTS),
+            reclaim_spool: Periodic::new(SPOOL_RECLAIM_INTERVAL),
             cleanup: Periodic::first_after(CLEANUP_FIRST, CLEANUP_INTERVAL),
         }
     }
@@ -168,6 +173,10 @@ impl Maintenance {
         report: &Arc<dyn Fn() + Send + Sync>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<()> {
+        self.reclaim_spool.poll(|| {
+            let (drive, cancelled) = (drive.clone(), cancelled.clone());
+            std::thread::spawn(move || reclaim_spool(&drive, &cancelled))
+        })?;
         self.capacity.poll(|| {
             let (report, cancelled) = (report.clone(), cancelled.clone());
             // Quota is optional for reads and must never block the control loop.
@@ -311,12 +320,50 @@ impl Maintenance {
         let keepalive = self.keepalive.join();
         let history = self.history.join();
         let cleanup = self.cleanup.join();
+        let reclaim = self.reclaim_spool.join();
         sync.and(capacity)
             .and(compaction)
             .and(keepalive)
             .and(history)
             .and(cleanup)
+            .and(reclaim)
     }
+}
+
+/// Run on startup and periodically, without waiting for remote publication.
+fn reclaim_spool(drive: &VirtualDrive, cancelled: &AtomicBool) {
+    match drive.reclaim_committed_spool(cancelled) {
+        Ok(0) => {}
+        Ok(bytes) => println!("Reclaimed committed local spool: {bytes} bytes"),
+        Err(error) => eprintln!("Committed spool cleanup pending: {error:#}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mounted_reclaim_runs_while_remote_publication_is_locked() {
+    use super::spool::tests::{commit, write};
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Arc::new(super::virtual_drive::fixture(dir.path()));
+    let uploaded = write(&drive, b"uploaded");
+    commit(&drive, &uploaded);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut maintenance = Maintenance::new(Duration::from_secs(30));
+    let publishing = drive.publish_gate.lock().unwrap();
+    let report: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    maintenance.poll(&drive, &report, &cancelled).unwrap();
+    let job = maintenance.reclaim_spool.job.take().expect("startup reclaim");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(job.join().is_ok());
+    });
+    let reclaimed_before_publication = rx.recv_timeout(Duration::from_secs(5));
+    cancelled.store(true, Ordering::Release);
+    drop(publishing);
+    waiter.join().unwrap();
+    maintenance.join(&drive).unwrap();
+    assert_eq!(reclaimed_before_publication, Ok(true));
+    assert!(!drive.spool_path(&uploaded).exists());
 }
 
 /// One automatic drive cleanup pass; never fails the mount (errors and

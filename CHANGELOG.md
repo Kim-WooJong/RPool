@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 2.23.1 — 2026-11-29
+
+- Reclaim completed local write-spool images on mount startup and in the
+  background instead of waiting for the remote metadata publisher. Reclaim
+  only verifies and removes the local temporary copy after upload and
+  publication; it leaves pending, partial, unverified, or in-use files alone.
+- A locked image no longer prevents other eligible images from being reclaimed.
+  The mount retries locked images and leaves the separate shard/read cache
+  alone. No new settings or on-disk format changes.
+- Native CI checks mounted WinFsp upload, automatic spool reclamation and
+  readback using disposable local crypt remotes. This is not live-pool or
+  macFUSE kernel qualification.
+
 ## 2.23.0 — 2026-11-26
 
 ### Migration safety repairs

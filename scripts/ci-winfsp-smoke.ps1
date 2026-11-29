@@ -65,6 +65,17 @@ function WaitSynced($m,[int]$ExpectedCount){
  }
  throw 'Fixture cloud namespace did not finish synchronizing'
 }
+function WaitSpoolReclaimed($m){
+ $spool=Join-Path $m.Workspace 'spool'
+ $end=[DateTime]::UtcNow.AddSeconds(90)
+ while([DateTime]::UtcNow -lt $end){
+  if($m.Process.HasExited){throw 'Mount exited before automatic spool reclaim'}
+  $images=@([IO.Directory]::GetDirectories($spool) | Where-Object { [IO.File]::Exists((Join-Path $_ 'content')) })
+  if($images.Count -eq 0){return}
+  Start-Sleep -Milliseconds 500
+ }
+ throw 'Published fixture images stayed in the local write spool'
+}
 try{
  $m=StartSmokeMount 'first'
  [byte[]]$big=New-Object byte[] (3*1024*1024+37);[Random]::new(42).NextBytes($big)
@@ -74,14 +85,17 @@ try{
  $f=[IO.File]::Open('R:\big.bin',[IO.FileMode]::Open,[IO.FileAccess]::Write);try{$f.SetLength(1048579);$f.Flush($true)}finally{$f.Dispose()}
  [byte[]]$trim=$big[0..1048578];AssertBytes 'R:\big.bin' $trim;AssertBytes 'R:\renamed.txt' $small;AssertBytes 'R:\empty.bin' ([byte[]]@())
  WaitSynced $m 3
+ WaitSpoolReclaimed $m
+ AssertBytes 'R:\big.bin' $trim;AssertBytes 'R:\renamed.txt' $small;AssertBytes 'R:\empty.bin' ([byte[]]@())
  foreach($i in 1..3){$objects=@(Get-ChildItem (Join-Path $root ('data'+$i)) -Recurse -File);if(-not $objects.Count){throw 'Fixture replica has no encrypted objects'};if(@($objects|Where-Object {$_.Name -in @('big.bin','renamed.txt','empty.bin')}).Count){throw 'Plaintext fixture names found in crypt backend'}}
  StopSmokeMount $m
+ if($m.Output.Result -notmatch '(?m)^Reclaimed committed local spool: [1-9][0-9]* bytes\r?$'){throw 'No automatic spool reclamation was logged'}
  $m=StartSmokeMount 'fresh-peer'
  AssertBytes 'R:\big.bin' $trim;AssertBytes 'R:\renamed.txt' $small;AssertBytes 'R:\empty.bin' ([byte[]]@())
  if([IO.File]::Exists('R:\small.txt') -or [IO.File]::Exists('R:\remove.txt')){throw 'Deleted or renamed source returned'}
  [IO.File]::Delete('R:\big.bin');[IO.File]::Delete('R:\renamed.txt');[IO.File]::Delete('R:\empty.bin')
  WaitSynced $m 0;StopSmokeMount $m
- Write-Output 'WINFSP_LOCAL_IO_OK: create/read/truncate/rename/delete/empty/fresh-peer/normal-stop'
+ Write-Output 'WINFSP_LOCAL_IO_OK: create/read/truncate/rename/delete/empty/auto-spool-reclaim/fresh-peer/normal-stop'
 }finally{
  foreach($m in $mounts){if(-not $m.Process.HasExited){try{[IO.File]::WriteAllText($m.Stop,'fixture cleanup');if(-not $m.Process.WaitForExit(15000)){$m.Process.Kill($true);$m.Process.WaitForExit()}}catch{Write-Warning 'Owned fixture cleanup failed'}}}
  foreach($m in $mounts){foreach($pair in @(@('stdout',$m.Output),@('stderr',$m.Error))){if($pair[1].IsCompletedSuccessfully){$text=$pair[1].Result;[IO.File]::WriteAllText((Join-Path $root ($m.Phase+'-'+$pair[0]+'.log')),$text);if($text.Length){Write-Host ($m.Phase+' '+$pair[0]+': '+$text.Substring([Math]::Max(0,$text.Length-4000)))}}}}

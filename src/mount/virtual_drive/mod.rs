@@ -185,8 +185,10 @@ pub(crate) struct VirtualDrive {
     pub upload: UploadControl,
     /// Wakes the mount's metadata publisher after a commit (`publisher`).
     pub publish: UploadControl,
-    /// Serializes metadata publication and committed-spool cleanup.
+    /// Serializes remote metadata publication.
     pub publish_gate: Mutex<()>,
+    /// Serializes reclamation and remembers the revision already checkpointed.
+    pub reclaim_gate: Mutex<Option<u64>>,
     /// Set while the mount's publisher thread runs: upload passes then only
     /// wake it instead of publishing inline (new uploads never wait for it).
     pub publisher_running: std::sync::atomic::AtomicBool,
@@ -232,6 +234,7 @@ fn fixture_with(root: &Path, state: Namespace) -> VirtualDrive {
         upload: UploadControl::default(),
         publish: UploadControl::default(),
         publish_gate: Mutex::new(()),
+        reclaim_gate: Mutex::new(None),
         publisher_running: std::sync::atomic::AtomicBool::new(false),
         _lock: File::create(root.join("virtual.lock")).unwrap(),
     }

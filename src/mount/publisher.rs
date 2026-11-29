@@ -1,8 +1,8 @@
 //! The mounted drive's metadata publisher: publishes committed namespace
-//! events to the pool's replicas and cleans committed spool images in the
-//! background, woken after each upload commit. Uploads no longer wait for
-//! it: before, every upload pass published inline, and new files could not
-//! start until all accounts (Dropbox one write at a time) took the records.
+//! events to the pool's replicas in the background, woken after each upload
+//! commit. An independent task reclaims committed spool images. Uploads no
+//! longer wait for publication: previously a new file could not start until
+//! all accounts (Dropbox one write at a time) took the records.
 
 use super::virtual_drive::VirtualDrive;
 use crate::prelude::*;
@@ -24,14 +24,14 @@ pub(super) fn spawn(
     })
 }
 
-/// Publisher loop: publish and clean, then wait for the next commit or
+/// Publisher loop: publish, then wait for the next commit or
 /// `interval` (at most 10 s after a failure); logs only changed errors.
 fn run(drive: &VirtualDrive, cancelled: &AtomicBool, interval: Duration) {
     let mut last_error: Option<String> = None;
     while !cancelled.load(Ordering::Acquire) {
         let seen = drive.publish.generation();
         let result = crate::mount::adoption_fence::check_publish(drive)
-            .and_then(|()| drive.publish_and_clean());
+            .and_then(|()| drive.publish_committed());
         match result {
             Ok(()) => {
                 if last_error.take().is_some() {

@@ -5,6 +5,7 @@ use crate::prelude::*;
 
 mod identity;
 mod meter;
+mod reclaim;
 pub(crate) use meter::SpoolMeter;
 
 /// Local write spool budget refusal. Existing writes are retained.
@@ -38,80 +39,6 @@ pub(super) fn real_tree(path: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-impl VirtualDrive {
-    /// A checkpoint and publication are prerequisites. A revision lease covers
-    /// DAV handles, read tasks, pinned views and in-progress rename/hydration.
-    pub(crate) fn cleanup_committed_spool(&self) -> Result<u64> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow!("namespace lock poisoned"))?;
-        // Advance the previous recovery checkpoint to the same committed roots
-        // before deleting anything. A failed checkpoint means no cleanup.
-        state.save(&self.root)?;
-        let mut leases = self.local_leases.lock().unwrap();
-        let spool = self.root.join("spool");
-        let mut removed = 0u64;
-        for entry in fs::read_dir(&spool)? {
-            let entry = entry?;
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if id.len() != 64
-                || !id.bytes().all(|c| c.is_ascii_hexdigit())
-                || state.pending.iter().any(|i| i.id == id)
-                || leases.get(&id).is_some_and(|l| l.strong_count() > 0)
-            {
-                continue;
-            }
-            let Some(event_id) = state.committed_intents.get(&id) else {
-                continue;
-            };
-            if !self.pool_sync_roots.is_empty() && !state.published.contains(event_id) {
-                continue;
-            }
-            // Metadata-only delete/MOVE intents create empty directories too.
-            // Only a proven committed identity can authorize their removal.
-            if real_tree(&entry.path()).is_err() {
-                continue;
-            }
-            if fs::read_dir(entry.path())?.next().is_none() {
-                fs::remove_dir(entry.path())?;
-                continue;
-            }
-            let Some(content) = state.events.get(event_id).and_then(|e| e.content.as_ref()) else {
-                continue;
-            };
-            // Unknown, incomplete, or corrupt data remains recoverable, never garbage.
-            let Ok(intent) = crate::utils::read_json::<Intent>(&entry.path().join("intent.json"))
-            else {
-                continue;
-            };
-            if intent.id != id
-                || intent.spool.as_deref() != Some(id.as_str())
-                || intent.size != content.size
-                || intent.hash != content.hash
-            {
-                continue;
-            }
-            let source = entry.path().join("content");
-            if !fs::metadata(&source).is_ok_and(|m| m.len() == intent.size)
-                || !crate::utils::hash_file_range(&source, 0, intent.size)
-                    .is_ok_and(|h| h == intent.hash)
-            {
-                continue;
-            }
-            fs::remove_dir_all(entry.path())?;
-            removed = removed.saturating_add(intent.size);
-        }
-        leases.retain(|_, lease| lease.strong_count() > 0);
-        if removed > 0 {
-            self.spool_writes.lock().unwrap().invalidate();
-        }
-        #[cfg(unix)]
-        File::open(spool)?.sync_all()?;
-        Ok(removed)
-    }
 }
 
 impl VirtualDrive {
@@ -247,10 +174,10 @@ impl VirtualDrive {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{shared_model::Content, virtual_drive::fixture};
     use super::*;
-    fn write(d: &VirtualDrive, bytes: &[u8]) -> Intent {
+    pub(in crate::mount) fn write(d: &VirtualDrive, bytes: &[u8]) -> Intent {
         // A newly observed, sequential edit, not an unresolved concurrent editor.
         d.state.lock().unwrap().bases.clear();
         let i = d.begin("file").unwrap();
@@ -258,7 +185,7 @@ mod tests {
         d.seal(i).unwrap();
         d.state.lock().unwrap().pending.last().unwrap().clone()
     }
-    fn commit(d: &VirtualDrive, i: &Intent) -> String {
+    pub(in crate::mount) fn commit(d: &VirtualDrive, i: &Intent) -> String {
         let id = format!("virtual-{}", i.id);
         let shards = vec![Shard {
             index: 0,
@@ -301,6 +228,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut d = fixture(temp.path());
         d.pool_sync_roots = vec!["crypt:shared".into()];
+        super::super::adoption_fence::check_cached(&d.root, std::time::Instant::now(), || Ok(None))
+            .unwrap();
         let i = write(&d, b"one");
         let reader = d.view().unwrap()["file"].clone();
         commit(&d, &i);

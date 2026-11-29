@@ -56,6 +56,7 @@ impl VirtualDrive {
             upload: UploadControl::default(),
             publish: UploadControl::default(),
             publish_gate: Mutex::new(()),
+            reclaim_gate: Mutex::new(None),
             publisher_running: std::sync::atomic::AtomicBool::new(false),
             _lock: lock,
         })
@@ -313,6 +314,7 @@ impl VirtualDrive {
             upload: UploadControl::default(),
             publish: UploadControl::default(),
             publish_gate: Mutex::new(()),
+            reclaim_gate: Mutex::new(None),
             publisher_running: std::sync::atomic::AtomicBool::new(false),
             _lock: lock,
         })

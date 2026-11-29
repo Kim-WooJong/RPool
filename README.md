@@ -1,6 +1,10 @@
-# rpool v2.23.0
+# rpool v2.23.1
 
-This release repairs migration loss decisions and empty-archive relocation. Listing/probe failures, unavailable configuration and authentication/permission errors remain **Unknown**, regardless of whether the source remote is still in the target pool. Only confirmed absence, bad size or corruption counts as loss. Unconfirmed legacy `RemoteRemoved` losses are not re-recorded or accepted as lost; status remains incomplete and a fresh plan is required. Original data and immutable journal history are retained. Upgrade every PC that runs migrations before resuming them.
+This patch automatically reclaims verified local write-spool images after the upload and its metadata publication finish. The mounted drive retries independently of the publisher; it retains pending writes and open-reader images, and does not clear the separate read cache. See the [v2.23.1 release notes](CHANGELOG.md#2231--2026-11-29).
+
+### Compatibility notes from v2.23.0
+
+v2.23.0 repairs migration loss decisions and empty-archive relocation. Listing/probe failures, unavailable configuration and authentication/permission errors remain **Unknown**, regardless of whether the source remote is still in the target pool. Only confirmed absence, bad size or corruption counts as loss. Unconfirmed legacy `RemoteRemoved` losses are not re-recorded or accepted as lost; status remains incomplete and a fresh plan is required. Original data and immutable journal history are retained. Upgrade every PC that runs migrations before resuming them.
 
 Validated uncoded empty archives retain their frozen layout when target shard size or parity policy changes. No new CLI flags, reset commands, schemas or experimental folder-adoption features are included. CLI and GUI share the repaired backend. Publication requires the exact commit to pass native Windows/Linux/macOS verification, including disposable local-crypt tests and Windows WinFsp mounted I/O. These gates are not a guarantee for every cloud provider, a macFUSE kernel qualification, an SMB signing/server repair or proof that every possible issue is fixed. Missing physical zero-byte extents are not silently recreated or borrowed outside a frozen contract. Older incomplete plans and previously accepted losses are not automatically rewritten; create fresh plans instead. See [release notes](CHANGELOG.md#2230--2026-11-26).
 

@@ -131,8 +131,19 @@ pub(crate) fn check_transition_source(rclone: &str, pool: &str, workspace: &Path
     }
 }
 
-/// Last fence check per workspace root: when, and the refusal (if any).
-type Checks = BTreeMap<PathBuf, (Instant, Option<String>)>;
+/// The last observed fence decision. Arc identity also distinguishes two
+/// observations committed by overlapping scans, regardless of start order.
+struct Observation {
+    started: Instant,
+    refusal: Option<String>,
+}
+impl Observation {
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < CHECK_INTERVAL
+    }
+}
+
+type Checks = BTreeMap<PathBuf, Arc<Observation>>;
 /// Process-wide cache of [`Checks`].
 fn checks() -> &'static Mutex<Checks> {
     static CHECKS: std::sync::OnceLock<Mutex<Checks>> = std::sync::OnceLock::new();
@@ -154,35 +165,72 @@ pub(crate) fn check_publish(drive: &VirtualDrive) -> Result<()> {
     })
 }
 
+/// The final check inside the reclamation locks is local-only. The caller
+/// can refresh a missing or expired observation with `check_publish` outside
+/// those locks; an absent, expired or refusing observation never allows unlink.
+pub(super) fn permits_spool_reclaim(drive: &VirtualDrive) -> bool {
+    drive.pool_sync_roots.is_empty()
+        || observed(&drive.root)
+            .is_some_and(|entry| entry.refusal.is_none() && entry.fresh(Instant::now()))
+}
+
+fn observed(root: &Path) -> Option<Arc<Observation>> {
+    checks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .cloned()
+}
+
 /// [`check_publish`] over an injectable check, cached for [`CHECK_INTERVAL`].
 pub(crate) fn check_cached(
     root: &Path,
     now: Instant,
     check: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<()> {
-    let cached = checks()
+    let before = observed(root);
+    if let Some(entry) = before.as_ref().filter(|entry| entry.fresh(now)) {
+        return publish_decision(entry.refusal.as_deref());
+    }
+    let refusal = check().context(
+        "cannot check this pool's migrations before publishing; changes stay local and are retried",
+    )?;
+    let mut cache = checks()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        .filter(|(at, _)| now.saturating_duration_since(*at) < CHECK_INTERVAL)
-        .map(|(_, refusal)| refusal.clone());
-    let refusal = match cached {
-        Some(refusal) => refusal,
-        None => {
-            let refusal = check().context(
-                "cannot check this pool's migrations before publishing; changes stay local and are retried",
-            )?;
-            checks()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(root.to_owned(), (now, refusal.clone()));
-            refusal
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refusal.is_none() {
+        if let Some(current) = cache.get(root) {
+            let updated = before.as_ref().is_none_or(|old| !Arc::ptr_eq(old, current));
+            // Never erase a refusal committed while our lookup ran. Start
+            // timestamps alone do not determine which scan saw a freeze.
+            if updated && (current.refusal.is_some() || current.started >= now) {
+                return publish_decision(current.refusal.as_deref());
+            }
         }
-    };
+    }
+    let entry = Arc::new(Observation {
+        started: now,
+        refusal,
+    });
+    cache.insert(root.to_owned(), entry.clone());
+    publish_decision(entry.refusal.as_deref())
+}
+
+fn publish_decision(refusal: Option<&str>) -> Result<()> {
     match refusal {
         Some(message) => bail!("not published: {message}"),
         None => Ok(()),
     }
+}
+
+#[cfg(test)]
+pub(super) fn expire_cached_for_test(root: &Path) {
+    let mut cache = checks().lock().unwrap();
+    let entry = cache.get_mut(root).unwrap();
+    *entry = Arc::new(Observation {
+        started: Instant::now() - CHECK_INTERVAL,
+        refusal: entry.refusal.clone(),
+    });
 }
 
 #[cfg(test)]
@@ -204,6 +252,35 @@ mod tests {
     }
     fn original() -> GenerationRef {
         GenerationRef { epoch: None }
+    }
+
+    #[test]
+    fn a_late_success_does_not_clear_a_concurrent_refusal_in_either_start_order() {
+        let now = Instant::now();
+        for other_start in [now - Duration::from_secs(1), now + Duration::from_secs(1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let result = check_cached(dir.path(), now, || {
+                check_cached(dir.path(), other_start, || Ok(Some("frozen".into()))).unwrap_err();
+                Ok(None)
+            });
+            assert!(result.unwrap_err().to_string().contains("frozen"));
+            assert_eq!(
+                observed(dir.path()).unwrap().refusal.as_deref(),
+                Some("frozen")
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_scan_can_clear_an_expired_refusal_if_no_refusal_arrives_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        check_cached(dir.path(), now - CHECK_INTERVAL, || {
+            Ok(Some("frozen".into()))
+        })
+        .unwrap_err();
+        check_cached(dir.path(), now, || Ok(None)).unwrap();
+        assert!(observed(dir.path()).unwrap().refusal.is_none());
     }
 
     #[test]

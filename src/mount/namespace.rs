@@ -607,6 +607,22 @@ impl Namespace {
         }
         self.checkpoint(dir)
     }
+    /// Advance the previous recovery generation before reclaiming local bytes.
+    /// If memory was dirty, persist it first, then rotate with a no-op save.
+    pub(super) fn checkpoint_for_spool_reclaim(&mut self, dir: &Path) -> Result<()> {
+        let persisted = self.durable.as_ref().is_some_and(|base| {
+            base.dir == dir && journal::Delta::between(&base.saved, self).is_noop(&base.saved)
+        });
+        let mut next = self.clone();
+        next.save(dir)?;
+        *self = next;
+        if !persisted {
+            let mut next = self.clone();
+            next.save(dir)?;
+            *self = next;
+        }
+        Ok(())
+    }
     /// Appends the delta since `base` as one journal record. `Ok(None)` means a
     /// full checkpoint is needed instead (no change, non-consecutive generation,
     /// journal too large, or the checkpoint changed on disk).

@@ -153,6 +153,16 @@ need more space. Reading evicted content downloads and verifies it again, so it
 is not available offline. A working set larger than the shard budget is refused
 with an error that names the budget.
 
+Uploaded writes **automatically release local spool space** after their metadata
+is durably committed and published, no open reader or writer needs the local
+image, and the image passes an integrity check. Local reclamation runs on mount
+startup and retries in the background without waiting for the network publisher.
+A shared mount refreshes its read-only migration check when needed and defers
+reclamation if it cannot verify that the pool generation is still active. A locked or damaged image never prevents other eligible images from getting
+reclaimed. If a mount stops first, the next mount retries; pending, partial,
+unpublished, and unverified writes are never discarded. The clean shard/read
+cache is a separate budget and is not cleared by this process.
+
 Settings apply to the next mount. In the GUI they are saved per pool on this PC
 together with the workspace, mountpoint and PC name; switching pools on the
 Drive page never stops another mounted pool.
