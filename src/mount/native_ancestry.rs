@@ -26,6 +26,17 @@ impl Ancestry {
             Revision::Cloud { id, .. } => Self::Parents(vec![id.clone()]),
         }
     }
+
+    /// Checks a previously observed revision without cloning ids on reads.
+    pub(super) fn records(&self, revision: &Revision) -> bool {
+        match (self, revision) {
+            (Self::Continue(seen), Revision::Local { id, .. }) => seen == id,
+            (Self::Parents(ids), Revision::Cloud { id, .. }) => {
+                ids.as_slice() == std::slice::from_ref(id)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl VirtualDrive {

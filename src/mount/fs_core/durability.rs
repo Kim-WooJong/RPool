@@ -11,6 +11,7 @@ use super::core::{lock, FsCore};
 use super::error::{FsError, FsResult};
 use super::handles::HandleId;
 use super::identity::FileId;
+use crate::mount::native_ancestry::Ancestry;
 
 impl FsCore {
     /// Seal the file's unsealed writes. Clean files succeed without a new
@@ -74,7 +75,7 @@ impl FsCore {
         // view refresh must not report the seal as failed.
         if let Ok(sealed) = self.visible(&path) {
             if let Some(revision) = &sealed {
-                lock(&self.observed)?.insert(file, revision.clone());
+                lock(&self.observed)?.insert(file, Ancestry::of(revision));
             }
             lock(&self.handles)?.rebase(file, sealed);
         }

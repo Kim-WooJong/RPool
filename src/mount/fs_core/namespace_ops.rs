@@ -266,7 +266,7 @@ impl FsCore {
         lock(&self.ids)?.rename(from, to);
         // Handles follow the moved file; its new revision is the moved copy.
         if let (Some(file), Some(moved)) = (source.id, self.visible(to)?) {
-            lock(&self.observed)?.insert(file, moved.clone());
+            lock(&self.observed)?.insert(file, crate::mount::native_ancestry::Ancestry::of(&moved));
             lock(&self.handles)?.rebase(file, Some(moved));
         }
         Ok(())

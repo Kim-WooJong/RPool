@@ -55,6 +55,74 @@ fn failed_read_ancestry_save_is_retried_not_cached_as_success() {
 }
 
 #[test]
+fn released_native_read_preserves_ancestry_without_pinning_the_uploaded_image() {
+    use crate::mount::adoption_fence::check_cached;
+    use crate::mount::spool::tests::commit;
+    let root = tempfile::tempdir().unwrap();
+    let (core, _) = peer(root.path());
+    let writer = core
+        .open(
+            "written",
+            Access::Write {
+                truncate: false,
+                append: false,
+            },
+            true,
+            false,
+        )
+        .unwrap();
+    core.write_at(writer, 0, b"write").unwrap();
+    core.release(writer).unwrap();
+    let reader = core.open("written", Access::Read, false, false).unwrap();
+    assert_eq!(core.read_at(reader, 0, 5).unwrap(), b"write");
+    let file = core.ids.lock().unwrap().get("written").unwrap();
+    let item = core
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .last()
+        .unwrap()
+        .clone();
+    commit(&core.drive, &item);
+    {
+        let mut state = core.drive.state.lock().unwrap();
+        let event = state.committed_intents[&item.id].clone();
+        state.published.insert(event);
+    }
+    check_cached(&core.drive.root, std::time::Instant::now(), || Ok(None)).unwrap();
+    assert_eq!(
+        core.drive.cleanup_committed_spool().unwrap(),
+        0,
+        "open reader needs the local image"
+    );
+    assert_eq!(core.read_at(reader, 0, 5).unwrap(), b"write");
+    core.release(reader).unwrap();
+    assert_eq!(
+        core.read_ancestry(file, "written").unwrap(),
+        Ancestry::Continue(item.id.clone())
+    );
+    assert_eq!(
+        core.drive.cleanup_committed_spool().unwrap(),
+        5,
+        "recorded ancestry must not pin the uploaded image"
+    );
+    assert!(!core.drive.spool_path(&item).exists());
+    let next = core
+        .drive
+        .begin_based(
+            "written",
+            None,
+            &core.read_ancestry(file, "written").unwrap(),
+        )
+        .unwrap();
+    let event = core.drive.state.lock().unwrap().committed_intents[&item.id].clone();
+    assert_eq!(next.parents, [event]);
+    core.drive.discard_unsealed(&next).unwrap();
+}
+
+#[test]
 fn alternating_snapshot_reads_persist_the_revision_actually_read() {
     let root = tempfile::tempdir().unwrap();
     let (core, first) = peer(root.path());
@@ -239,8 +307,12 @@ fn concurrent_changed_observations_publish_in_save_order() {
     a.join().unwrap();
     b.join().unwrap();
     let durable = |root: &Path| Namespace::load(root, "tester").unwrap().bases["doc"].clone();
-    let observed = core.observed.lock().unwrap()[&file].id().to_string();
-    assert_eq!(observed, second, "B observed after A published");
+    let observed = core.observed.lock().unwrap()[&file].clone();
+    assert_eq!(
+        observed,
+        Ancestry::Parents(vec![second.clone()]),
+        "B observed after A published"
+    );
     assert_eq!(durable(root.path()), [second.as_str()]);
     assert_eq!(core.drive.state.lock().unwrap().bases["doc"], [second]);
     // The revision that was overtaken is recorded again when read again.

@@ -130,8 +130,9 @@ pub(crate) struct FsCore {
     /// Pool-sync workspace: peers change files, so handles keep the revision
     /// they started from and edits descend from what was actually read.
     pub(super) peer: bool,
-    /// The revision each file's handles last read (or this core last sealed).
-    pub(super) observed: Mutex<BTreeMap<FileId, Revision>>,
+    /// Edit ancestry of the last read or seal. Only active handles and other
+    /// byte readers keep a spool lease; remembering an id never pins bytes.
+    pub(super) observed: Mutex<BTreeMap<FileId, Ancestry>>,
     /// Serializes changed read observations: each one's ancestry save and
     /// `observed` update finish before the next starts (see `remember`).
     pub(super) observing: Mutex<()>,
@@ -172,7 +173,7 @@ impl FsCore {
         }
         let recorded = || -> FsResult<bool> {
             let observed = lock(&self.observed)?;
-            Ok(observed.get(&file).is_some_and(|r| r.id() == revision.id()))
+            Ok(observed.get(&file).is_some_and(|r| r.records(revision)))
         };
         // Hot path: `observed` only names a read revision after its ancestry
         // save succeeded, so a repeated read of it neither takes the drive's
@@ -201,7 +202,7 @@ impl FsCore {
         }
         #[cfg(test)]
         observe_hook::run("saved");
-        lock(&self.observed)?.insert(file, revision.clone());
+        lock(&self.observed)?.insert(file, Ancestry::of(revision));
         Ok(())
     }
     /// Ancestry for an edit that does not keep existing bytes (truncate,
@@ -209,7 +210,7 @@ impl FsCore {
     /// did at the path (see `VirtualDrive::unread_ancestry`).
     pub(super) fn read_ancestry(&self, file: FileId, path: &str) -> FsResult<Ancestry> {
         if let Some(read) = lock(&self.observed)?.get(&file) {
-            return Ok(Ancestry::of(read));
+            return Ok(read.clone());
         }
         let exists = self.visible(path)?.is_some();
         Ok(self.drive.unread_ancestry(path, exists)?)
