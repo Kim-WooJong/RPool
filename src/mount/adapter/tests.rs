@@ -39,6 +39,19 @@ fn lease_fixture() -> (
 }
 
 #[test]
+fn login_mount_lease_preparation_never_recovers_a_previous_lease() {
+    let (_root, _other, files, cache, target) = lease_fixture();
+    let lease = MountLease::prepare_for_mount(&files, &cache, &target, &dav(), true).unwrap();
+    lease.record(&LeaseState::Launching).unwrap();
+    let path = lease.path.clone();
+    let saved = std::fs::read(&path).unwrap();
+    drop(lease);
+    let result = MountLease::prepare_for_mount(&files, &cache, &target, &dav(), true);
+    assert!(result.err().unwrap().to_string().contains("mount manually"));
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+}
+
+#[test]
 fn lease_survives_owner_drop_and_uncertain_launch_blocks_restart() {
     let (_root, _other, files, cache, target) = lease_fixture();
     let lease = MountLease::prepare(&files, &cache, &target, &dav()).unwrap();
@@ -583,16 +596,19 @@ fn rclone_output_goes_to_private_log_file_not_pipes() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut process = MountProcess::start(MountConfig {
-        rclone: script.to_str().unwrap().into(),
-        anchor_dir: files,
-        cache_dir: cache,
-        target,
-        vfs_cache_gib: 1,
-        cache_min_free_gib: 0,
-        webdav: ("http://127.0.0.1:9/".into(), "bearer-secret-token".into()),
-        volume_name: Some("My Pool".into()),
-    })
+    let mut process = MountProcess::start(
+        MountConfig {
+            rclone: script.to_str().unwrap().into(),
+            anchor_dir: files,
+            cache_dir: cache,
+            target,
+            vfs_cache_gib: 1,
+            cache_min_free_gib: 0,
+            webdav: ("http://127.0.0.1:9/".into(), "bearer-secret-token".into()),
+            volume_name: Some("My Pool".into()),
+        },
+        false,
+    )
     .unwrap();
     let mut lines = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);

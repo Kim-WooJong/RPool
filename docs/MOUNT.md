@@ -47,6 +47,33 @@ PC only" retention, the full local replica, `--virtual-drive`, `--pool-sync`)
 are rejected, and workspaces created by those modes do not open: create a new
 workspace.
 
+## Mount selected pools at login
+
+In the GUI, open **Drive**, select a pool with an existing local workspace,
+and choose **Mount at login → Enable for this pool**. You can opt in to more
+than one pool. This is off by default and applies only to your desktop user
+on this PC. Enabling or disabling does not mount or unmount anything now.
+
+On the next login, RPool opens and tries each approved pool once after a
+short grace period. It uses the saved workspace and drive letter or mount
+folder. It does not replay queued archive imports, start a duplicate mount,
+or silently pick a different mountpoint. Read-only profiles still require a
+native frontend. Review the Drive page and mount log if an attempt fails,
+then use the usual **Mount** button to retry. An existing session or drive
+letter is never forcibly replaced. A pool mounted at login must be unmounted
+before mounting that same pool again from another workspace. If a pool
+migration requires switching the workspace, use **Mount** manually; RPool
+does not switch it at login. A leftover mount lease from an unclean shutdown
+also requires a manual mount.
+
+This uses Windows user startup, macOS user LaunchAgents, or Linux desktop
+XDG autostart (which your desktop environment must support). It is not a
+boot service and cannot run before your desktop login. The OS may disable
+startup apps separately. Keep both RPool executables in a stable folder;
+after moving or upgrading them, use **Approve again** from the new copy.
+Reapprove the pool if its saved target, access mode, or destinations change.
+Custom RPool/rclone config-directory overrides are not supported by this feature.
+
 ## Frontends
 
 `--frontend auto` (default) uses RPool's own filesystem frontend where the build

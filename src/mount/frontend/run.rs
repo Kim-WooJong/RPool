@@ -23,11 +23,15 @@ fn start(
     mountpoint: &Path,
     volume: &str,
     read_only: bool,
+    login_mount: bool,
 ) -> Result<Box<dyn NativeMount>> {
+    if login_mount {
+        crate::login_mount::ensure_free_target(mountpoint)?;
+    }
     match frontend {
         Frontend::Dav | Frontend::Auto => bail!("not a native frontend"),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Frontend::Fuse => super::fuse::mount(core, mountpoint, volume, read_only),
+        Frontend::Fuse => super::fuse::mount(core, mountpoint, volume, read_only, login_mount),
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Frontend::Fuse => bail!("the FUSE frontend is available on Linux and macOS (macFUSE) only"),
         #[cfg(all(windows, feature = "winfsp"))]
@@ -73,6 +77,8 @@ pub(crate) struct NativeRun<'a> {
     pub(crate) volume_name: &'a str,
     /// Serve without writes; background maintenance is skipped.
     pub(crate) read_only: bool,
+    /// Do not reclaim an occupied target when attaching after desktop login.
+    pub(crate) login_mount: bool,
     /// Background maintenance interval.
     pub(crate) interval: Duration,
     /// Stop request and cancellation of the session.
@@ -92,6 +98,7 @@ pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result
         run.mountpoint,
         run.volume_name,
         run.read_only,
+        run.login_mount,
     )
     .context(NativeStartFailed)?;
     println!(

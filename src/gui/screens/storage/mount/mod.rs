@@ -12,6 +12,7 @@ mod form;
 mod identity_summary;
 mod import;
 mod layout_notice;
+mod login;
 mod log;
 mod maintenance;
 mod options;
@@ -29,6 +30,7 @@ mod view;
 
 use args::build_args;
 pub(crate) use form::MountForm;
+pub(crate) use login::start_login_mounts;
 #[allow(unused_imports)] // For the Monitoring page.
 pub(crate) use sessions::{mounted_sessions, MountedSession};
 pub(crate) use view::show;

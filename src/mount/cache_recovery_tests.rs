@@ -66,9 +66,34 @@ fn clean_cache_is_removed_without_a_report() {
         Some(&meta(6, 6, false)),
     );
     cache_file(root.path(), "dir/empty-orphan", Some(b""), None);
-    assert!(drive.recover_previous_cache().unwrap().is_empty());
+    assert!(drive.recover_previous_cache(false).unwrap().is_empty());
     assert!(!root.path().join("vfs-cache").exists());
     assert!(frozen(root.path()).is_empty(), "nothing left to keep");
+    assert!(drive.state.lock().unwrap().pending.is_empty());
+}
+
+#[test]
+fn login_mount_leaves_dirty_cache_untouched_when_a_prior_lease_remains() {
+    let root = tempfile::tempdir().unwrap();
+    let drive = fixture(root.path());
+    dirty(root.path(), "edit.txt", b"unsent");
+    let metadata = root.path().join(".rpool");
+    fs::create_dir_all(&metadata).unwrap();
+    let lease = metadata.join("mount-process.json");
+    let record = br#"{"state":"launching"}"#;
+    fs::write(&lease, record).unwrap();
+
+    let error = drive.recover_previous_cache(true).unwrap_err();
+    assert!(error.to_string().contains("previous mount lease"));
+    let cached = root
+        .path()
+        .join("vfs-cache")
+        .join("vfs")
+        .join(FS)
+        .join("edit.txt");
+    assert_eq!(fs::read(cached).unwrap(), b"unsent");
+    assert_eq!(fs::read(lease).unwrap(), record);
+    assert!(frozen(root.path()).is_empty());
     assert!(drive.state.lock().unwrap().pending.is_empty());
 }
 
@@ -80,7 +105,7 @@ fn local_drive_imports_dirty_writes_in_place() {
     dirty(root.path(), "edit.txt", b"edited v2\n");
     dirty(root.path(), "dir/new.txt", b"brand new\n");
     cache_file(root.path(), "empty.txt", None, Some(&meta(0, 0, true)));
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(
         reports[0].imported,
@@ -95,7 +120,7 @@ fn local_drive_imports_dirty_writes_in_place() {
             .unwrap();
     assert_eq!(saved, reports);
     assert!(
-        drive.recover_previous_cache().unwrap().is_empty(),
+        drive.recover_previous_cache(false).unwrap().is_empty(),
         "idempotent"
     );
 }
@@ -113,7 +138,7 @@ fn sparse_unknown_and_invalid_entries_are_kept_not_imported() {
     cache_file(root.path(), "orphan.bin", Some(b"unsaved?"), None);
     cache_file(root.path(), "bad.json", Some(b"x"), Some("{not json"));
     dirty(root.path(), INVALID_PATH, b"reserved name");
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     let kept: Vec<&str> = reports[0].kept.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(kept, [INVALID_PATH, "bad.json", "orphan.bin", "sparse.bin"]);
     assert!(!reports[0].removed);
@@ -124,7 +149,7 @@ fn sparse_unknown_and_invalid_entries_are_kept_not_imported() {
         "bytes are kept"
     );
     // A second run neither repeats nor reports it.
-    assert!(drive.recover_previous_cache().unwrap().is_empty());
+    assert!(drive.recover_previous_cache(false).unwrap().is_empty());
     assert!(dir.exists());
 }
 
@@ -159,7 +184,7 @@ fn pool_sync_without_a_base_becomes_a_recovered_copy() {
     dirty(root.path(), "doc.txt", b"my unsaved edit\n");
     dirty(root.path(), "mine.txt", b"second unsaved edit\n");
     let before = revision_hash(&drive.view().unwrap()["doc.txt"]).unwrap();
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     assert_eq!(
         reports[0].imported,
         ["mine.txt"],
@@ -192,7 +217,7 @@ fn pool_sync_with_a_read_base_imports_in_place() {
     drive.state.lock().unwrap().bases.clear();
     drive.pin_read("read.txt", &head).unwrap();
     dirty(root.path(), "read.txt", b"edited after read\n");
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     assert_eq!(reports[0].imported, ["read.txt"]);
     assert_eq!(contents(&drive, "read.txt"), b"edited after read\n");
     let intent = drive.state.lock().unwrap().pending.last().cloned().unwrap();
@@ -219,7 +244,7 @@ fn legacy_folders_only_produce_copies_and_equal_content_is_skipped() {
         fs::create_dir_all(m.parent().unwrap()).unwrap();
         fs::write(m, meta(n, n, true)).unwrap();
     }
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     assert!(reports[0].imported.is_empty());
     assert_eq!(reports[0].copied.len(), 1);
     assert_eq!(reports[0].skipped, 1);
@@ -238,12 +263,12 @@ fn rerun_after_a_crash_before_the_journal_makes_no_duplicate() {
         drive.state.lock().unwrap().save(root.path()).unwrap();
         dirty(root.path(), "doc.txt", b"unsaved\n");
         crate::mount::crash::arm("cache_recovery.before_journal");
-        assert!(drive.recover_previous_cache().is_err());
+        assert!(drive.recover_previous_cache(false).is_err());
         crate::mount::crash::disarm();
     }
     let mut drive = fixture_reopen(root.path());
     drive.pool_sync_roots = vec!["crypt:pool".into()];
-    let reports = drive.recover_previous_cache().unwrap();
+    let reports = drive.recover_previous_cache(false).unwrap();
     assert_eq!(reports[0].skipped, 1, "the sealed copy is found by hash");
     let pending = drive.state.lock().unwrap().pending.len();
     assert_eq!(pending, 2, "head plus one recovered copy");
@@ -265,7 +290,6 @@ fn recovered_names_keep_folder_and_extension() {
     );
 }
 
-
 #[test]
 fn windows_encoded_webdav_namespace_preserves_names_and_unknown_bytes() {
     for (namespace, name, should_import) in [
@@ -282,7 +306,7 @@ fn windows_encoded_webdav_namespace_preserves_names_and_unknown_bytes() {
         fs::create_dir_all(metadata.parent().unwrap()).unwrap();
         fs::write(&data, b"unsaved").unwrap();
         fs::write(metadata, meta(7, 7, true)).unwrap();
-        let reports = drive.recover_previous_cache().unwrap();
+        let reports = drive.recover_previous_cache(false).unwrap();
         assert_eq!(reports.len(), 1);
         if should_import {
             assert_eq!(reports[0].imported, vec![name]);
@@ -291,7 +315,10 @@ fn windows_encoded_webdav_namespace_preserves_names_and_unknown_bytes() {
         } else {
             assert!(reports[0].imported.is_empty() && reports[0].copied.is_empty());
             assert!(!reports[0].kept.is_empty() && !reports[0].removed);
-            assert_eq!(fs::read(reports[0].dir.join("vfs").join(namespace).join(name)).unwrap(), b"unsaved");
+            assert_eq!(
+                fs::read(reports[0].dir.join("vfs").join(namespace).join(name)).unwrap(),
+                b"unsaved"
+            );
         }
     }
 }

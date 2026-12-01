@@ -38,6 +38,7 @@ pub(crate) fn remove_pool(name: &str) -> Result<PathBuf> {
     if store.pools.remove(name).is_none() {
         bail!("pool not found: {name}");
     }
+    crate::login_mount::before_pool_removal(name)?;
     store.retention.remove(name);
     store.drive_cleanup.remove(name);
     save_pool_store(&store)

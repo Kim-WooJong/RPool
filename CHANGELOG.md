@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 2.24.0 — 2026-12-01
+
+- Add **Drive → Mount at login**. Each approved pool is tried once after a
+  short grace period following desktop login. The feature is off by default
+  and approval is local to this PC. It uses the saved mount location without
+  replaying archive imports or relaxing read-only settings.
+- Use per-user Windows startup, macOS LaunchAgents, or Linux XDG autostart
+  where the desktop supports it. This is not a boot-time service. Turning
+  auto-mount off does not unmount a running pool.
+- Login mounts skip occupied mount locations and avoid replacing a workspace
+  or recovering a previous mount unattended. Mount manually after an unclean
+  shutdown with a leftover lease or if a migration requires a workspace switch.
+  Reapprove after changing the saved target, access mode, or pool destinations.
+- No drive-format change. Native CI checks the release commit, including
+  disposable Windows WinFsp mounted I/O; that is not an end-to-end desktop
+  login test.
+
 ## 2.23.1 — 2026-11-29
 
 - Reclaim completed local write-spool images on mount startup and in the

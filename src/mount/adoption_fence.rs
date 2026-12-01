@@ -3,11 +3,11 @@
 //! - Opening a NEW pool-sync workspace of a pool whose drive was adopted
 //!   initializes it on the adopted epoch, so a PC without the old workspace
 //!   opens the migrated drive directly.
-//! - Mounting a workspace on a superseded generation switches it first, as
+//! - Manually mounting a workspace on a superseded generation switches it first, as
 //!   `pool migrate adopt --workspace` would (`adoption_workspace::switch`:
 //!   the old workspace becomes a sibling backup, local-only writes are
 //!   exported into it), then opens a new workspace on the adopted epoch.
-//!   Other openers still refuse it with that command.
+//!   Login mounts and other openers still refuse it with that command.
 //! - While a migration has frozen the workspace's generation, a mount may run
 //!   but every publication (`VirtualDrive::sync`) is refused: changes stay in
 //!   the local spool. Publication re-checks at most every [`CHECK_INTERVAL`];
@@ -47,10 +47,28 @@ pub(crate) fn workspace_generation(root: &Path) -> Result<Option<GenerationRef>>
 /// Before a pool-sync mount opens `workspace`: `Some(epoch)` when a new
 /// workspace must be initialized on an adopted epoch; an error for a
 /// workspace on a superseded generation.
-pub(crate) fn before_open(rclone: &str, pool: &str, workspace: &Path) -> Result<Option<String>> {
+pub(crate) fn before_open(
+    rclone: &str,
+    pool: &str,
+    workspace: &Path,
+    login_mount: bool,
+) -> Result<Option<String>> {
     let known = crate::migration::drive_journal::known(rclone, pool)
         .context("cannot check this pool's migrations before mounting; local data is retained")?;
+    if login_mount {
+        open_existing_at_login(workspace, &known, pool)?;
+        return Ok(None);
+    }
     switch_then_decide(rclone, workspace, &known, pool)
+}
+
+/// A desktop login never initializes or replaces a workspace for a migration.
+fn open_existing_at_login(workspace: &Path, known: &Known, pool: &str) -> Result<()> {
+    let generation = workspace_generation(workspace)?
+        .context("Login mount needs an existing workspace binding; mount manually first")?;
+    open_decision(Some(generation), known, pool)
+        .context("Login mount cannot switch a migrated workspace; mount manually first")?;
+    Ok(())
 }
 
 /// [`before_open`] once the migrations are `known`: switches a workspace on
@@ -301,6 +319,40 @@ mod tests {
             epoch: Some("a".repeat(64)),
         };
         assert_eq!(open_decision(Some(adopted), &known, "p").unwrap(), None);
+    }
+
+    #[test]
+    fn login_mount_never_initializes_or_switches_a_migrated_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let mut known = Known::default();
+        known.adoptions.push(adoption(original(), "a", 10));
+        assert!(open_existing_at_login(&workspace, &known, "p").is_err());
+        assert!(!workspace.exists());
+
+        fs::create_dir(&workspace).unwrap();
+        let binding = workspace.join("virtual.json");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "version": super::super::virtual_drive::FORMAT_VERSION,
+            "pool": "p"
+        }))
+        .unwrap();
+        fs::write(&binding, &original).unwrap();
+        let error = open_existing_at_login(&workspace, &known, "p").unwrap_err();
+        assert!(error.to_string().contains("mount manually"));
+        assert_eq!(fs::read(&binding).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        crate::mount::namespace::durable_json(
+            &binding,
+            &serde_json::json!({
+                "version": super::super::virtual_drive::FORMAT_VERSION,
+                "pool": "p",
+                "epoch": "a".repeat(64)
+            }),
+        )
+        .unwrap();
+        open_existing_at_login(&workspace, &known, "p").unwrap();
     }
 
     #[test]

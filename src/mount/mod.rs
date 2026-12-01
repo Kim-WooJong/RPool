@@ -83,7 +83,29 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
     if args.apply_pool_changes {
         return pool_transition::run(rclone, &args);
     }
+    // Manual mounts can coexist across different workspaces. An automatic
+    // mount excludes all other mounts of the same pool for its lifetime.
+    let _login_gate = if args.mountpoint.is_some()
+        && !args.sync_only
+        && !args.capacity_only
+        && !args.cleanup_cache
+        && !args.recover_spool
+    {
+        Some(crate::login_mount::pool_gate(
+            &crate::config::app_config_dir()?,
+            &args.pool,
+            args.login_mount,
+        )?)
+    } else {
+        None
+    };
+    if args.login_mount && !args.workspace.is_dir() {
+        anyhow::bail!("Login mount cannot create a workspace");
+    }
     let _transition_lock = pool_transition::lock_workspace_transition(&args.workspace)?;
+    if args.login_mount {
+        crate::login_mount::authorize(&args, rclone)?;
+    }
     pool_transition::assert_no_incomplete_transition(&args.workspace)?;
     if args.account_recovery_from.is_some() {
         return account_recovery::run(rclone, &args);

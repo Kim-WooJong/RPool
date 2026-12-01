@@ -5,19 +5,24 @@ use super::*;
 impl MountProcess {
     /// Validates paths, takes the mount lease, and spawns rclone mounting the drive's WebDAV
     /// server with a private log and an authenticated loopback RC port. Called by `virtual_drive::run`.
-    pub(crate) fn start(config: MountConfig) -> Result<Self> {
+    pub(crate) fn start(config: MountConfig, login_mount: bool) -> Result<Self> {
+        if login_mount {
+            crate::login_mount::ensure_free_target(&config.target)?;
+        }
         // Before anything stats the mountpoint: a volume whose NFS server is
         // gone would hang that stat, so release one this workspace left behind.
         #[cfg(target_os = "macos")]
-        super::release::clear_stale_volume(
-            &config
-                .anchor_dir
-                .parent()
-                .context("workspace root missing")?
-                .join(".rpool"),
-            &super::mountpoint::normalized_existing_or_parent(&config.cache_dir)?,
-            &config.target,
-        )?;
+        if !login_mount {
+            super::release::clear_stale_volume(
+                &config
+                    .anchor_dir
+                    .parent()
+                    .context("workspace root missing")?
+                    .join(".rpool"),
+                &super::mountpoint::normalized_existing_or_parent(&config.cache_dir)?,
+                &config.target,
+            )?;
+        }
         validate_mountpoint(&config)?;
         #[cfg(target_os = "macos")]
         check_nfsmount_version(&config.rclone)?;
@@ -28,7 +33,8 @@ impl MountProcess {
         std::fs::create_dir_all(&config.cache_dir).context("cannot create durable VFS cache")?;
         let anchor = config.anchor_dir.canonicalize()?;
         let cache = config.cache_dir.canonicalize()?;
-        let lease = MountLease::prepare(&anchor, &cache, &target, &config.webdav)?;
+        let lease =
+            MountLease::prepare_for_mount(&anchor, &cache, &target, &config.webdav, login_mount)?;
         let log_path = anchor
             .parent()
             .context("workspace root missing")?
@@ -109,6 +115,9 @@ impl MountProcess {
         // rclone must bind this port itself. Authentication protects the brief bind race;
         // a stolen port produces an error, not an unauthenticated control connection.
         drop(listener);
+        if login_mount {
+            crate::login_mount::ensure_free_target(&config.target)?;
+        }
         validate_mountpoint(&config)?;
         // Persist uncertainty BEFORE spawning: a crash in the spawn/record gap must fail closed.
         lease.record(&LeaseState::Launching)?;

@@ -165,6 +165,9 @@ fn fuse_installed() -> bool {
 /// no coordinator).
 #[derive(Args, Debug, Clone)]
 pub(crate) struct MountArgs {
+    /// Internally dispatched from login; rechecks consent before touching a workspace.
+    #[arg(long, hide = true, requires = "mountpoint", conflicts_with_all = ["manifests", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "capacity_domain", "failure_domain"])]
+    pub(crate) login_mount: bool,
     /// Filesystem frontend. `auto` (default) uses the native one where available, else
     /// WebDAV. Native frontends make fsync and the last close the local durability points.
     #[arg(long, value_enum, default_value_t = Frontend::Auto)]

@@ -69,6 +69,7 @@ fn session(
     mountpoint: &Path,
     _volume: &str,
     read_only: bool,
+    _login_mount: bool,
 ) -> Result<FuseMount> {
     use fuser::MountOption;
     let fs = filesystem::RpoolFs::new(core, mountpoint, read_only)?;
@@ -108,13 +109,18 @@ fn session(
     mountpoint: &Path,
     volume: &str,
     read_only: bool,
+    login_mount: bool,
 ) -> Result<FuseMount> {
     // The mount table lists real paths (`/tmp` is `/private/tmp`). The root
     // of a dead volume still answers stat, so this cannot hang.
     let mountpoint = &mountpoint
         .canonicalize()
         .unwrap_or_else(|_| mountpoint.components().collect());
-    macfuse::clear_dead_volume(mountpoint)?;
+    if login_mount {
+        crate::login_mount::ensure_free_target(mountpoint)?;
+    } else {
+        macfuse::clear_dead_volume(mountpoint)?;
+    }
     let fs = filesystem::RpoolFs::new(core, mountpoint, read_only)?;
     let (fd, backend) = macfuse::mount(mountpoint, volume, read_only)?;
     let mut config = Config::default();
@@ -160,6 +166,13 @@ pub(super) fn mount(
     mountpoint: &Path,
     volume: &str,
     read_only: bool,
+    login_mount: bool,
 ) -> Result<Box<dyn NativeMount>> {
-    Ok(Box::new(session(core, mountpoint, volume, read_only)?))
+    Ok(Box::new(session(
+        core,
+        mountpoint,
+        volume,
+        read_only,
+        login_mount,
+    )?))
 }

@@ -21,8 +21,11 @@ pub(crate) fn run() -> Result<()> {
     let cli = Cli::parse_from(argv);
 
     let Some(command) = cli.command.as_ref() else {
-        return gui::launch(&cli.rclone);
+        return gui::launch(&cli.rclone, cli.login_auto_mount);
     };
+    if cli.login_auto_mount && !matches!(command, Commands::Gui) {
+        anyhow::bail!("--login-auto-mount is only for the GUI");
+    }
 
     // Discard previews are fully read-only; confirmed discard owns its own
     // exclusive local writer fence and durable exact-object receipts.
@@ -66,7 +69,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         .command
         .expect("CLI command must be present after default-GUI handling")
     {
-        Commands::Gui => gui::launch(&cli.rclone),
+        Commands::Gui => gui::launch(&cli.rclone, cli.login_auto_mount),
         Commands::Mount(args) => crate::mount::run(&cli.rclone, args),
         Commands::Put {
             source,

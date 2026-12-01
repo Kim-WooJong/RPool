@@ -57,8 +57,8 @@ pub(crate) struct Server {
 impl Server {
     /// Binds the saved endpoint and serves the drive on a 2-thread tokio runtime with up to
     /// [`REQUEST_LIMIT`] requests served at once (further ones wait); unauthorized requests get 401.
-    pub(crate) fn start(drive: Arc<VirtualDrive>) -> Result<Self> {
-        crate::mount::adapter::preflight_virtual(&drive.root)?;
+    pub(crate) fn start(drive: Arc<VirtualDrive>, login_mount: bool) -> Result<Self> {
+        crate::mount::adapter::preflight_mount(&drive.root, login_mount)?;
         let (listener, token) = endpoint(&drive.root)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;

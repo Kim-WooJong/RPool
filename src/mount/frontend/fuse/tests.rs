@@ -16,7 +16,7 @@ impl Mounted {
         let root = tempfile::tempdir().unwrap();
         let mnt = tempfile::tempdir().unwrap();
         let core = Arc::new(FsCore::new(Arc::new(fixture(root.path()))).unwrap());
-        let session = session(core, mnt.path(), "rpool-test", read_only).unwrap();
+        let session = session(core, mnt.path(), "rpool-test", read_only, false).unwrap();
         Self {
             session: Some(session),
             root,
@@ -35,7 +35,7 @@ impl Mounted {
     fn remount(&mut self) {
         self.unmount();
         let core = Arc::new(FsCore::new(Arc::new(fixture_reopen(self.root.path()))).unwrap());
-        self.session = Some(session(core, self.mnt.path(), "rpool-test", false).unwrap());
+        self.session = Some(session(core, self.mnt.path(), "rpool-test", false, false).unwrap());
     }
 }
 impl Drop for Mounted {
@@ -163,7 +163,7 @@ fn read_only_mount_refuses_changes() {
     fs::write(m.path("kept"), b"kept").unwrap();
     m.unmount();
     let core = Arc::new(FsCore::new(Arc::new(fixture_reopen(m.root.path()))).unwrap());
-    m.session = Some(session(core, m.mnt.path(), "rpool-test", true).unwrap());
+    m.session = Some(session(core, m.mnt.path(), "rpool-test", true, false).unwrap());
     assert_eq!(fs::read(m.path("kept")).unwrap(), b"kept");
     let error = fs::write(m.path("new"), b"x").unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EROFS));

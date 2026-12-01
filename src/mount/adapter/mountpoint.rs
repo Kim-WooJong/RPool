@@ -21,26 +21,7 @@ pub(crate) fn validate_mountpoint(config: &MountConfig) -> Result<()> {
         bail!("mount source and VFS cache must not overlap");
     }
     #[cfg(windows)]
-    {
-        let value = config.target.to_string_lossy();
-        let bytes = value.as_bytes();
-        if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-            bail!("Windows mount target must be an unused drive letter, such as R:");
-        }
-        // Unlike Path::exists, GetLogicalDrives also sees inaccessible/removable drives.
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetLogicalDrives() -> u32;
-        }
-        let mask = unsafe { GetLogicalDrives() };
-        if mask == 0 {
-            bail!("cannot determine occupied Windows drive letters");
-        }
-        let index = bytes[0].to_ascii_uppercase() - b'A';
-        if mask & (1u32 << index) != 0 {
-            bail!("mount drive letter is already in use");
-        }
-    }
+    validate_free_drive_letter(&config.target)?;
     #[cfg(not(windows))]
     {
         if !config.target.is_absolute() {
@@ -80,6 +61,33 @@ pub(crate) fn validate_mountpoint(config: &MountConfig) -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Check drive-letter occupancy without opening a drive or its filesystem.
+#[cfg(windows)]
+pub(crate) fn validate_free_drive_letter(target: &Path) -> Result<()> {
+    let value = target.to_string_lossy();
+    let [letter, b':'] = value.as_bytes() else {
+        bail!("Windows mount target must be an unused drive letter, such as R:");
+    };
+    if !letter.is_ascii_alphabetic() {
+        bail!("Windows mount target must be an unused drive letter, such as R:");
+    }
+    // Unlike Path::exists, GetLogicalDrives also sees inaccessible/removable drives.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    // SAFETY: no arguments or pointers, just a snapshot of the drive-letter mask.
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        bail!("cannot determine occupied Windows drive letters");
+    }
+    let index = letter.to_ascii_uppercase() - b'A';
+    if mask & (1u32 << index) != 0 {
+        bail!("mount drive letter is already in use");
     }
     Ok(())
 }
@@ -131,7 +139,7 @@ fn stop_orphan_of(root: &Path, pid: u32) -> Result<RecordedPid> {
 /// Called before reconnecting an existing DAV endpoint to an orphaned rclone.
 /// A recorded rclone that still runs is stopped when it is this workspace's
 /// orphan, else refused; an unknown launch is refused while any rclone of
-/// this workspace runs. Everything else is decided by `MountLease::prepare`.
+/// this workspace runs. Everything else is decided by `MountLease::prepare_for_mount`.
 pub(crate) fn preflight_virtual(root: &Path) -> Result<()> {
     let path = root.join(".rpool/mount-process.json");
     reject_link(&path)?;
@@ -143,7 +151,7 @@ pub(crate) fn preflight_virtual(root: &Path) -> Result<()> {
             {
                 // The rclone of a mount whose RPool was killed: stop it cleanly
                 // (only when provably this workspace's orphan, see `orphan`).
-                // A reused PID leaves the lease to `MountLease::prepare`.
+                // A reused PID leaves the lease to `MountLease::prepare_for_mount`.
                 #[cfg(unix)]
                 match stop_orphan_of(root, pid)? {
                     RecordedPid::Reused => return Ok(()),
@@ -170,4 +178,23 @@ pub(crate) fn preflight_virtual(root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Login leaves any previous lease untouched, including after an unclean exit.
+pub(crate) fn preflight_login(root: &Path) -> Result<()> {
+    let path = root.join(".rpool/mount-process.json");
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Cannot check previous mount lease"),
+        Ok(_) => bail!("Login mount found a previous mount lease; mount manually to review it"),
+    }
+}
+
+/// Retain the same startup policy throughout cache recovery and WebDAV setup.
+pub(crate) fn preflight_mount(root: &Path, login_mount: bool) -> Result<()> {
+    if login_mount {
+        preflight_login(root)
+    } else {
+        preflight_virtual(root)
+    }
 }

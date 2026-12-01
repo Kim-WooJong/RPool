@@ -216,6 +216,14 @@ impl MountForm {
             self.background.insert(self.pool.clone(), previous);
         }
         self.pool = pool;
+        self.apply_profile(profile);
+        if fresh {
+            self.avoid_taken_drive_letter();
+        }
+    }
+
+    /// Restore all persistent mount inputs, without saving drafts or choosing another target.
+    fn apply_profile(&mut self, profile: crate::gui::settings::MountProfile) {
         self.workspace = profile.workspace;
         self.mountpoint = profile.mountpoint;
         self.pc_name = profile.pc_name;
@@ -232,9 +240,6 @@ impl MountForm {
         self.recovery_source.clear();
         self.recovery_skip_remotes.clear();
         self.recovery_reprocess_plan.clear();
-        if fresh {
-            self.avoid_taken_drive_letter();
-        }
     }
 
     /// Whether this mount will use a native frontend on this build.
@@ -495,9 +500,76 @@ impl MountForm {
         Ok(args)
     }
 
+    /// Build a login child from the persisted profile; never forward archive imports.
+    fn login_form(
+        pool: &str,
+        mut profile: crate::gui::settings::MountProfile,
+        workers: usize,
+    ) -> Self {
+        profile.manifests.clear();
+        let mut form = Self {
+            pool: pool.into(),
+            workers: workers.clamp(1, 256) as u64,
+            ..Self::default()
+        };
+        form.apply_profile(profile);
+        form
+    }
+
+    /// Start on the same session runner as manual mounts, without replacing active forms or settings.
+    pub(super) fn start_login(
+        &mut self,
+        pool: &str,
+        profile: crate::gui::settings::MountProfile,
+        workers: usize,
+        rclone: &str,
+    ) -> Result<(), String> {
+        let mut prepared = Self::login_form(pool, profile, workers);
+        if self.pool == pool
+            && (self.workspace.trim() != prepared.workspace.trim()
+                || self.mountpoint.trim() != prepared.mountpoint.trim()
+                || self.native_read_only != prepared.native_read_only)
+        {
+            return Err(tr("The current Drive form has a different target or access mode.").into());
+        }
+        let selected = self
+            .session
+            .spec
+            .as_ref()
+            .filter(|_| self.session.is_running());
+        if let Some(conflict) =
+            super::sessions::conflict(&prepared.spec_for(0), self.other_running().chain(selected))
+        {
+            return Err(conflict.message());
+        }
+        prepared.start_impl(rclone, 0, true)?;
+        if self.pool == pool {
+            self.session = prepared.session;
+        } else {
+            self.background.insert(pool.into(), prepared.session);
+        }
+        Ok(())
+    }
+
+    /// Build the same mount argv plus the child-side login guard. Preserve read-only even
+    /// on a machine where the GUI cannot detect the native frontend anymore.
+    fn login_args(&self, control: &Path) -> Result<Vec<OsString>, String> {
+        let mut args = self.action_args(0, control)?;
+        args.push("--login-mount".into());
+        if self.native_read_only && !args.iter().any(|arg| arg == "--native-read-only") {
+            args.push("--native-read-only".into());
+        }
+        Ok(args)
+    }
+
     /// Starts mount `action` (see `action_args`) in the selected session with a
     /// fresh control directory, after the conflict check; sets the notice.
     pub(super) fn start_action(&mut self, rclone: &str, action: u8) -> Result<(), String> {
+        self.start_impl(rclone, action, false)
+    }
+
+    /// Shared start path; login mode adds its narrow restrictions to action 0.
+    fn start_impl(&mut self, rclone: &str, action: u8, login: bool) -> Result<(), String> {
         let sync_only = action != 0;
         let control = tempfile::Builder::new()
             .prefix("rpool-mount-control-")
@@ -508,7 +580,11 @@ impl MountForm {
                     &[("error", &error)],
                 )
             })?;
-        let args = self.action_args(action, control.path())?;
+        let args = if login {
+            self.login_args(control.path())?
+        } else {
+            self.action_args(action, control.path())?
+        };
         self.check_conflict(action)?;
         let spec = self.spec_for(action);
         let session = &mut self.session;
@@ -538,5 +614,59 @@ impl MountForm {
             0 => tr("Mount process started; this is not yet proof that the drive is mounted or cloud changes are committed. See log for readiness and sync status."),
         }.into());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn login_mount_reuses_profile_without_importing_or_widening_readonly() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("한 글 workspace");
+        let target = if cfg!(windows) {
+            "Q:".into()
+        } else {
+            root.path().join("mount")
+        };
+        let form = MountForm::login_form(
+            "Selected Pool",
+            crate::gui::settings::MountProfile {
+                workspace: workspace.to_str().unwrap().into(),
+                mountpoint: target.to_str().unwrap().into(),
+                manifests: vec!["never-replay.rpool".into()],
+                frontend: crate::cli::Frontend::Dav, // can't silently widen even if native unavailable
+                native_read_only: true,
+                pc_name: "Login PC".into(),
+                ..Default::default()
+            },
+            7,
+        );
+        let mut argv = vec![OsString::from("rpool")];
+        argv.extend(form.login_args(root.path()).unwrap());
+        let cli = crate::cli::Cli::try_parse_from(argv.clone()).unwrap();
+        let Some(crate::cli::Commands::Mount(args)) = cli.command else {
+            panic!("not a mount")
+        };
+        assert!(args.login_mount && args.native_read_only && !args.sync_only);
+        assert_eq!(args.pool, "Selected Pool");
+        assert_eq!(args.workspace, workspace);
+        assert_eq!(args.mountpoint, Some(target));
+        assert_eq!(args.pool_worker.as_deref(), Some("Login PC"));
+        assert_eq!(args.workers, Some(7));
+        assert!(args.manifests.is_empty());
+        argv.push("--manifest=never-replay.rpool".into());
+        assert!(crate::cli::Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn login_mount_marker_is_only_set_in_desktop_argv() {
+        let normal = crate::cli::Cli::try_parse_from(["rpool", "gui"]).unwrap();
+        let startup =
+            crate::cli::Cli::try_parse_from(["rpool", "--login-auto-mount", "gui"]).unwrap();
+        assert!(!normal.login_auto_mount && startup.login_auto_mount);
+        assert!(matches!(startup.command, Some(crate::cli::Commands::Gui)));
     }
 }

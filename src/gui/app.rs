@@ -51,8 +51,15 @@ impl EncryptionSetup {
 
 /// Start the GUI: tidy old config keys, release a Windows console started
 /// only for us, and run the eframe window. Called by `application` (`rpool gui`).
-pub(crate) fn launch(startup_rclone: &str) -> Result<()> {
-    super::config_tidy::run();
+pub(crate) fn launch(startup_rclone: &str, from_login: bool) -> Result<()> {
+    // A leftover or duplicate OS trigger is a no-op before loading the GUI.
+    let _login_lock = if from_login {
+        let Some(lock) = crate::login_mount::launch_lock()? else { return Ok(()) };
+        Some(lock)
+    } else {
+        super::config_tidy::run();
+        None
+    };
     super::console::release_own_console();
     let startup_rclone = startup_rclone.to_string();
     let native_options = eframe::NativeOptions {
@@ -68,7 +75,7 @@ pub(crate) fn launch(startup_rclone: &str) -> Result<()> {
         native_options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let mut app = RpoolGui::new(&startup_rclone);
+            let mut app = RpoolGui::new(&startup_rclone, from_login);
             let restore = super::window_lifecycle::restore_callback(cc);
             #[cfg(target_os = "macos")]
             super::window_lifecycle::dock::install(&restore);
@@ -90,6 +97,10 @@ struct RpoolGui {
     task: TaskRunner,
     /// Background provider discovery and usage refresh.
     usage: UsageRefresh,
+    /// A desktop start starts opted-in pools once, after a short network grace period.
+    login_due: Option<std::time::Instant>,
+    /// A login start must not initiate unrelated automatic cloud provisioning.
+    suppress_automatic_encryption: bool,
     /// A provider/usage refresh should start once the previous one finished.
     refresh_pending: bool,
     /// Automatic provider encryption scheduling.
@@ -117,8 +128,12 @@ struct RpoolGui {
 
 impl RpoolGui {
     /// Load settings and language and start the first background discovery.
-    fn new(startup_rclone: &str) -> Self {
-        let state = state::load(startup_rclone);
+    fn new(startup_rclone: &str, from_login: bool) -> Self {
+        let mut state = state::load(startup_rclone);
+        state.login_choices = crate::login_mount::choices().unwrap_or_default();
+        if from_login {
+            state.page = Page::Drive;
+        }
         super::i18n::set_language(state.settings.language);
         let mut usage = UsageRefresh::default();
         usage.start(state.settings.rclone.clone(), state.settings.workers);
@@ -128,6 +143,8 @@ impl RpoolGui {
             state,
             task: TaskRunner::default(),
             usage,
+            login_due: from_login.then(|| std::time::Instant::now() + Duration::from_secs(8)),
+            suppress_automatic_encryption: from_login,
             refresh_pending: false,
             console_open: None,
             rclone_banner: Default::default(),
@@ -141,10 +158,9 @@ impl RpoolGui {
         }
     }
 
-    /// A drive is mounted (or a mount task runs) or a job runs: closing the
-    /// window would stop it.
+    /// A mount or job is pending or running: closing for real would stop it.
     fn busy(&self) -> bool {
-        self.state.mount.any_running() || self.task.is_running()
+        self.login_due.is_some() || self.state.mount.any_running() || self.task.is_running()
     }
 
     /// Shows and focuses the window (order matters: Windows cannot focus a
@@ -199,6 +215,9 @@ impl RpoolGui {
             .as_mut()
             .and_then(|connection| connection.poll());
         if let Some(result) = connection_result {
+            // A user-opened wizard is not unattended login discovery, even if
+            // its watcher failed after a provider may have been added.
+            self.suppress_automatic_encryption = false;
             self.state.providers.connection = None;
             self.refresh_pending = true;
             self.state.providers.setup_notice = Some(match result {
@@ -259,11 +278,13 @@ impl RpoolGui {
         if let Some(result) = self.usage.poll() {
             match result {
                 Ok(snapshot) => {
-                    self.encryption.discover(
-                        self.discovery_rclone.clone(),
-                        snapshot.catalog_signature,
-                        snapshot.needs_encryption,
-                    );
+                    if !self.suppress_automatic_encryption {
+                        self.encryption.discover(
+                            self.discovery_rclone.clone(),
+                            snapshot.catalog_signature,
+                            snapshot.needs_encryption,
+                        );
+                    }
                     self.state.usage_reports = snapshot.reports;
                     self.state.crypt_remotes = snapshot.crypt_remotes;
                     self.state.backing_remotes = snapshot.backing_remotes;
@@ -311,6 +332,9 @@ impl RpoolGui {
     /// Keep state polling active while minimized and after a visible UI
     /// interaction starts a new task (which happens after `logic` that frame).
     fn schedule_next_tick(&self, ctx: &egui::Context) {
+        if let Some(due) = self.login_due {
+            ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+        }
         if self.task.is_running()
             || self.rclone_banner.is_checking()
             || self.state.mount.any_running()
@@ -358,8 +382,14 @@ impl eframe::App for RpoolGui {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
                 }
-                CloseAction::Quit => self.state.mount.stop_all(),
+                CloseAction::Quit => {
+                    self.login_due = None;
+                    self.state.mount.stop_all();
+                }
             }
+        } else if !self.quitting && self.login_due.is_some_and(|due| std::time::Instant::now() >= due) {
+            self.login_due = None;
+            storage::mount::start_login_mounts(&mut self.state);
         }
         self.schedule_next_tick(ctx);
     }

@@ -45,6 +45,9 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
 /// capacity cards, cache recovery, conflicts and log.
 fn overview(ui: &mut egui::Ui, state: &mut GuiState) {
     super::sessions_strip::show(ui, state);
+    for notice in &state.login_notices {
+        theme::hint(ui, notice);
+    }
     super::status_bar::show(ui, state);
     super::layout_notice::show(ui, &state.mount);
     ui.add_space(theme::SUBSECTION_GAP);
@@ -52,6 +55,7 @@ fn overview(ui: &mut egui::Ui, state: &mut GuiState) {
         super::capacity_panel::show(ui, state);
         super::identity_summary::show(ui, state);
     });
+    super::login::show(ui, state);
     super::cache_recovery::show(ui, &mut state.mount);
     super::conflicts::show(ui, &state.mount);
     super::log::show(ui, &state.mount);

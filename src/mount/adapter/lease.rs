@@ -24,7 +24,7 @@ pub(super) struct MountIdentity {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 /// Durable state of the owned rclone process in `.rpool/mount-process.json`.
-/// Anything but a clean, confirmed exit blocks the next start (see [`MountLease::prepare`]).
+/// Anything but a clean, confirmed exit blocks the next start (see [`MountLease::prepare_for_mount`]).
 pub(super) enum LeaseState {
     /// Recorded just before spawning; outcome unknown if still present on the next start.
     Launching,
@@ -61,13 +61,25 @@ impl Drop for MountLease {
 }
 
 impl MountLease {
-    /// Locks the workspace's mount lease, refuses if a previous mount may still be live or
-    /// uncertain, and checks or creates `mount-identity.json`. Called by `MountProcess::start`.
+    /// Exercises the manual-mount lease policy in the adapter fixtures.
+    #[cfg(test)]
     pub(super) fn prepare(
         source: &Path,
         cache: &Path,
         target: &Path,
         webdav: &(String, String),
+    ) -> Result<Self> {
+        Self::prepare_for_mount(source, cache, target, webdav, false)
+    }
+
+    /// Locks the workspace lease before checking its prior state and mount identity.
+    /// A desktop login does not attempt to recover a prior lease.
+    pub(super) fn prepare_for_mount(
+        source: &Path,
+        cache: &Path,
+        target: &Path,
+        webdav: &(String, String),
+        login_mount: bool,
     ) -> Result<Self> {
         let metadata = source
             .parent()
@@ -93,7 +105,9 @@ impl MountLease {
             _lock: lock,
         };
         reject_link(&lease.path)?;
-        if lease.path.exists() {
+        if login_mount {
+            super::preflight_login(source.parent().context("workspace root missing")?)?;
+        } else if lease.path.exists() {
             let previous: LeaseState = serde_json::from_slice(&std::fs::read(&lease.path)?)
                 .context("invalid mount lease; inspect surviving mount before manual recovery")?;
             lease.recover_previous(&previous, &metadata, cache, target)?;

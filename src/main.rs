@@ -69,6 +69,8 @@ mod history;
 mod inventory;
 /// Resume journals for interrupted uploads and restores.
 mod journal;
+/// Explicit opt-in and desktop trigger for per-pool login mounting.
+mod login_mount;
 /// Shard integrity scan, group health and repair.
 mod maintenance;
 /// Archive manifests: loading, validation, replication and recovery.

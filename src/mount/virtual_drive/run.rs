@@ -41,7 +41,12 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
     };
     println!("Opening virtual workspace");
     // A pool migration may have adopted the drive into a new generation.
-    let adopted = crate::mount::adoption_fence::before_open(rclone, &args.pool, &args.workspace)?;
+    let adopted = crate::mount::adoption_fence::before_open(
+        rclone,
+        &args.pool,
+        &args.workspace,
+        args.login_mount,
+    )?;
     let cache_limit = args
         .cache_gib
         .checked_mul(1073741824)
@@ -177,11 +182,17 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         println!("Mount cancelled before native startup; local data retained");
         return Ok(());
     }
+    if args.login_mount {
+        crate::login_mount::preflight_start(
+            &drive.root,
+            args.mountpoint.as_deref().context("mountpoint required")?,
+        )?;
+    }
     // Lives until this function returns: registry entry and live status.
     let mut monitor = net_monitor(&drive, &args, frontend);
     // rclone may not replay its cache here (native frontend, or peers may
     // have written since), so RPool imports the unsaved writes itself.
-    drive.recover_previous_cache()?;
+    drive.recover_previous_cache(args.login_mount)?;
     if frontend != crate::cli::Frontend::Dav {
         let outcome = crate::mount::frontend::run_native(
             drive.clone(),
@@ -190,6 +201,7 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
                 mountpoint: args.mountpoint.as_deref().context("mountpoint required")?,
                 volume_name: &args.pool,
                 read_only: args.native_read_only,
+                login_mount: args.login_mount,
                 interval: std::time::Duration::from_secs(args.interval_seconds),
                 stop: &stop,
                 report: report.clone(),
@@ -206,9 +218,9 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
     }
     let _monitor = monitor;
     println!("Starting virtual filesystem and native mount");
-    let server = crate::mount::dav::Server::start(drive.clone())?;
-    let mut mount =
-        crate::mount::adapter::MountProcess::start(crate::mount::adapter::MountConfig {
+    let server = crate::mount::dav::Server::start(drive.clone(), args.login_mount)?;
+    let mut mount = crate::mount::adapter::MountProcess::start(
+        crate::mount::adapter::MountConfig {
             rclone: rclone.into(),
             anchor_dir: drive.root.join("anchor"),
             cache_dir: drive.root.join("vfs-cache"),
@@ -217,7 +229,9 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
             target: args.mountpoint.context("mountpoint required")?,
             webdav: (format!("http://{}/", server.address), server.token.clone()),
             volume_name: Some(args.pool.clone()),
-        })?;
+        },
+        args.login_mount,
+    )?;
     println!("Pool sync ready: metadata inside {} pool roots; no coordinator. File bytes download on demand; no distributed locking guarantee.", drive.pool_sync_roots.len());
     let start = std::time::Instant::now();
     let mut ready = false;

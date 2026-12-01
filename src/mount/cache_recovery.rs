@@ -93,8 +93,8 @@ impl VirtualDrive {
     /// Freezes a leftover rclone cache and recovers every unfinished frozen
     /// cache of this workspace. Run under the workspace lock, after `pull`
     /// and before any frontend starts.
-    pub(crate) fn recover_previous_cache(&self) -> Result<Vec<RecoveryReport>> {
-        super::adapter::preflight_virtual(&self.root)?;
+    pub(crate) fn recover_previous_cache(&self, login_mount: bool) -> Result<Vec<RecoveryReport>> {
+        super::adapter::preflight_mount(&self.root, login_mount)?;
         let recovery = self.root.join("recovered-native-cache");
         self.freeze_cache(&recovery)?;
         if !recovery.exists() {

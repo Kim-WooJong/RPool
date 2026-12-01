@@ -38,7 +38,7 @@ fn waiting_requests_and_idle_connections_never_stall_others() {
     use std::time::{Duration, Instant};
     let temp = tempfile::tempdir().unwrap();
     let drive = Arc::new(super::super::virtual_drive::fixture(temp.path()));
-    let server = Arc::new(Server::start(drive.clone()).unwrap());
+    let server = Arc::new(Server::start(drive.clone(), false).unwrap());
     let listing = || {
         let server = server.clone();
         std::thread::spawn(move || request(&server, "PROPFIND", "/", "Depth: 1\r\n", b"", true))
@@ -134,7 +134,7 @@ fn fragmented_write_is_one_seal_and_short_body_is_not_sealed() {
 fn range_put_checks_body_length_not_resulting_file_length() {
     let temp = tempfile::tempdir().unwrap();
     let drive = Arc::new(super::super::virtual_drive::fixture(temp.path()));
-    let server = Server::start(drive.clone()).unwrap();
+    let server = Server::start(drive.clone(), false).unwrap();
     assert!(request(&server, "PUT", "/file", "", b"abcdef", true).starts_with("HTTP/1.1 201"));
     let response = request(
         &server,
@@ -163,7 +163,7 @@ fn range_put_checks_body_length_not_resulting_file_length() {
 fn repeated_full_prefix_puts_have_distinct_acknowledged_revisions() {
     let temp = tempfile::tempdir().unwrap();
     let drive = Arc::new(super::super::virtual_drive::fixture(temp.path()));
-    let server = Server::start(drive.clone()).unwrap();
+    let server = Server::start(drive.clone(), false).unwrap();
     for prefix in 1..=16 {
         let body = vec![b'x'; prefix * 32768];
         let response = request(&server, "PUT", "/file", "", &body, true);
@@ -198,7 +198,7 @@ fn real_http_auth_put_range_listing_and_quota() {
             .as_secs(),
         ..Default::default()
     });
-    let server = Server::start(drive.clone()).unwrap();
+    let server = Server::start(drive.clone(), false).unwrap();
     assert!(request(&server, "GET", "/file", "", b"", false).starts_with("HTTP/1.1 401"));
     assert!(request(&server, "PUT", "/file", "", b"hello", true).starts_with("HTTP/1.1 201"));
     assert_eq!(drive.state.lock().unwrap().pending.len(), 1);
@@ -306,7 +306,7 @@ fn pool_sync_http_range_requests_never_mix_replaced_revisions() {
     fixture.pool_sync_roots = vec!["crypt:pool".into()];
     fixture.state.lock().unwrap().version = 6;
     let drive = Arc::new(fixture);
-    let server = Server::start(drive.clone()).unwrap();
+    let server = Server::start(drive.clone(), false).unwrap();
     assert!(request(&server, "PUT", "/file", "", b"abcdef", true).starts_with("HTTP/1.1 201"));
     let first = request(&server, "GET", "/file", "Range: bytes=0-2\r\n", b"", true);
     assert!(

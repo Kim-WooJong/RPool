@@ -1,6 +1,8 @@
-# rpool v2.23.1
+# rpool v2.24.0
 
-This patch automatically reclaims verified local write-spool images after the upload and its metadata publication finish. The mounted drive retries independently of the publisher; it retains pending writes and open-reader images, and does not clear the separate read cache. See the [v2.23.1 release notes](CHANGELOG.md#2231--2026-11-29).
+Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
+
+The automatic cleanup added in v2.23.1 still reclaims only verified local write-spool images after upload and metadata publication. Pending writes, open-reader images, and the separate read cache are preserved.
 
 ### Compatibility notes from v2.23.0
 

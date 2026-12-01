@@ -66,6 +66,9 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value = "rclone")]
     pub(crate) rclone: String,
 
+    /// Launch from an explicitly configured desktop login entry.
+    #[arg(long, hide = true)]
+    pub(crate) login_auto_mount: bool,
     #[command(subcommand)]
     /// Subcommand to run; `None` launches the GUI.
     pub(crate) command: Option<Commands>,

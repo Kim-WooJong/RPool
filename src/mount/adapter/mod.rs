@@ -40,7 +40,9 @@ use lease::sync_metadata_directory;
 use lease::{reject_link, LeaseState, MountLease};
 pub(crate) use liveness::process_alive;
 use mount_log::{open_mount_log, MountLog};
-pub(crate) use mountpoint::{preflight_virtual, validate_mountpoint};
+#[cfg(windows)]
+pub(crate) use mountpoint::validate_free_drive_letter;
+pub(crate) use mountpoint::{preflight_login, preflight_mount, preflight_virtual, validate_mountpoint};
 #[cfg(target_os = "macos")]
 use options::check_nfsmount_version;
 use options::{configure_cache, kernel_mount_options, native_mount_command};

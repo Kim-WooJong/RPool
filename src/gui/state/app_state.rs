@@ -46,6 +46,10 @@ pub(crate) struct GuiState {
     pub(crate) metadata: crate::gui::screens::storage::metadata_card::MetadataForm,
     /// Drive page settings and running mount sessions.
     pub(crate) mount: crate::gui::screens::storage::mount::MountForm,
+    /// Per-pool opt-in read from a separate machine-local store.
+    pub(crate) login_choices: crate::login_mount::Choices,
+    /// Feedback from login launch or an explicit setting change.
+    pub(crate) login_notices: Vec<String>,
     /// Monitoring page state.
     pub(crate) monitoring: crate::gui::screens::monitoring::MonitoringState,
     /// Settings › Portable configuration form.
@@ -112,6 +116,8 @@ impl GuiState {
             speed_test: Default::default(),
             metadata: Default::default(),
             mount,
+            login_choices: Default::default(),
+            login_notices: Vec::new(),
             monitoring: Default::default(),
             portable: Default::default(),
             network: Default::default(),
