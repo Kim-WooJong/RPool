@@ -49,6 +49,160 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 #[ignore = "requires rclone; sets process environment"]
+fn directory_move_converges_after_partial_publication_and_reopen() {
+    use super::fs_core::FsError;
+    use super::virtual_drive::VirtualDrive;
+
+    let rclone = rclone();
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    fs::create_dir(&config).unwrap();
+    let conf = temp.path().join("rclone.conf");
+    let password = String::from_utf8(run(&rclone, &["obscure", "local-move-test"])).unwrap();
+    let mut remotes = String::new();
+    for i in 1..=2 {
+        let dir = temp.path().join(format!("data{i}"));
+        fs::create_dir(&dir).unwrap();
+        remotes.push_str(&format!(
+            "[b{i}]\ntype = local\n\n[c{i}]\ntype = crypt\nremote = b{i}:{}\npassword = {}\n\n",
+            dir.display(),
+            password.trim(),
+        ));
+    }
+    fs::write(&conf, remotes).unwrap();
+    // SAFETY: ignored integration test, run with --test-threads=1.
+    unsafe {
+        std::env::set_var("RPOOL_CONFIG_DIR", &config);
+        std::env::set_var("RCLONE_CONFIG", &conf);
+    }
+    crate::storage::admin::domains::update(
+        &["b1=a1".into(), "b2=a2".into()],
+        &["b1=g1".into(), "b2=g2".into()],
+    )
+    .unwrap();
+    let mut pools = crate::pool::load_pool_store().unwrap();
+    pools.pools.insert(
+        "move-test".into(),
+        PoolDefinition {
+            remotes: vec!["c1:".into(), "c2:".into()],
+            data_shards: 1,
+            parity_shards: 1,
+            shard_size: crate::models::shard_size::ShardSize::from_mib(1).unwrap(),
+            ..PoolDefinition::default()
+        },
+    );
+    crate::pool::save_pool_store(&pools).unwrap();
+
+    for (case, reopen) in [("live", false), ("reopen", true)] {
+        let a_path = temp.path().join(format!("{case}-a"));
+        let b_path = temp.path().join(format!("{case}-b"));
+        let open = |path: &Path, worker| {
+            Arc::new(VirtualDrive::open(&rclone, "move-test", path, worker, 64 << 20).unwrap())
+        };
+        let mut a = open(&a_path, "pc-a");
+        let mut b = open(&b_path, "pc-b");
+        let mut ac = FsCore::new(a.clone()).unwrap();
+        let mut bc = FsCore::new(b.clone()).unwrap();
+        let from = format!("incoming/{case}/project");
+        let to = format!("sorted/{case}/project");
+        let empty = format!("empty-{case}");
+        let expected = [
+            ("one.txt", b"alpha".as_slice()),
+            ("src/two.txt", b"beta".as_slice()),
+        ];
+        for dir in [from.clone(), format!("{from}/empty"), format!("{from}/src")] {
+            ac.mkdir(&dir).unwrap();
+        }
+        for (name, bytes) in expected {
+            let h = ac
+                .open(
+                    &format!("{from}/{name}"),
+                    Access::Write {
+                        truncate: true,
+                        append: false,
+                    },
+                    true,
+                    false,
+                )
+                .unwrap();
+            ac.write_at(h, 0, bytes).unwrap();
+            ac.release(h).unwrap();
+        }
+        a.sync().unwrap();
+        b.pull().unwrap();
+        assert_eq!(bc.readdir(&from).unwrap().len(), 3);
+        assert!(matches!(bc.lookup(&to), Err(FsError::NotFound)));
+
+        ac.rename(&from, &to).unwrap();
+        ac.mkdir(&empty).unwrap();
+        assert!(matches!(ac.lookup(&from), Err(FsError::NotFound)));
+        let (id, event) = {
+            let state = a.state.lock().unwrap();
+            let (id, event) = state
+                .events
+                .iter()
+                .find(|(_, e)| e.path == format!("{to}/one.txt"))
+                .unwrap();
+            (id.clone(), serde_json::to_vec(event).unwrap())
+        };
+        // Expose only the first destination event on one test replica.
+        // Neither its source tombstone nor separate folder records have landed yet.
+        a.pool_transports().unwrap()[0]
+            .publish(&id, &event)
+            .unwrap();
+        b.pull().unwrap();
+        assert!(bc.lookup(&format!("{from}/one.txt")).is_ok());
+        assert!(bc.lookup(&format!("{to}/one.txt")).is_ok());
+        assert!(matches!(bc.lookup(&empty), Err(FsError::NotFound)));
+        eprintln!("{case}: two paths before all records are published");
+
+        if reopen {
+            drop(ac);
+            drop(bc);
+            drop(a);
+            drop(b);
+            a = open(&a_path, "pc-a");
+            b = open(&b_path, "pc-b");
+            ac = FsCore::new(a.clone()).unwrap();
+            bc = FsCore::new(b.clone()).unwrap();
+            assert!(bc.lookup(&format!("{from}/one.txt")).is_ok());
+            assert!(bc.lookup(&format!("{to}/one.txt")).is_ok());
+        }
+        a.sync().unwrap();
+        b.pull().unwrap();
+        for core in [&ac, &bc] {
+            assert!(matches!(core.lookup(&from), Err(FsError::NotFound)));
+            assert_eq!(core.readdir(&to).unwrap().len(), 3);
+            assert!(core.readdir(&format!("{to}/empty")).unwrap().is_empty());
+            assert!(core.readdir(&empty).unwrap().is_empty());
+            for (name, bytes) in expected {
+                let h = core
+                    .open(&format!("{to}/{name}"), Access::Read, false, false)
+                    .unwrap();
+                assert_eq!(core.read_at(h, 0, 4096).unwrap(), bytes);
+                core.release(h).unwrap();
+            }
+        }
+        let from_prefix = format!("{from}/");
+        let to_prefix = format!("{to}/");
+        for drive in [&a, &b] {
+            assert_eq!(
+                drive
+                    .view()
+                    .unwrap()
+                    .keys()
+                    .filter(|p| p.starts_with(&from_prefix) || p.starts_with(&to_prefix))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                [format!("{to}/one.txt"), format!("{to}/src/two.txt")]
+            );
+        }
+        eprintln!("{case}: old tree gone, exact file bytes and both empty directories present");
+    }
+}
+
+#[test]
+#[ignore = "requires rclone; sets process environment"]
 fn native_crypt_mount_uploads_encrypted_objects_readable_through_rclone_crypt() {
     let rclone = rclone();
     let temp = tempfile::tempdir().unwrap();

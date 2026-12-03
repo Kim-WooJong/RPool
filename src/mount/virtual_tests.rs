@@ -458,6 +458,87 @@ fn folder_move_checkpoints_all_children_together_and_preserves_empty_directories
 }
 
 #[test]
+fn directory_rename_retires_hidden_source_folder_records() {
+    let root = tempfile::tempdir().unwrap();
+    let drive = fixture(root.path());
+    drive.state.lock().unwrap().seed_folders().unwrap();
+    drive.create_directory("K/Sub/empty").unwrap();
+    drive.create_directory("keep/unrelated").unwrap();
+    let intent = write(&drive, "K/sub", b"file");
+    drive
+        .commit_uploaded(&intent, Some(content(b"file")))
+        .unwrap();
+
+    let previous = drive.state.lock().unwrap().folder_records.clone();
+    assert!(!drive.state.lock().unwrap().directories.contains("K"));
+    drive.rename_directory("K", "moved").unwrap();
+    assert_eq!(
+        drive.view().unwrap().keys().collect::<Vec<_>>(),
+        vec!["moved/sub"]
+    );
+    let restored = Namespace::load(root.path(), "tester").unwrap();
+    assert!(
+        !restored
+            .directories
+            .iter()
+            .any(|p| { p.split('/').next().unwrap().to_lowercase() == "k" }),
+        "the hidden old subtree must not reappear after the file moves"
+    );
+    assert!(restored.directories.contains("keep/unrelated"));
+    assert!(!restored.directories.contains("moved/Sub"));
+    assert!(!restored.directories.contains("moved/Sub/empty"));
+    let live = super::folders::heads(&restored.folder_records, "K/Sub/empty");
+    assert_eq!(live.len(), 1);
+    assert!(!restored.folder_records[&live[0]].present);
+    assert!(restored.folder_records[&live[0]]
+        .parents
+        .iter()
+        .all(|id| previous.contains_key(id)));
+    assert!(
+        super::folders::heads(&restored.folder_records, "moved/Sub/empty")
+            .iter()
+            .any(|id| restored.folder_records[id].present)
+    );
+}
+
+#[test]
+fn directory_rename_case_only_retires_variants_before_recreating() {
+    let root = tempfile::tempdir().unwrap();
+    let drive = fixture(root.path());
+    drive.state.lock().unwrap().seed_folders().unwrap();
+    for path in ["parent/Docs", "parent/Docs/x", "parent/docs/y"] {
+        drive.create_directory(path).unwrap();
+    }
+    assert!(drive
+        .state
+        .lock()
+        .unwrap()
+        .directories
+        .contains("parent/Docs/x"));
+    assert!(!drive
+        .state
+        .lock()
+        .unwrap()
+        .directories
+        .contains("parent/docs/y"));
+
+    drive
+        .rename_directory("parent/Docs", "parent/docs")
+        .unwrap();
+    let restored = Namespace::load(root.path(), "tester").unwrap();
+    for path in ["parent/docs", "parent/docs/x", "parent/docs/y"] {
+        assert!(restored.directories.contains(path), "missing {path}");
+        let heads = super::folders::heads(&restored.folder_records, path);
+        assert_eq!(heads.len(), 1);
+        assert!(restored.folder_records[&heads[0]].present);
+    }
+    assert!(!restored.directories.contains("parent/Docs"));
+    let heads = super::folders::heads(&restored.folder_records, "parent/Docs");
+    assert_eq!(heads.len(), 1);
+    assert!(!restored.folder_records[&heads[0]].present);
+}
+
+#[test]
 fn directory_rename_back_descends_from_tombstones_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let d = fixture(temp.path());

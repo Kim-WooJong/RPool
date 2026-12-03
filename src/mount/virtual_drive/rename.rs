@@ -170,7 +170,11 @@ impl VirtualDrive {
         if from == to {
             return Ok(());
         }
-        if to.starts_with(&format!("{from}/")) || from.starts_with(&format!("{to}/")) {
+        let folded_from = from.to_lowercase();
+        let folded_to = to.to_lowercase();
+        if folded_to.starts_with(&format!("{folded_from}/"))
+            || folded_from.starts_with(&format!("{folded_to}/"))
+        {
             bail!("overlapping directory move");
         }
         let view = self.view()?;
@@ -200,15 +204,38 @@ impl VirtualDrive {
         }
         let mut state = self.state.lock().unwrap();
         let mut next = state.clone();
-        let directories: Vec<_> = next
+        // The projected directory list can hide a live record behind a file
+        // or another spelling. Move those known heads too, or moving the
+        // file away can reveal the old tree again. Match whole components:
+        // a case-equivalent component can have a different UTF-8 length.
+        let source: Vec<_> = from.split('/').map(str::to_lowercase).collect();
+        let directories: BTreeMap<_, _> = next
             .directories
             .iter()
-            .filter(|p| p.as_str() == from || p.starts_with(&prefix))
-            .cloned()
+            .map(String::as_str)
+            .chain(super::super::folders::live_paths(&next.folder_records))
+            .filter_map(|directory| {
+                let mut components = directory.splitn(source.len() + 1, '/');
+                if !source.iter().all(|folded| {
+                    components
+                        .next()
+                        .is_some_and(|p| p.to_lowercase() == *folded)
+                }) {
+                    return None;
+                }
+                let target = components
+                    .next()
+                    .map_or_else(|| to.to_owned(), |tail| format!("{to}/{tail}"));
+                Some((directory.to_owned(), target))
+            })
             .collect();
-        for directory in directories {
-            next.remove_folder(&directory)?;
-            next.add_folder(&format!("{to}{}", &directory[from.len()..]))?;
+        // Retire all source variants before adding targets, also for a
+        // case-only folder move whose source and destination fold together.
+        for directory in directories.keys() {
+            next.remove_folder(directory)?;
+        }
+        for target in directories.values() {
+            next.add_folder(target)?;
         }
         let mut new_pins = vec![];
         for (name, destination, deletion, content) in changes {

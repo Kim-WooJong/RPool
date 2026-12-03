@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 2.24.1 — 2026-12-03
+
+- Fix old paths reappearing after a folder move when a file or a
+  case-insensitive name collision hid an original folder record. Include
+  known hidden records in the move and record their removal at the source.
+- No drive-format change. Cross-PC moves still synchronize asynchronously;
+  the old and new paths can both appear during a partial update. This
+  release does not change upload timing or the sync-status display.
+
 ## 2.24.0 — 2026-12-01
 
 - Add **Drive → Mount at login**. Each approved pool is tried once after a

@@ -1,4 +1,6 @@
-# rpool v2.24.0
+# rpool v2.24.1
+
+This patch fixes an old folder path reappearing after a move when a file or case conflict had hidden a folder record. It does not change the drive format or make synchronization across PCs atomic. See the [v2.24.1 release notes](CHANGELOG.md#2241--2026-12-03).
 
 Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
 

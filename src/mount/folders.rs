@@ -71,10 +71,8 @@ pub(crate) fn heads(records: &Records, path: &str) -> Vec<String> {
         .collect()
 }
 
-/// An add wins against a concurrent removal. A file always wins against a
-/// colliding folder, and file-implied spelling wins against case variants.
-pub(crate) fn projected(records: &Records, files: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut candidates = BTreeSet::new();
+/// Paths with a live add head, before file and case collisions hide them.
+pub(crate) fn live_paths(records: &Records) -> impl Iterator<Item = &str> {
     let referenced: BTreeSet<(&str, &str)> = records
         .values()
         .flat_map(|r| {
@@ -83,12 +81,20 @@ pub(crate) fn projected(records: &Records, files: &BTreeSet<String>) -> BTreeSet
                 .map(move |parent| (r.path.as_str(), parent.as_str()))
         })
         .collect();
-    for (id, record) in records {
-        if record.present && !referenced.contains(&(record.path.as_str(), id.as_str())) {
-            candidates.insert(record.path.clone());
-            for (index, _) in record.path.match_indices('/') {
-                candidates.insert(record.path[..index].to_owned());
-            }
+    records.iter().filter_map(move |(id, record)| {
+        let path = record.path.as_str();
+        (record.present && !referenced.contains(&(path, id.as_str()))).then_some(path)
+    })
+}
+
+/// An add wins against a concurrent removal. A file always wins against a
+/// colliding folder, and file-implied spelling wins against case variants.
+pub(crate) fn projected(records: &Records, files: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut candidates = BTreeSet::new();
+    for path in live_paths(records) {
+        candidates.insert(path.to_owned());
+        for (index, _) in path.match_indices('/') {
+            candidates.insert(path[..index].to_owned());
         }
     }
     let mut file_names = BTreeSet::new();
