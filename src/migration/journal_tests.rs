@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct Fake {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     down: AtomicBool,
+    body_missing: AtomicBool,
 }
 impl Fake {
     fn check(&self) -> Result<()> {
@@ -40,12 +41,22 @@ impl JournalStore for Fake {
     }
     fn read(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>> {
         self.check()?;
+        if self.body_missing.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         Ok(self
             .objects
             .lock()
             .unwrap()
             .get(&format!("{migration}/{rel}"))
             .cloned())
+    }
+    fn read_strict(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(
+            !self.body_missing.load(Ordering::SeqCst),
+            "observed marker body became unavailable"
+        );
+        self.read(migration, rel)
     }
     fn create(&self, migration: &str, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         self.check()?;
@@ -69,6 +80,32 @@ impl JournalStore for Fake {
             .map(str::to_owned)
             .collect())
     }
+}
+
+#[test]
+fn folder_checkpoint_migration_scan_requires_every_replica() {
+    let first = Arc::new(Fake::default());
+    let second = Arc::new(Fake::default());
+    second.put_raw("migration/drive-freeze.json", b"freeze evidence");
+    let cloud: Vec<Arc<dyn JournalStore>> = vec![first, second.clone()];
+    assert!(list_ids_strict(&cloud).unwrap().contains("migration"));
+    let journal = Journal::with_stores("p", "migration", cloud.clone(), None).unwrap();
+    assert_eq!(
+        journal.documents_strict("drive-freeze.json").unwrap(),
+        [b"freeze evidence".to_vec()]
+    );
+    second.down.store(true, Ordering::SeqCst);
+    assert!(list_ids_strict(&cloud).is_err());
+    assert!(journal.documents_strict("drive-freeze.json").is_err());
+    assert!(journal.records_strict().is_err());
+    second.down.store(false, Ordering::SeqCst);
+    second.body_missing.store(true, Ordering::SeqCst);
+    assert!(list_ids_strict(&cloud).unwrap().contains("migration"));
+    assert!(second
+        .read("migration", "drive-freeze.json")
+        .unwrap()
+        .is_none());
+    assert!(journal.documents_strict("drive-freeze.json").is_err());
 }
 
 fn policy() -> PoolDefinition {
@@ -580,7 +617,6 @@ esac
     }
 }
 
-
 /// Test-only rendezvous: records overlap, not filesystem or scheduler speed.
 struct OverlapGate {
     expected: usize,
@@ -590,7 +626,12 @@ struct OverlapGate {
 }
 impl OverlapGate {
     fn new(expected: usize, timeout: std::time::Duration) -> Arc<Self> {
-        Arc::new(Self { expected, timeout, state: Mutex::new((0, false, false)), wake: std::sync::Condvar::new() })
+        Arc::new(Self {
+            expected,
+            timeout,
+            state: Mutex::new((0, false, false)),
+            wake: std::sync::Condvar::new(),
+        })
     }
     fn arrive(&self) {
         let mut state = self.state.lock().unwrap();
@@ -600,7 +641,10 @@ impl OverlapGate {
             self.wake.notify_all();
         }
         if !state.1 {
-            let (mut state, timed) = self.wake.wait_timeout_while(state, self.timeout, |s| !s.1).unwrap();
+            let (mut state, timed) = self
+                .wake
+                .wait_timeout_while(state, self.timeout, |s| !s.1)
+                .unwrap();
             if timed.timed_out() && !state.1 {
                 state.1 = true;
                 state.2 = true;
@@ -621,32 +665,65 @@ struct GatedStore {
     first_read: AtomicBool,
 }
 impl JournalStore for GatedStore {
-    fn label(&self) -> String { self.inner.label() }
-    fn list_migrations(&self) -> Result<Vec<String>> { self.inner.list_migrations() }
+    fn label(&self) -> String {
+        self.inner.label()
+    }
+    fn list_migrations(&self) -> Result<Vec<String>> {
+        self.inner.list_migrations()
+    }
     fn read(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>> {
-        if !self.first_read.swap(true, Ordering::SeqCst) { self.reads.arrive(); }
+        if !self.first_read.swap(true, Ordering::SeqCst) {
+            self.reads.arrive();
+        }
         self.inner.read(migration, rel)
     }
-    fn create(&self, migration: &str, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> { self.inner.create(migration, rel, bytes) }
+    fn create(&self, migration: &str, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner.create(migration, rel, bytes)
+    }
     fn list_records(&self, migration: &str) -> Result<Vec<String>> {
         self.listings.arrive();
         self.inner.list_records(migration)
     }
 }
-fn gated_journal(stores: &[Arc<Slow>], cache: &Path) -> (Journal, Arc<OverlapGate>, Arc<OverlapGate>) {
+fn gated_journal(
+    stores: &[Arc<Slow>],
+    cache: &Path,
+) -> (Journal, Arc<OverlapGate>, Arc<OverlapGate>) {
     let listings = OverlapGate::new(stores.len(), std::time::Duration::from_secs(30));
-    let readable = stores.iter().filter(|s| !s.inner.down.load(Ordering::SeqCst)).count();
+    let readable = stores
+        .iter()
+        .filter(|s| !s.inner.down.load(Ordering::SeqCst))
+        .count();
     let reads = OverlapGate::new(readable, std::time::Duration::from_secs(30));
-    let cloud = stores.iter().map(|s| Arc::new(GatedStore { inner: Arc::clone(s), listings: Arc::clone(&listings), reads: Arc::clone(&reads), first_read: AtomicBool::new(false) }) as Arc<dyn JournalStore>).collect();
+    let cloud = stores
+        .iter()
+        .map(|s| {
+            Arc::new(GatedStore {
+                inner: Arc::clone(s),
+                listings: Arc::clone(&listings),
+                reads: Arc::clone(&reads),
+                first_read: AtomicBool::new(false),
+            }) as Arc<dyn JournalStore>
+        })
+        .collect();
     let cache = Arc::new(LocalStore::new(cache.join("p"))) as Arc<dyn JournalStore>;
-    (Journal::with_stores("p", "m1", cloud, Some(cache)).unwrap(), listings, reads)
+    (
+        Journal::with_stores("p", "m1", cloud, Some(cache)).unwrap(),
+        listings,
+        reads,
+    )
 }
 
 #[test]
 fn overlap_gate_rejects_serial_listing_and_read_controls() {
     for expected in [4, 3] {
         let gate = OverlapGate::new(expected, std::time::Duration::from_millis(20));
-        for _ in 0..expected { gate.arrive(); }
-        assert!(!gate.complete(), "sequential arrivals must not prove overlap");
+        for _ in 0..expected {
+            gate.arrive();
+        }
+        assert!(
+            !gate.complete(),
+            "sequential arrivals must not prove overlap"
+        );
     }
 }

@@ -3,11 +3,12 @@
 //! copy". Versions whose data is gone are greyed with the reason.
 
 use super::state::{Change, HistoryForm};
-use super::{args, badges, changes, clock, format, paths};
+use super::{args, badges, changes, clock, export, format, live_version, paths};
 use crate::drive_history::model::{VersionEntry, VersionKind};
 use crate::gui::i18n::{tr, trf};
 use crate::gui::task::TaskRunner;
 use crate::gui::theme;
+use crate::pool::browse::FileVersion;
 use crate::presentation::format_bytes;
 use eframe::egui;
 
@@ -40,13 +41,17 @@ pub(crate) fn show(
     task: &mut TaskRunner,
     rclone: &str,
     narrow: bool,
+    observed: Option<&FileVersion>,
+    actions_ready: bool,
 ) {
+    let can_save = history.export.is_none();
     let Some(panel) = history.versions.as_mut() else {
         return;
     };
     let (folder, name) = paths::split(&panel.path);
     let mut close = false;
     let mut restore = None;
+    let mut save_local = None;
     theme::card(ui).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -72,10 +77,20 @@ pub(crate) fn show(
         });
         ui.add(egui::Label::new(egui::RichText::new(format!("📄 {name}")).strong()).truncate());
         ui.add(egui::Label::new(egui::RichText::new(&folder).weak()).truncate());
-        theme::hint(
-            ui,
-            tr("Restoring keeps the current content as a version, so nothing is lost."),
-        );
+        save_local = live_version::panel(ui, observed, can_save);
+        let updating = panel.fetch.is_loading() || panel.fetch.stale;
+        if panel.outdated() {
+            theme::hint(
+                ui,
+                tr("This file changed. The history below may be out of date."),
+            );
+        }
+        if ui
+            .add_enabled(!updating, egui::Button::new(tr("Refresh version history")))
+            .clicked()
+        {
+            panel.fetch.stale = true;
+        }
         ui.add_space(theme::SUBSECTION_GAP);
         let versions = match &panel.fetch.value {
             None => {
@@ -100,16 +115,14 @@ pub(crate) fn show(
             }
             Some(Ok(versions)) => versions,
         };
+        if panel.selected.as_ref().is_some_and(|id| {
+            !panel.outdated() && !updating && !versions.iter().any(|v| &v.id == id)
+        }) {
+            panel.selected = None;
+        }
         if versions.is_empty() {
             ui.weak(tr("No earlier versions of this file are recorded."));
             return;
-        }
-        if panel
-            .selected
-            .as_ref()
-            .is_some_and(|id| !versions.iter().any(|v| &v.id == id))
-        {
-            panel.selected = None;
         }
         let now = crate::utils::now_unix();
         let offset = clock::offset();
@@ -120,7 +133,21 @@ pub(crate) fn show(
             .as_deref()
             .and_then(|id| versions.iter().find(|v| v.id == id));
         let (can_restore, can_copy) = allowed(chosen);
-        let idle = !task.is_running();
+        let aligned = versions
+            .iter()
+            .any(|version| matches_current(observed, version));
+        let reliable = actions_ready && !updating && !panel.outdated();
+        if !aligned
+            && observed.is_some_and(|file| {
+                file.visible.is_some() && file.conflict.is_none() && file.pending.is_none()
+            })
+        {
+            theme::hint(
+                ui,
+                tr("The file listing and version history differ. Refresh them before restoring."),
+            );
+        }
+        let idle = !task.is_running() && reliable && aligned;
         ui.horizontal_wrapped(|ui| {
             if theme::primary_button(ui, idle && can_restore, tr("Restore this version"))
                 .on_hover_text(tr("Make the selected version the current one."))
@@ -137,13 +164,21 @@ pub(crate) fn show(
             {
                 restore = chosen.map(|v| (v.id.clone(), true));
             }
-            if panel.fetch.is_loading() {
+            if can_save
+                && chosen.is_some_and(|v| v.restorable && v.kind != VersionKind::Deleted)
+                && ui
+                    .button(tr("Save selected version as a local copy…"))
+                    .clicked()
+            {
+                save_local = chosen.map(|v| v.id.clone());
+            }
+            if panel.fetch.is_loading() || !can_save {
                 ui.spinner();
             }
         });
         match chosen {
             None => theme::hint(ui, tr("Select a version to restore it.")),
-            Some(v) if v.current && v.restorable => {
+            Some(v) if reliable && matches_current(observed, v) && v.restorable => {
                 theme::hint(ui, tr("This is the current version."));
             }
             Some(v) => {
@@ -161,7 +196,7 @@ pub(crate) fn show(
             .show(ui, |ui| {
                 for version in versions {
                     let selected = panel.selected.as_deref() == Some(version.id.as_str());
-                    if entry(ui, version, selected, now, offset).clicked() {
+                    if entry(ui, version, selected, now, offset, observed, reliable).clicked() {
                         clicked = Some(version.id.clone());
                     }
                 }
@@ -174,6 +209,8 @@ pub(crate) fn show(
     let path = panel.path.clone();
     if close {
         history.versions = None;
+    } else if let Some(id) = save_local {
+        export::start(history, rclone, &pool, id.clone(), &copy_name(&name, &id));
     } else if let Some((id, as_copy)) = restore {
         let change = Change::Version {
             name: name.clone(),
@@ -184,6 +221,31 @@ pub(crate) fn show(
     }
 }
 
+fn matches_current(observed: Option<&FileVersion>, version: &VersionEntry) -> bool {
+    version.current
+        && observed.is_some_and(|file| {
+            file.conflict.is_none()
+                && file.pending.is_none()
+                && file.visible.as_ref().is_some_and(|r| r.id == version.id)
+        })
+}
+
+fn copy_name(name: &str, id: &str) -> String {
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or(name);
+    let short = live_version::short_id(id);
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .filter(|v| v.len() <= 40);
+    let suffix = ext.map_or_else(|| format!("-{short}"), |ext| format!("-{short}.{ext}"));
+    let mut end = stem.len().min(255 - suffix.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &stem[..end])
+}
+
 /// One timeline entry; greyed when its data is gone.
 fn entry(
     ui: &mut egui::Ui,
@@ -191,6 +253,8 @@ fn entry(
     selected: bool,
     now: u64,
     offset: i64,
+    observed: Option<&FileVersion>,
+    reliable: bool,
 ) -> egui::Response {
     let p = theme::pal(ui);
     let gone = unavailable(version);
@@ -214,8 +278,24 @@ fn entry(
             }
             ui.horizontal_wrapped(|ui| {
                 badges::kind(ui, version.kind);
-                if version.current {
-                    badges::current(ui);
+                if let Some(file) = observed {
+                    if let Some(group) = &file.conflict {
+                        if group
+                            .branches
+                            .iter()
+                            .any(|branch| branch.revision == version.id)
+                        {
+                            ui.weak(tr("Concurrent version"));
+                        } else if file.visible.as_ref().is_some_and(|r| r.id == version.id) {
+                            ui.weak(tr("Common original"));
+                        }
+                    } else if file.visible.as_ref().is_some_and(|r| r.id == version.id) {
+                        if reliable && matches_current(observed, version) {
+                            badges::current(ui);
+                        } else {
+                            ui.weak(tr("Last observed in the Explorer"));
+                        }
+                    }
                 }
                 let (age, at) = format::when(now, version.time_unix, offset);
                 ui.label(egui::RichText::new(age).strong())
@@ -250,6 +330,32 @@ fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_observed_revision_is_not_labeled_current() {
+        use crate::pool::browse::{LocalChange, ObservedRevision};
+        let history = super::super::sample::versions("/a.txt", 1_000_000_000);
+        let mut observed = FileVersion {
+            visible: Some(ObservedRevision {
+                id: history[1].id.clone(),
+                worker: "a".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!history.iter().any(|v| matches_current(Some(&observed), v)));
+        observed.visible.as_mut().unwrap().id = history[0].id.clone();
+        assert!(matches_current(Some(&observed), &history[0]));
+        observed.pending = Some(LocalChange::Saved);
+        assert!(!matches_current(Some(&observed), &history[0]));
+    }
+
+    #[test]
+    fn version_copy_name_keeps_extension_within_utf8_limit() {
+        let name = copy_name(&format!("{}.docx", "글".repeat(83)), "0123456789abcdef");
+        assert!(name.len() <= 255);
+        assert!(name.ends_with("-0123456789.docx"));
+        assert!(crate::mount::history_bridge::valid_path(&name).is_ok());
+    }
 
     #[test]
     fn restore_rules() {

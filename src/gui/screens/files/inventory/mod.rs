@@ -3,14 +3,18 @@
 //! Entry point `show`, called from `files::show` for the Library tab.
 
 /// Loading inventory rows and matching each archive to a pool.
+mod archive_drop;
 mod data;
 /// Details panel of the selected archive and its actions.
 mod details;
 mod drive;
+mod drive_drop;
 mod drive_state;
 mod explorer;
+mod explorer_move;
 /// Search and coding filter of the archives table.
 mod filters;
+mod folder_checkpoints;
 pub(crate) mod history;
 /// The "Rebuild inventory" panel.
 mod rebuild;
@@ -23,7 +27,6 @@ use crate::gui::i18n::{tr, trf};
 #[cfg(any(test, debug_assertions))]
 pub(crate) use explorer::sample as drive_sample;
 pub(crate) use state::InventoryForm;
-use state::LibraryView;
 
 use crate::gui::state::{FilesSection, GuiState};
 use crate::gui::task::TaskRunner;
@@ -33,64 +36,160 @@ use crate::presentation::format_bytes;
 use details::InventoryAction;
 use eframe::egui;
 
-/// Draws the Library section: Drive files / Uploaded archives tabs, the pool
-/// picker and toolbar, then the chosen view. Upload and the archive actions
-/// switch to other sections by changing `state`.
-pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
-    section_header(
-        ui,
-        tr("Library"),
-        Some(tr(
-            "Browse the folders and files on a pool's drive, or the archives uploaded to it.",
-        )),
-    );
-    theme::tabs(
-        ui,
-        &mut state.inventory.view,
-        &[
-            (LibraryView::Drive, tr("Drive files")),
-            (LibraryView::Archives, tr("Uploaded archives")),
-        ],
-    );
+/// Top-level Explorer, sharing the existing navigation and history state.
+pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
     state.inventory.drive.sync_pools(&state.pool_names);
+    let form = &mut state.inventory.drive;
+    let mut open_drive = false;
+    let mut open_checkpoints = false;
+    toolbar(ui, |ui| {
+        pool_picker(ui, &state.pool_names, form);
+        drive::toolbar(ui, form, &state.settings.rclone);
+        open_checkpoints = ui
+            .add_enabled(
+                !form.history.trash_open
+                    && form
+                        .mounted_stamp()
+                        .is_some_and(|stamp| stamp.writable_native)
+                    && form.history.dialog.is_none()
+                    && form.history.rollback.is_none(),
+                egui::Button::new(tr("Named checkpoints…")),
+            )
+            .on_disabled_hover_text(tr(
+                "Folder versions require a current writable native mount.",
+            ))
+            .clicked();
+        open_drive = ui
+            .add_enabled(!form.pool.is_empty(), egui::Button::new(tr("Open Drive")))
+            .clicked();
+    });
+    if open_drive {
+        form.drive_drop.cancel_review();
+        form.explorer_move.cancel();
+        form.folder_checkpoints.close();
+        let pool = form.pool.clone();
+        state.mount.select_pool(pool, &mut state.settings);
+        state.mount.tab = crate::gui::state::DriveTab::Drive;
+        state.page = crate::gui::state::Page::Drive;
+        return;
+    }
+    ui.add_space(theme::SUBSECTION_GAP);
+    if open_checkpoints {
+        form.drive_drop.cancel_review();
+        form.explorer_move.cancel();
+        form.archive_drop.reset();
+        form.history.versions = None;
+        form.folder_checkpoints
+            .open(ui.ctx(), &form.pool, form.explorer.nav.current());
+    }
+    if form.history.trash_open {
+        form.folder_checkpoints.close();
+    }
+    let stamp = form.mounted_stamp();
+    form.folder_checkpoints.guard_mount(stamp.as_ref());
+    if form.folder_checkpoints.show(ui, &form.pool) {
+        return;
+    }
+    if state.pool_names.is_empty() {
+        theme::hint(ui, tr("No pools yet: create one in Storage › Pools first."));
+    } else {
+        let can_drop = !form.history.trash_open
+            && form.history.versions.is_none()
+            && form.history.rollback.is_none()
+            && form.history.dialog.is_none()
+            && !form.pool.is_empty();
+        let moves_enabled = can_drop
+            && !form.archive_drop.reviewing()
+            && !form.drive_drop.reviewing()
+            && !form.new_folder.reviewing();
+        if !moves_enabled {
+            form.explorer_move.cancel();
+        }
+        let stamp = form.mounted_stamp();
+        if form.explorer_move.show(
+            ui,
+            &form.pool,
+            form.explorer.single_selection(),
+            stamp,
+            moves_enabled,
+        ) {
+            form.refresh_mounted();
+        }
+        let can_drop = can_drop && !form.explorer_move.reviewing();
+        if can_drop && !form.archive_drop.reviewing() && !form.drive_drop.reviewing() {
+            let stamp = form.mounted_stamp();
+            if form
+                .new_folder
+                .show(ui, &form.pool, form.explorer.nav.current(), stamp)
+            {
+                form.refresh_mounted();
+            }
+        } else {
+            form.new_folder.cancel();
+        }
+        if can_drop && !form.archive_drop.reviewing() && !form.new_folder.reviewing() {
+            let stamp = form.mounted_stamp();
+            if form
+                .drive_drop
+                .show(ui, &form.pool, form.explorer.nav.current(), stamp)
+            {
+                form.refresh_mounted();
+            }
+        } else {
+            form.drive_drop.cancel_review();
+        }
+        if can_drop
+            && !form.drive_drop.reviewing()
+            && !form.new_folder.reviewing()
+            && archive_drop::show(ui, &mut form.archive_drop, &form.pool, &mut state.upload)
+        {
+            state.files_section = FilesSection::Upload;
+            state.page = crate::gui::state::Page::Files;
+            return;
+        }
+        drive::body(ui, form, task, &state.settings.rclone);
+    }
+}
 
-    let view = state.inventory.view;
+/// The archive-only page under Files. Its pool choice never retargets the Explorer.
+pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
+    section_header(ui, tr("Uploaded archives"), None);
+    if !state.inventory.pool_filter.is_empty()
+        && !state.pool_names.contains(&state.inventory.pool_filter)
+    {
+        state.inventory.pool_filter.clear();
+    }
     let mut switch_to_upload = false;
     toolbar(ui, |ui| {
-        pool_picker(ui, &state.pool_names, &mut state.inventory.drive);
-        match view {
-            LibraryView::Drive => {
-                drive::toolbar(ui, &mut state.inventory.drive, &state.settings.rclone)
-            }
-            LibraryView::Archives => {
-                if ui.button(tr("Refresh")).clicked() {
-                    state.inventory.refresh();
+        let selected = &mut state.inventory.pool_filter;
+        egui::ComboBox::from_id_salt("archives-pool-filter")
+            .selected_text(if selected.is_empty() {
+                tr("All pools")
+            } else {
+                selected.as_str()
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, String::new(), tr("All pools"));
+                for name in &state.pool_names {
+                    ui.selectable_value(selected, name.clone(), name);
                 }
-                if ui.button(tr("Upload")).clicked() {
-                    switch_to_upload = true;
-                }
-                if ui.button(tr("Rebuild…")).clicked() {
-                    state.inventory.show_rebuild = !state.inventory.show_rebuild;
-                }
-            }
+            });
+        if ui.button(tr("Refresh")).clicked() {
+            state.inventory.refresh();
+        }
+        if ui.button(tr("Upload")).clicked() {
+            switch_to_upload = true;
+        }
+        if ui.button(tr("Rebuild…")).clicked() {
+            state.inventory.show_rebuild = !state.inventory.show_rebuild;
         }
     });
     if switch_to_upload {
         state.files_section = FilesSection::Upload;
         return;
     }
-
     ui.add_space(theme::SUBSECTION_GAP);
-    if state.pool_names.is_empty() {
-        theme::hint(ui, tr("No pools yet: create one in Storage › Pools first."));
-        return;
-    }
-    match view {
-        LibraryView::Drive => {
-            drive::body(ui, &mut state.inventory.drive, task, &state.settings.rclone);
-        }
-        LibraryView::Archives => archives(ui, state, task),
-    }
+    archives(ui, state, task);
 }
 
 /// Required pool picker: no "All pools"; the only pool is preselected.
@@ -119,12 +218,6 @@ fn archives(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
         rebuild::show(ui, &mut state.inventory, task, &state.settings.rclone);
         ui.add_space(theme::SUBSECTION_GAP);
     }
-    if state.inventory.drive.pool.is_empty() {
-        theme::hint(ui, tr("Pick a pool to list the archives uploaded to it."));
-        return;
-    }
-    state.inventory.pool_filter = state.inventory.drive.pool.clone();
-
     filters::show(ui, &mut state.inventory);
     let outside = state.inventory.outside_pool();
     if outside > 0 {

@@ -4,7 +4,8 @@
 
 use super::explorer::ExplorerState;
 use super::history::HistoryForm;
-use crate::pool::browse::PoolBrowse;
+use crate::pool::browse::{PoolBrowse, Versions};
+use crate::pool::browse_local::{MountedRead, MountedStamp};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -39,6 +40,7 @@ pub(crate) struct DriveTree {
     pub(crate) mode: String,
     /// Notes from the listing (conflict copies and similar).
     pub(crate) notes: Vec<String>,
+    pub(crate) versions: Versions,
     /// Every node; ids are indices into this vector.
     pub(crate) nodes: Vec<DriveNode>,
     /// Top-level node ids, sorted.
@@ -60,6 +62,7 @@ impl DriveTree {
         let mut tree = Self {
             mode: browse.mode,
             notes: browse.notes,
+            versions: browse.versions,
             ..Default::default()
         };
         let mut index = HashMap::new();
@@ -262,6 +265,7 @@ struct Freshness {
     source: Source,
     /// Error of the latest failed refresh, if any.
     error: Option<String>,
+    stamp: Option<MountedStamp>,
 }
 
 /// What the background listing thread reports.
@@ -270,6 +274,7 @@ enum Message {
     Cached(PoolBrowse, u64),
     /// Result of reading the cloud (or the mounted workspace).
     Done(BrowseResult),
+    Mounted(Result<MountedRead, String>),
 }
 
 #[derive(Debug, Default)]
@@ -284,19 +289,23 @@ pub(crate) struct DriveForm {
     pub(crate) explorer: ExplorerState,
     /// Trash, versions and rollback (per pool, in memory).
     pub(crate) history: HistoryForm,
+    pub(crate) archive_drop: super::archive_drop::QueueDrop,
+    pub(crate) drive_drop: super::drive_drop::DriveDrop,
+    pub(crate) new_folder: super::drive_drop::NewFolder,
+    pub(crate) explorer_move: super::explorer_move::ExplorerMove,
+    pub(crate) folder_checkpoints: super::folder_checkpoints::FolderCheckpoints,
     /// Latest listing per pool.
     results: BTreeMap<String, DriveLoad>,
     /// Listing runs off the UI thread: reading cloud metadata takes seconds.
-    pending: Option<(String, Receiver<Message>)>,
+    pending: BTreeMap<String, (bool, Receiver<Message>)>,
     /// Freshness of each pool's shown listing.
     loaded: BTreeMap<String, Freshness>,
+    local_probe: Option<std::time::Instant>,
 }
 
 /// How often the listing of a pool mounted on this PC is re-read.
 pub(crate) const MOUNTED_REFRESH: std::time::Duration = std::time::Duration::from_secs(3);
-/// How often the listing of a pool that is not mounted here is re-read from
-/// the cloud while the Library is shown (incremental: new records only).
-pub(crate) const CLOUD_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+const CLOUD_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl DriveForm {
     /// Keeps the selection valid for the current pools: preselects the only
@@ -304,6 +313,7 @@ impl DriveForm {
     pub(crate) fn sync_pools(&mut self, pools: &[String]) {
         self.results.retain(|pool, _| pools.contains(pool));
         self.loaded.retain(|pool, _| pools.contains(pool));
+        self.pending.retain(|pool, _| pools.contains(pool));
         if !pools.contains(&self.pool) {
             let only = if pools.len() == 1 {
                 pools[0].clone()
@@ -321,12 +331,30 @@ impl DriveForm {
             self.pool = pool;
             self.query.clear();
             self.explorer = ExplorerState::default();
+            self.history.versions = None;
+            self.history.rollback = None;
+            self.history.dialog = None;
+            #[cfg(windows)]
+            self.history.windows_drag.clear();
+            self.archive_drop.reset();
+            self.drive_drop.cancel_review();
+            self.new_folder.cancel();
+            self.explorer_move.cancel();
+            self.folder_checkpoints.close();
+            self.local_probe = None;
         }
     }
 
     /// Listing of the selected pool, if one has arrived.
     pub(crate) fn current(&self) -> Option<&DriveLoad> {
         self.results.get(&self.pool)
+    }
+
+    pub(crate) fn mounted_stamp(&self) -> Option<MountedStamp> {
+        let freshness = self.loaded.get(&self.pool)?;
+        (freshness.error.is_none())
+            .then(|| freshness.stamp.clone())
+            .flatten()
     }
 
     /// The pool, its listing, the explorer, the search and the history
@@ -341,11 +369,11 @@ impl DriveForm {
         }
     }
 
-    /// A listing of the selected pool is running in the background.
+    /// An explicit listing (not an automatic probe) of the shown pool is running.
     pub(crate) fn is_loading(&self) -> bool {
         self.pending
-            .as_ref()
-            .is_some_and(|(pool, _)| *pool == self.pool)
+            .get(&self.pool)
+            .is_some_and(|(explicit, _)| *explicit)
     }
 
     /// The selected pool has no listing yet and none is running.
@@ -353,26 +381,45 @@ impl DriveForm {
         !self.pool.is_empty() && !self.results.contains_key(&self.pool) && !self.is_loading()
     }
 
-    /// A shown listing that is due for a background re-read: every
-    /// [`MOUNTED_REFRESH`] for a drive mounted here, every [`CLOUD_REFRESH`]
-    /// otherwise, so new saves and uploads show up without a refresh.
+    /// The shown pool is due for a cheap, local-only mount probe.
     pub(crate) fn needs_refresh(&self) -> bool {
-        !self.is_loading()
-            && matches!(self.current(), Some(DriveLoad::Ready(_)))
-            && self.loaded.get(&self.pool).is_some_and(|f| {
-                let every = match f.source {
-                    Source::Mounted => MOUNTED_REFRESH,
-                    Source::Cloud | Source::Cache(_) => CLOUD_REFRESH,
-                };
-                f.at.elapsed() >= every
-            })
+        !self.pending.contains_key(&self.pool)
+            && self.current().is_some()
+            && self
+                .local_probe
+                .is_none_or(|probe| probe.elapsed() >= MOUNTED_REFRESH)
     }
 
-    /// Lists the selected pool on a background thread, replacing any
-    /// listing still running for another pool. Without a listing yet, the
-    /// cached one (if any) is shown first, until the cloud has been read.
+    pub(crate) fn refresh_mounted(&mut self) {
+        if !self.needs_refresh() {
+            return;
+        }
+        let previous = self.loaded.get(&self.pool).and_then(|f| f.stamp.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = self.pool.clone();
+        self.local_probe = Some(std::time::Instant::now());
+        std::thread::spawn(move || {
+            let result = crate::pool::browse_local::refresh_mounted(&pool, previous.as_ref())
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(Message::Mounted(result));
+        });
+        self.pending.insert(self.pool.clone(), (false, rx));
+    }
+
+    /// Preserve cloud listing refresh for a pool not listed from a mount.
+    /// A local snapshot error never triggers an automatic cloud fallback.
+    pub(crate) fn needs_cloud_refresh(&self) -> bool {
+        !self.pending.contains_key(&self.pool)
+            && matches!(self.current(), Some(DriveLoad::Ready(_)))
+            && self
+                .loaded
+                .get(&self.pool)
+                .is_some_and(|f| f.source != Source::Mounted && f.at.elapsed() >= CLOUD_REFRESH)
+    }
+
+    /// Explicit refresh or first load; the cache may be shown while it runs.
     pub(crate) fn start(&mut self, rclone: &str) {
-        if self.pool.is_empty() {
+        if self.pool.is_empty() || self.is_loading() {
             return;
         }
         let cached_first = !self.results.contains_key(&self.pool);
@@ -388,30 +435,44 @@ impl DriveForm {
                 crate::pool::browse::browse(&rclone, &pool).map_err(|error| format!("{error:#}"));
             let _ = tx.send(Message::Done(result));
         });
-        self.pending = Some((self.pool.clone(), rx));
+        // Explicit work supersedes this pool’s harmless read-only probe.
+        self.pending.insert(self.pool.clone(), (true, rx));
     }
 
-    /// Collects a finished listing (and an earlier cached one). Returns true
-    /// while one is still running.
+    /// Poll only the selected pool. Other pools cannot block this one's work
+    /// or change its display. Each pool still has at most one explicit read.
     pub(crate) fn poll(&mut self) -> bool {
+        let pool = self.pool.clone();
         loop {
-            let Some((pool, rx)) = &self.pending else {
+            let Some((explicit, rx)) = self.pending.get(&pool) else {
                 return false;
             };
-            let pool = pool.clone();
+            let explicit = *explicit;
             match rx.try_recv() {
-                Ok(Message::Cached(browse, saved)) => self.apply_cached(pool, browse, saved),
+                Ok(Message::Cached(browse, saved)) => {
+                    self.apply_cached(pool.clone(), browse, saved)
+                }
                 Ok(Message::Done(result)) => {
-                    self.pending = None;
+                    self.pending.remove(&pool);
                     self.apply(pool, result);
+                    return false;
+                }
+                Ok(Message::Mounted(result)) => {
+                    self.pending.remove(&pool);
+                    self.apply_mounted(pool, result);
                     return false;
                 }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => {
-                    self.pending = None;
+                    self.pending.remove(&pool);
                     let error =
-                        crate::gui::i18n::tr("Listing stopped unexpectedly; refresh to try again.");
-                    self.apply(pool, Err(error.to_string()));
+                        crate::gui::i18n::tr("Listing stopped unexpectedly; refresh to try again.")
+                            .to_owned();
+                    if explicit {
+                        self.apply(pool, Err(error));
+                    } else {
+                        self.apply_mounted(pool, Err(error));
+                    }
                     return false;
                 }
             }
@@ -430,6 +491,7 @@ impl DriveForm {
                 at: std::time::Instant::now(),
                 source: Source::Cache(saved_unix),
                 error: None,
+                stamp: None,
             },
         );
         self.results
@@ -440,8 +502,31 @@ impl DriveForm {
     /// as not current) instead of replacing it with the error.
     pub(crate) fn apply(&mut self, pool: String, result: BrowseResult) {
         let now = std::time::Instant::now();
+        self.local_probe = Some(now);
         match result {
             Ok(browse) => {
+                if self.pool == pool {
+                    if let Some(panel) = self
+                        .history
+                        .versions
+                        .as_mut()
+                        .filter(|panel| panel.pool == pool)
+                    {
+                        let path = panel.path.trim_start_matches('/');
+                        let old = match self.results.get(&pool) {
+                            Some(DriveLoad::Ready(tree)) => tree.versions.get(path),
+                            _ => None,
+                        };
+                        let new = browse.versions.get(path);
+                        if old.and_then(|v| v.visible.as_ref())
+                            != new.and_then(|v| v.visible.as_ref())
+                            || old.and_then(|v| v.conflict.as_ref())
+                                != new.and_then(|v| v.conflict.as_ref())
+                        {
+                            panel.observe_change();
+                        }
+                    }
+                }
                 let source = if browse.mode == "v6-mounted" {
                     Source::Mounted
                 } else {
@@ -453,10 +538,14 @@ impl DriveForm {
                         at: now,
                         source,
                         error: None,
+                        stamp: None,
                     },
                 );
-                self.results
-                    .insert(pool, DriveLoad::Ready(DriveTree::build(browse)));
+                let tree = DriveTree::build(browse);
+                if self.pool == pool {
+                    self.explorer.sync(&tree);
+                }
+                self.results.insert(pool, DriveLoad::Ready(tree));
             }
             Err(error) => {
                 if matches!(self.results.get(&pool), Some(DriveLoad::Ready(_))) {
@@ -472,6 +561,7 @@ impl DriveForm {
                         at: now,
                         source: Source::Cloud,
                         error: Some(error.clone()),
+                        stamp: None,
                     },
                 );
                 self.results.insert(pool, DriveLoad::Failed(error));
@@ -479,8 +569,53 @@ impl DriveForm {
         }
     }
 
-    /// One line on how current the shown listing is; `None` for a drive
-    /// mounted here (always current) or when nothing is shown.
+    fn apply_mounted(&mut self, pool: String, result: Result<MountedRead, String>) {
+        match result {
+            Ok(MountedRead::Changed(browse, stamp)) => {
+                self.apply(pool.clone(), Ok(browse));
+                if let Some(f) = self.loaded.get_mut(&pool) {
+                    f.stamp = Some(stamp);
+                }
+            }
+            Ok(MountedRead::Unchanged) => {
+                if let Some(f) = self.loaded.get_mut(&pool) {
+                    f.error = None;
+                }
+            }
+            Ok(MountedRead::Absent) => {
+                if let Some(f) = self
+                    .loaded
+                    .get_mut(&pool)
+                    .filter(|f| f.source == Source::Mounted)
+                {
+                    f.stamp = None;
+                    f.error = Some(
+                        crate::gui::i18n::tr("The local mount is no longer available.").into(),
+                    );
+                }
+            }
+            Ok(MountedRead::Busy) => {}
+            Err(error) => {
+                if self
+                    .loaded
+                    .get(&pool)
+                    .is_some_and(|f| f.source == Source::Mounted)
+                {
+                    self.apply(pool, Err(error));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn history_actions_ready(&self) -> bool {
+        !self.is_loading()
+            && self
+                .loaded
+                .get(&self.pool)
+                .is_some_and(|f| f.error.is_none() && !matches!(f.source, Source::Cache(_)))
+    }
+
+    /// Age and origin of the last successful listing, not a sync guarantee.
     pub(crate) fn freshness(&self) -> Option<String> {
         use crate::gui::i18n::trf;
         if !matches!(self.current(), Some(DriveLoad::Ready(_))) {
@@ -508,7 +643,12 @@ impl DriveForm {
                     trf("Saved listing from {age} ago", &[("age", &age)])
                 })
             }
-            (_, Source::Mounted) => None,
+            (_, Source::Mounted) => Some(
+                crate::gui::i18n::tr(
+                    "Last applied on this PC; remote saves appear after synchronization.",
+                )
+                .into(),
+            ),
             (_, Source::Cloud) => {
                 let age = age_label(freshness.at.elapsed().as_secs());
                 Some(trf("Updated {age} ago", &[("age", &age)]))
@@ -555,6 +695,7 @@ mod tests {
                 entry("readme.md", 3, false),
             ],
             notes: vec!["conflict copy".into()],
+            versions: Versions::new(),
         }
     }
 
@@ -674,16 +815,75 @@ mod tests {
         form.apply("family".into(), Err("offline".into()));
         assert!(matches!(form.current(), Some(DriveLoad::Ready(tree)) if tree.files == 1));
         assert!(form.freshness().unwrap().contains("offline"));
-        // Due again after the interval (cloud) — mounted ones much sooner.
-        form.loaded.get_mut("family").unwrap().at -= CLOUD_REFRESH;
+        // Only the local mount probe is automatically due.
+        form.local_probe = Some(std::time::Instant::now() - MOUNTED_REFRESH);
         assert!(form.needs_refresh());
         let mut mounted = newer;
         mounted.mode = "v6-mounted".into();
         form.apply("family".into(), Ok(mounted));
-        assert_eq!(form.freshness(), None);
+        assert!(form
+            .freshness()
+            .unwrap()
+            .contains("Last applied on this PC"));
         assert!(!form.needs_refresh());
-        form.loaded.get_mut("family").unwrap().at -= MOUNTED_REFRESH;
+        form.local_probe = Some(std::time::Instant::now() - MOUNTED_REFRESH);
         assert!(form.needs_refresh());
+    }
+
+    #[test]
+    fn an_offline_pool_listing_does_not_block_another_pool() {
+        let mut form = DriveForm::default();
+        form.select("offline".into());
+        let (_offline, rx) = std::sync::mpsc::channel();
+        form.pending.insert("offline".into(), (true, rx));
+        assert!(form.is_loading());
+        form.select("mounted".into());
+        assert!(form.needs_load());
+        let (done, rx) = std::sync::mpsc::channel();
+        form.pending.insert("mounted".into(), (true, rx));
+        done.send(Message::Done(Ok(sample()))).unwrap();
+        assert!(!form.poll());
+        assert!(matches!(form.current(), Some(DriveLoad::Ready(_))));
+        assert!(form.pending.contains_key("offline"));
+        form.loaded.get_mut("mounted").unwrap().at -= CLOUD_REFRESH;
+        assert!(form.needs_cloud_refresh());
+        form.loaded.get_mut("mounted").unwrap().source = Source::Mounted;
+        assert!(!form.needs_cloud_refresh());
+    }
+
+    #[test]
+    fn same_size_remote_update_keeps_open_selected_revision_and_marks_history_old() {
+        use crate::pool::browse::{FileVersion, ObservedRevision};
+        let mut form = DriveForm::default();
+        form.select("family".into());
+        let mut listing = sample();
+        let version = |id: &str| FileVersion {
+            visible: Some(ObservedRevision {
+                id: id.into(),
+                worker: "peer".into(),
+            }),
+            ..Default::default()
+        };
+        listing.versions.insert("readme.md".into(), version("old"));
+        form.apply("family".into(), Ok(listing.clone()));
+        form.explorer.selected = Some("readme.md".into());
+        form.history.open_versions("family", "/readme.md".into());
+        form.history.versions.as_mut().unwrap().selected = Some("old".into());
+        form.apply("family".into(), Ok(listing.clone()));
+        assert!(!form.history.versions.as_ref().unwrap().outdated());
+        listing.versions.insert("readme.md".into(), version("new"));
+        form.apply("family".into(), Ok(listing));
+        let panel = form.history.versions.as_ref().unwrap();
+        assert!(panel.outdated());
+        assert_eq!(panel.selected.as_deref(), Some("old"));
+        assert_eq!(form.explorer.selected.as_deref(), Some("readme.md"));
+        let Some(DriveLoad::Ready(tree)) = form.current() else {
+            panic!("missing listing")
+        };
+        assert_eq!(
+            tree.versions["readme.md"].visible.as_ref().unwrap().id,
+            "new"
+        );
     }
 
     #[test]

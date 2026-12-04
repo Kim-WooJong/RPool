@@ -38,6 +38,29 @@ pub(crate) fn show(
             if global && ui.link(tr("Show in folder")).clicked() {
                 *action = Some(Action::Reveal(node.path.clone()));
             }
+            if let Some(version) = tree.versions.get(&node.path).filter(|_| !node.is_dir) {
+                super::super::history::live_version::summary(ui, version);
+            }
+            if node.is_dir && ui.small_button(tr("Open")).clicked() {
+                *action = Some(Action::Open(node.path.clone()));
+            }
+            if let Some(copy) = super::copy_request(tree, &node.path) {
+                if ui.small_button(tr("Save local copy…")).clicked() {
+                    *action = Some(Action::History(copy.clone()));
+                }
+                #[cfg(windows)]
+                if let HistoryRequest::CopyLocal { path, revision } = copy {
+                    if ui
+                        .small_button(tr("Prepare Windows Explorer drag…"))
+                        .clicked()
+                    {
+                        *action = Some(Action::History(HistoryRequest::PrepareWindowsDrag {
+                            path,
+                            revision,
+                        }));
+                    }
+                }
+            }
             if !node.is_dir
                 && ui
                     .small_button(format!("🕘 {}", tr("Versions…")))

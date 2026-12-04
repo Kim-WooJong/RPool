@@ -59,6 +59,12 @@ pub(crate) enum Op {
     },
     /// Physical cleanup of unreferenced drive data (`cleanup`).
     Cleanup(super::cleanup::Request),
+    /// GUI-only, taken by exactly the registered writable native mount.
+    CopyLocal(super::drop_import::CopyRequest),
+    /// Folder sets operate on a confirmed native session only.
+    FolderCheckpoint(super::checkpoint::Request),
+    ExplorerMkdir(super::drop_import::MkdirRequest),
+    ExplorerMove(super::explorer_move::MoveRequest),
 }
 impl Op {
     /// Changes the drive (needs an open drive, never a read-only listing).
@@ -141,7 +147,13 @@ pub(crate) fn read(
         Op::TrashRestore { .. } | Op::VersionsRestore { .. } => {
             bail!("restore needs an open drive")
         }
-        Op::Cleanup(_) => bail!("cleanup runs through dispatch"),
+        Op::Cleanup(_)
+        | Op::CopyLocal(_)
+        | Op::FolderCheckpoint(_)
+        | Op::ExplorerMkdir(_)
+        | Op::ExplorerMove(_) => {
+            bail!("operation requires its dedicated dispatcher")
+        }
     })
 }
 

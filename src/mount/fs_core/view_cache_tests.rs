@@ -32,6 +32,7 @@ fn put(core: &FsCore, path: &str, bytes: &[u8]) {
 /// A peer PC's new file (empty) or deletion at `path`, as a sync pull adds it.
 fn peer_edit(drive: &VirtualDrive, path: &str, parents: Vec<String>, deleted: bool) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer-device".into(),
         worker: "peer".into(),
@@ -175,7 +176,8 @@ fn caches_answer_as_a_fresh_scan_through_every_change() {
     core.rmdir("Docs/Draft.txt").unwrap();
     assert_eq!(index.unique(&core, "Docs", "draft.txt"), None);
     agrees(&core, &index, &listings);
-    // Peer pulls: a new file, a case twin (ambiguous), then its deletion.
+    // Peer pulls: a new file, a case twin projected at a disjoint name,
+    // then its deletion (the local write gets its previous name back).
     assert_eq!(index.unique(&core, "", "peer.txt"), None);
     let peer = peer_edit(&core.drive, "Peer.txt", vec![], false);
     assert_eq!(
@@ -184,7 +186,29 @@ fn caches_answer_as_a_fresh_scan_through_every_change() {
     );
     agrees(&core, &index, &listings);
     let twin = peer_edit(&core.drive, "Docs/report.txt", vec![], false);
-    assert_eq!(index.unique(&core, "Docs", "report.txt"), None, "ambiguous");
+    assert_eq!(
+        index.unique(&core, "Docs", "report.txt").as_deref(),
+        Some("report.txt")
+    );
+    let displayed = core.drive.view().unwrap();
+    assert_eq!(displayed["Docs/report.txt"].id(), twin);
+    let id = core
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .iter()
+        .find(|intent| intent.path == "Docs/Report.TXT")
+        .unwrap()
+        .id
+        .clone();
+    let (alias, local) = displayed
+        .iter()
+        .find(|(_, revision)| revision.id() == id)
+        .unwrap();
+    assert_ne!(alias, "Docs/Report.TXT");
+    assert_eq!(core.drive.read(local, 0, 16).unwrap(), b"r");
     agrees(&core, &index, &listings);
     peer_edit(&core.drive, "Docs/report.txt", vec![twin], true);
     assert_eq!(

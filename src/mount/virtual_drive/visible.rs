@@ -19,6 +19,8 @@ pub(crate) struct Projection {
     sizes: BTreeMap<String, u64>,
     /// Committed visible files (cloud revisions) by path.
     files: BTreeMap<String, Revision>,
+    /// Only relocated entries need a distinct immutable event path.
+    aliases: BTreeMap<String, String>,
     /// Sum of `files` sizes.
     committed: u128,
     /// Sum of every event's content size (old revisions stay stored).
@@ -42,9 +44,13 @@ impl Projection {
         resolved: &BTreeMap<String, crate::mount::shared_model::Resolved>,
     ) -> Self {
         let mut files = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
         let mut committed = 0u128;
         for (path, resolved) in resolved {
             if let Some(content) = &resolved.event.content {
+                if path != &resolved.event.path {
+                    aliases.insert(path.clone(), resolved.event.path.clone());
+                }
                 committed += u128::from(content.size);
                 files.insert(
                     path.clone(),
@@ -65,6 +71,7 @@ impl Projection {
             version,
             sizes,
             files,
+            aliases,
             committed,
             events_total,
         }
@@ -102,6 +109,7 @@ struct Spooled {
     path: PathBuf,
     /// Sealed size in bytes.
     size: u64,
+    event_path: String,
 }
 
 /// The pending overlay of one namespace revision.
@@ -119,20 +127,30 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn local_id(&self, path: &str) -> Option<Option<&str>> {
+        self.last
+            .get(path)
+            .map(|entry| entry.as_ref().map(|entry| entry.id.as_str()))
+    }
+
     /// Overlay of `state.pending` on `projection`, with visible logical usage.
-    fn build(drive: &VirtualDrive, state: &Namespace, projection: &Projection) -> Self {
+    fn build(drive: &VirtualDrive, state: &Namespace, projection: &Projection) -> Result<Self> {
         let mut last = BTreeMap::new();
         let mut spooled = vec![];
         for intent in &state.pending {
-            let entry = intent.spool.as_ref().map(|_| {
+            if intent.spool.is_some() {
                 spooled.push((intent.id.clone(), intent.size));
-                Spooled {
-                    id: intent.id.clone(),
-                    path: drive.spool_path(intent),
-                    size: intent.size,
-                }
+            }
+        }
+        for (path, index) in state.display_pending(&state.projected()?)? {
+            let intent = &state.pending[index];
+            let entry = intent.spool.as_ref().map(|_| Spooled {
+                id: intent.id.clone(),
+                path: drive.spool_path(intent),
+                size: intent.size,
+                event_path: intent.event_path.clone(),
             });
-            last.insert(intent.path.clone(), entry);
+            last.insert(path, entry);
         }
         let mut used = projection.committed;
         for (path, entry) in &last {
@@ -143,13 +161,13 @@ impl Pending {
                 used += u128::from(entry.size);
             }
         }
-        Self {
+        Ok(Self {
             last,
             spooled,
             directories: state.directories.clone(),
             generation: state.generation,
             used: u64::try_from(used).ok(),
-        }
+        })
     }
     /// Bytes of spooled intents not listed in `known`.
     pub(super) fn uncounted(&self, known: &[String]) -> u64 {
@@ -177,6 +195,18 @@ pub(crate) struct VisibleView {
 }
 
 impl VisibleView {
+    pub(in crate::mount) fn event_path<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+        if let Some(pending) = self.pending.last.get(path) {
+            return pending.as_ref().map(|entry| entry.event_path.as_str());
+        }
+        self.projection.files.contains_key(path).then(|| {
+            self.projection
+                .aliases
+                .get(path)
+                .map_or(path, String::as_str)
+        })
+    }
+
     /// The visible file at `path`: `(revision or intent id, size)`.
     pub(crate) fn file(&self, path: &str) -> Option<(&str, u64)> {
         if let Some(pinned) = &self.pinned {
@@ -322,7 +352,7 @@ impl VirtualDrive {
                 built
             }
         };
-        let pending = Arc::new(Pending::build(self, s, &projection));
+        let pending = Arc::new(Pending::build(self, s, &projection)?);
         s.set_current(projection.clone(), pending.clone());
         Ok((projection, pending))
     }
@@ -336,7 +366,7 @@ impl VirtualDrive {
     /// local revision leases are taken before a commit can release a spool.
     pub(super) fn full_view(
         &self,
-        s: &Namespace,
+        pending: &Pending,
         projection: &Projection,
     ) -> Result<BTreeMap<String, Revision>> {
         let mut result = projection.files.clone();
@@ -365,28 +395,28 @@ impl VirtualDrive {
                 result.insert(name.clone(), pinned.clone());
             }
         }
-        for intent in &s.pending {
-            if intent.spool.is_some() {
+        for (path, entry) in &pending.last {
+            if let Some(entry) = entry {
                 result.insert(
-                    intent.path.clone(),
+                    path.clone(),
                     Revision::Local {
-                        id: intent.id.clone(),
-                        path: self.spool_path(intent),
-                        size: intent.size,
-                        _lease: self.local_lease(&intent.id),
+                        id: entry.id.clone(),
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        _lease: self.local_lease(&entry.id),
                     },
                 );
             } else {
-                result.remove(&intent.path);
+                result.remove(path);
             }
         }
         Ok(result)
     }
     /// A metadata snapshot of the visible namespace (see [`VisibleView`]).
     pub(crate) fn visible(&self) -> Result<VisibleView> {
-        let (s, projection, pending) = self.locked_visible()?;
+        let (_state, projection, pending) = self.locked_visible()?;
         let pinned = if self.pins_apply() {
-            Some(self.full_view(&s, &projection)?)
+            Some(self.full_view(&pending, &projection)?)
         } else {
             None
         };
@@ -399,9 +429,9 @@ impl VirtualDrive {
     /// The visible revision of `path`, as `view()[path]` without building
     /// the whole map. A local revision's lease is taken under the lock.
     pub(crate) fn visible_revision(&self, path: &str) -> Result<Option<Revision>> {
-        let (s, projection, pending) = self.locked_visible()?;
+        let (_state, projection, pending) = self.locked_visible()?;
         if self.pins_apply() {
-            return Ok(self.full_view(&s, &projection)?.remove(path));
+            return Ok(self.full_view(&pending, &projection)?.remove(path));
         }
         Ok(match pending.last.get(path) {
             Some(Some(entry)) => Some(Revision::Local {

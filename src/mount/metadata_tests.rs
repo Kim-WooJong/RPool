@@ -61,6 +61,7 @@ fn replicas(fakes: &[Fake]) -> Vec<Replica<'_>> {
 }
 fn event(i: usize) -> (String, Vec<u8>) {
     let e = Event {
+        moved: None,
         version: 1,
         worker: "w".into(),
         device: "d".into(),

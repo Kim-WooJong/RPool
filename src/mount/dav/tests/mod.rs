@@ -316,6 +316,9 @@ fn pool_sync_http_range_requests_never_mix_replaced_revisions() {
     let original = drive.view().unwrap()["file"].clone();
     let put = request(&server, "PUT", "/file", "", b"UVWXYZ", true);
     assert!(put.starts_with("HTTP/1.1 204"), "{put}");
+    let current = drive.view().unwrap()["file"].clone();
+    assert_ne!(current.id(), original.id());
+    assert_eq!(drive.read(&current, 3, 3).unwrap(), b"XYZ");
     let second = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
     assert!(
         !second.starts_with("HTTP/1.1 206") && !second.starts_with("HTTP/1.1 200"),

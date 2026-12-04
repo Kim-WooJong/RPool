@@ -3,6 +3,91 @@
 use super::*;
 
 impl VirtualDrive {
+    /// A newer same-lineage cloud write may share an existing native handle
+    /// base. A reused display alias is not proof of identity or ancestry.
+    pub(in crate::mount) fn continues_open_revision(
+        &self,
+        current: &Revision,
+        base: &Revision,
+    ) -> Result<bool> {
+        self.continues_open_ancestry(current, &crate::mount::native_ancestry::Ancestry::of(base))
+    }
+
+    pub(in crate::mount) fn continues_open_ancestry(
+        &self,
+        current: &Revision,
+        base: &crate::mount::native_ancestry::Ancestry,
+    ) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("namespace lock poisoned"))?;
+        Ok(Self::revision_continues_in(&state, current, base))
+    }
+
+    pub(in crate::mount) fn revision_continues_in(
+        state: &Namespace,
+        current: &Revision,
+        base: &crate::mount::native_ancestry::Ancestry,
+    ) -> bool {
+        use crate::mount::native_ancestry::Ancestry;
+        let mut queue = match current {
+            Revision::Cloud { id, .. } => vec![id.as_str()],
+            Revision::Local { id, .. } => state
+                .pending
+                .iter()
+                .find(|i| &i.id == id)
+                .map(|i| {
+                    i.parents
+                        .iter()
+                        .map(String::as_str)
+                        .chain(i.depends_on.as_deref())
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    state
+                        .committed_intents
+                        .get(id)
+                        .map(String::as_str)
+                        .into_iter()
+                        .collect()
+                }),
+        };
+        let anchor = match base {
+            Ancestry::Parents(ids) => match ids.as_slice() {
+                [id] => id.as_str(),
+                _ => return false,
+            },
+            Ancestry::Continue(id) if id == current.id() => return true,
+            Ancestry::Continue(id) => state
+                .committed_intents
+                .get(id)
+                .map_or(id.as_str(), String::as_str),
+            Ancestry::Default => return true,
+        };
+        let mut seen = BTreeSet::new();
+        while let Some(id) = queue.pop() {
+            if id == anchor {
+                return true;
+            }
+            if seen.insert(id) {
+                if let Some(event) = state.events.get(id).filter(|event| event.content.is_some()) {
+                    queue.extend(event.parents.iter().map(String::as_str));
+                } else if let Some(receipt) = state.committed_intents.get(id) {
+                    queue.push(receipt);
+                } else if let Some(intent) = state
+                    .pending
+                    .iter()
+                    .find(|i| i.id == id && i.spool.is_some())
+                {
+                    queue.extend(intent.parents.iter().map(String::as_str));
+                    queue.extend(intent.depends_on.as_deref());
+                }
+            }
+        }
+        false
+    }
+
     /// Lease for the local spool image of intent `id` (shared while any holder
     /// keeps it); committed-spool cleanup skips images with a live lease.
     pub(crate) fn local_lease(&self, id: &str) -> Arc<()> {
@@ -17,8 +102,8 @@ impl VirtualDrive {
     /// Every visible file with its revision. Prefer [`Self::visible`] or
     /// [`Self::visible_revision`]: this clones the whole namespace.
     pub(crate) fn view(&self) -> Result<BTreeMap<String, Revision>> {
-        let (s, projection, _) = self.locked_visible()?;
-        self.full_view(&s, &projection)
+        let (_state, projection, pending) = self.locked_visible()?;
+        self.full_view(&pending, &projection)
     }
     /// Spool image file of `intent`: `<root>/spool/<id>/content`.
     pub(crate) fn spool_path(&self, intent: &Intent) -> PathBuf {
@@ -67,12 +152,12 @@ impl VirtualDrive {
             // Native DAV clients may make independent unconditioned range requests.
             // Once bytes were served, reject a changed revision until remount rather
             // than assemble ranges from different versions of the same pathname.
-            let current = if let Some(intent) = s.pending.iter().rev().find(|i| i.path == path) {
-                intent.spool.is_some() && intent.id == revision.id()
+            let (projection, pending) = self.cached_visible(&mut s)?;
+            let current = if let Some(intent) = pending.local_id(path) {
+                intent == Some(revision.id())
             } else {
                 match revision {
                     Revision::Cloud { id, .. } => {
-                        let (projection, _) = self.cached_visible(&mut s)?;
                         projection.committed(path).is_some_and(|r| r.id() == id)
                     }
                     Revision::Local { .. } => false,

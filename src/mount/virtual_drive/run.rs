@@ -205,6 +205,7 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
                 interval: std::time::Duration::from_secs(args.interval_seconds),
                 stop: &stop,
                 report: report.clone(),
+                registry_id: monitor.registry_id(),
             },
         );
         match outcome {

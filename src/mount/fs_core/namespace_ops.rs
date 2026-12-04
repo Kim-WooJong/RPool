@@ -2,7 +2,7 @@
 use super::core::{checked, lock, Attr, FsCore};
 use super::error::{FsError, FsResult};
 use super::identity::FileId;
-use crate::mount::virtual_drive::VisibleView;
+use crate::mount::virtual_drive::{Revision, VisibleView};
 use crate::prelude::*;
 
 #[cfg(test)]
@@ -10,17 +10,69 @@ use crate::prelude::*;
 mod lock_tests;
 
 impl FsCore {
+    /// Namespace guards held by callers keep these linked slots stable.
+    /// An editor can be writing a conflict alias that commits at another path.
+    pub(super) fn unsealed_write_paths(&self) -> FsResult<BTreeSet<String>> {
+        let slots: Vec<_> = lock(&self.slots)?
+            .iter()
+            .map(|(file, slot)| (*file, slot.clone()))
+            .collect();
+        let mut paths = BTreeSet::new();
+        for (file, slot) in slots {
+            if let Some((_, _, event_path)) = slot.summary()? {
+                if let Some(path) = lock(&self.ids)?.path(file) {
+                    paths.insert(path);
+                    paths.insert(event_path);
+                }
+            }
+        }
+        Ok(paths)
+    }
+
     /// Unsealed generations of linked files, by path.
-    fn unsealed(&self) -> FsResult<BTreeMap<String, (FileId, u64, String)>> {
-        let files: Vec<FileId> = lock(&self.slots)?.keys().copied().collect();
+    pub(super) fn unsealed(&self) -> FsResult<BTreeMap<String, (FileId, u64, String)>> {
+        self.unsealed_in(&self.drive.visible()?)
+    }
+
+    /// A conflicting in-flight writer keeps its spool and handle. Until
+    /// seal assigns its portable slot it cannot mask a new peer file or dir.
+    pub(super) fn unsealed_in(
+        &self,
+        view: &VisibleView,
+    ) -> FsResult<BTreeMap<String, (FileId, u64, String)>> {
+        let files: Vec<_> = lock(&self.slots)?
+            .iter()
+            .map(|(id, slot)| (*id, slot.clone()))
+            .collect();
         let mut result = BTreeMap::new();
-        for file in files {
-            let Some((size, tag)) = self.unsealed_size(file)? else {
+        for (file, slot) in files {
+            let Some((size, tag, logical)) = slot.summary()? else {
                 continue;
             };
-            if let Some(path) = lock(&self.ids)?.path(file) {
-                result.insert(path, (file, size, tag));
+            let path = {
+                let ids = lock(&self.ids)?;
+                ids.path(file).filter(|path| ids.get(path) == Some(file))
+            };
+            let Some(path) = path else { continue };
+            if self.peer {
+                if !unsealed_slot_available(view, &path, &logical) {
+                    continue;
+                }
+                if path != logical && view.file(&path).is_some() {
+                    let base = lock(&self.handles)?.attached_base(file).flatten();
+                    let current = self.visible(&path)?;
+                    let matches = if let (Some(base), Some(current)) = (base, current) {
+                        view.file(&path).is_some_and(|(id, _)| id == current.id())
+                            && self.drive.continues_open_revision(&current, &base)?
+                    } else {
+                        false
+                    };
+                    if !matches {
+                        continue;
+                    }
+                }
             }
+            result.insert(path, (file, size, tag));
         }
         Ok(result)
     }
@@ -69,7 +121,7 @@ impl FsCore {
     /// Attributes of `path`: unsealed generation, visible file, or directory; else `NotFound`.
     pub(crate) fn lookup(&self, path: &str) -> FsResult<Attr> {
         let view = self.drive.visible()?;
-        let unsealed = self.unsealed()?;
+        let unsealed = self.unsealed_in(&view)?;
         if let Some(attr) = self.file_attr(&view, &unsealed, path)? {
             return Ok(attr);
         }
@@ -88,7 +140,7 @@ impl FsCore {
     /// directories (a subdirectory wins over a same-named file).
     pub(crate) fn readdir(&self, directory: &str) -> FsResult<Vec<(String, Attr)>> {
         let view = self.drive.visible()?;
-        let unsealed = self.unsealed()?;
+        let unsealed = self.unsealed_in(&view)?;
         if self.file_attr(&view, &unsealed, directory)?.is_some() {
             return Err(FsError::NotDir);
         }
@@ -182,27 +234,51 @@ impl FsCore {
         }
     }
 
+    /// Under the exclusive namespace guard, retire only an idle binding.
+    /// Active handles and in-flight generations still own their old identity.
+    fn retire_reused_path(&self, path: &str, current: Option<&Revision>) -> FsResult<()> {
+        if !self.reused_path(path, current)? {
+            return Ok(());
+        }
+        let Some(file) = lock(&self.ids)?.get(path) else {
+            return Ok(());
+        };
+        if lock(&self.handles)?.any(file) {
+            return Err(FsError::Stale);
+        }
+        let mut slots = lock(&self.slots)?;
+        if slots.get(&file).is_some_and(|slot| !slot.idle()) {
+            return Err(FsError::Stale);
+        }
+        slots.remove(&file);
+        drop(slots);
+        lock(&self.ids)?.unlink(path);
+        lock(&self.observed)?.remove(&file);
+        Ok(())
+    }
+
     /// Unlink a file. Open handles keep working; its unsealed writes are never
     /// acknowledged.
     pub(crate) fn delete(&self, path: &str) -> FsResult<()> {
         checked(path)?;
         let _namespace = self.exclusive()?;
-        let unsealed = match lock(&self.ids)?.get(path) {
-            Some(file) => self.unsealed_size(file)?.is_some(),
-            None => false,
-        };
-        let visible = self.visible(path)?.is_some();
-        if !visible && !unsealed {
+        let unsealed = self.unsealed()?.contains_key(path);
+        let revision = self.visible(path)?;
+        if revision.is_none() && !unsealed {
             return Err(match self.lookup(path) {
                 Ok(attr) if attr.directory => FsError::IsDir,
                 _ => FsError::NotFound,
             });
         }
-        if visible {
-            match (self.peer, lock(&self.ids)?.get(path)) {
+        if !unsealed {
+            self.retire_reused_path(path, revision.as_ref())?;
+        }
+        if let Some(revision) = &revision {
+            let file = lock(&self.ids)?.get(path);
+            match (self.peer, file) {
                 (true, Some(file)) => {
-                    let ancestry = self.read_ancestry(file, path)?;
-                    self.drive.delete_based(path, &ancestry)?;
+                    let ancestry = self.ancestry_for(file, path, Some(revision))?;
+                    self.drive.delete_based(path, revision, &ancestry)?;
                 }
                 _ => self.drive.delete(path)?,
             }
@@ -234,9 +310,17 @@ impl FsCore {
             self.drive.stage_move(from, &unsealed)
         };
         let _namespace = self.exclusive()?;
-        let source = self.lookup(from)?;
+        let mut source = self.lookup(from)?;
         if from == to {
             return Ok(());
+        }
+        let shown_unsealed = self.unsealed()?;
+        if !source.directory && !shown_unsealed.contains_key(from) {
+            self.retire_reused_path(from, self.visible(from)?.as_ref())?;
+            source = self.lookup(from)?;
+        }
+        if !shown_unsealed.contains_key(to) {
+            self.retire_reused_path(to, self.visible(to)?.as_ref())?;
         }
         if source.directory {
             let target = format!("{to}/");
@@ -247,13 +331,19 @@ impl FsCore {
             {
                 return Err(FsError::Exists);
             }
-            for (path, (file, _, _)) in self.unsealed()? {
+            let mut sealed_sources = BTreeMap::new();
+            for (path, (file, _, intent)) in shown_unsealed {
                 if path.starts_with(&prefix) {
                     self.seal_file(file)?;
+                    if self.peer {
+                        sealed_sources.insert(path, intent);
+                    }
                 }
             }
-            self.drive.rename_directory_staged(from, to, &mut staged)?;
-            lock(&self.ids)?.rename_directory(from, to);
+            self.drive
+                .rename_directory_checked(from, to, &mut staged, &sealed_sources)
+                .map_err(move_error)?;
+            self.finish_path_move(from, to, true, false);
             return Ok(());
         }
         if matches!(self.lookup(to), Ok(attr) if attr.directory) {
@@ -262,10 +352,19 @@ impl FsCore {
         if let Some(file) = source.id {
             self.seal_file(file)?;
         }
-        self.drive.rename_file_staged(from, to, &mut staged)?;
-        lock(&self.ids)?.rename(from, to);
-        // Handles follow the moved file; its new revision is the moved copy.
-        if let (Some(file), Some(moved)) = (source.id, self.visible(to)?) {
+        let sealed_source = if self.peer {
+            shown_unsealed.get(from).map(|(_, _, id)| id.as_str())
+        } else {
+            None
+        };
+        let moved = self
+            .drive
+            .rename_file_checked(from, to, &mut staged, sealed_source)
+            .map_err(move_error)?;
+        self.finish_path_move(from, to, false, false);
+        // Rebase to the revision written by MOVE, not a fresh path lookup
+        // which may already show a different peer file at the destination.
+        if let (Some(file), Some(moved)) = (source.id, moved) {
             lock(&self.observed)?.insert(file, crate::mount::native_ancestry::Ancestry::of(&moved));
             lock(&self.handles)?.rebase(file, Some(moved));
         }
@@ -276,4 +375,42 @@ impl FsCore {
     pub(crate) fn statfs(&self) -> Option<(u64, Option<u64>)> {
         self.drive.quota()
     }
+}
+
+fn move_error(error: anyhow::Error) -> FsError {
+    error.downcast::<FsError>().unwrap_or_else(Into::into)
+}
+
+fn unsealed_slot_available(view: &VisibleView, path: &str, logical: &str) -> bool {
+    if view.event_path(path).is_some_and(|event| event != logical)
+        || view.has_descendant(&format!("{path}/"))
+        || view.directories().contains(path)
+    {
+        return false;
+    }
+    let mut prefix = String::new();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let names = view.children(&prefix);
+        if names
+            .keys()
+            .any(|name| name != part && name.to_lowercase() == part.to_lowercase())
+        {
+            return false;
+        }
+        let logical_name = format!("{prefix}{part}");
+        if view
+            .directories()
+            .iter()
+            .any(|dir| dir != &logical_name && dir.to_lowercase() == logical_name.to_lowercase())
+        {
+            return false;
+        }
+        if parts.peek().is_some() && view.file(&logical_name).is_some() {
+            return false;
+        }
+        prefix.push_str(part);
+        prefix.push('/');
+    }
+    true
 }

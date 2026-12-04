@@ -1,6 +1,6 @@
 [package]
 name = "rpool"
-version = "2.24.1"
+version = "2.25.0-rc.1"
 edition = "2021"
 description = "Parallel sharded storage with Reed-Solomon erasure coding over rclone remotes"
 license = "MIT"
@@ -72,8 +72,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winfsp_wrs = { version = "0.4.1", optional = true }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 # Job object (rclone children end with RPool) and console shutdown events.
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming", "Win32_Security_Authorization", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # Tray icon: closing the GUI window while drives are mounted hides it there.
 # Linux has none (tray-icon needs GTK there, and Wayland cannot hide windows),

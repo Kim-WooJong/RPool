@@ -26,6 +26,7 @@ impl EventStore for Replica {
 }
 fn event(worker: &str, path: &str, parents: Vec<String>, size: Option<u64>) -> TestEvent {
     TestEvent {
+        moved: None,
         version: 1,
         worker: worker.into(),
         device: worker.into(),
@@ -94,8 +95,16 @@ fn v6_listing_projects_files_implied_dirs_deletions_and_conflicts() {
     let empty = Replica::default();
     assert!(project_v6(&[&empty]).unwrap().is_none());
 
-    let (files, conflicts) = project_v6(&[&r, &empty]).unwrap().unwrap();
+    let (files, conflicts, versions) = project_v6(&[&r, &empty]).unwrap().unwrap();
+    assert!(versions["top.bin"].conflict.is_some());
+    assert!(versions["docs/nested/a.txt"].visible.is_some());
     let result = listing("p", "v6", files, &conflicts, &Default::default());
+    let mut annotated = result.clone();
+    annotated.versions = versions;
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        serde_json::to_value(&annotated).unwrap()
+    );
     assert_eq!(r.publications.get() + empty.publications.get(), 0);
     let paths: Vec<_> = result
         .entries

@@ -73,6 +73,11 @@ pub(crate) trait JournalStore: Send + Sync {
     fn list_migrations(&self) -> Result<Vec<String>>;
     /// `Ok(None)` when the object does not exist.
     fn read(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>>;
+    /// A store with a split metadata/body read must propagate any failure
+    /// after it has observed the object.
+    fn read_strict(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>> {
+        self.read(migration, rel)
+    }
     /// Creates the object. `Ok(None)` when written and verified, or
     /// `Ok(Some(existing))` when an object already exists (left untouched).
     fn create(&self, migration: &str, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -400,6 +405,46 @@ impl Journal {
         self.records_in(RECORDS)
     }
 
+    /// For exact-version mutations: never infer that a marker is absent
+    /// from the successful subset of replicas or a local cache.
+    pub(crate) fn documents_strict(&self, rel: &str) -> Result<Vec<Vec<u8>>> {
+        validate_document(rel)?;
+        anyhow::ensure!(!self.cloud.is_empty(), "no migration journal replicas");
+        let reads = concurrently(self.cloud.iter().collect(), |store| {
+            store.read_strict(&self.migration_id, rel)
+        });
+        let mut out = Vec::new();
+        for value in reads {
+            if let Some(bytes) =
+                value.context("migration marker could not be read on every replica")?
+            {
+                if !out.contains(&bytes) {
+                    out.push(bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn records_strict(&self) -> Result<Vec<Record>> {
+        anyhow::ensure!(!self.cloud.is_empty(), "no migration journal replicas");
+        let mut out = BTreeMap::new();
+        for store in &self.cloud {
+            for id in store
+                .list_records(&self.migration_id)
+                .context("migration state could not be verified on every replica")?
+            {
+                let bytes = store
+                    .read_strict(&self.migration_id, &object_path(RECORDS, &id))?
+                    .context("a listed migration record vanished")?;
+                let record = decode_record(&id, &bytes, store.label())
+                    .context("invalid migration record")?;
+                out.insert(id, record);
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
     /// Every object under `dir/` from all reachable replicas and the cache
     /// (same union and failure semantics as [`Journal::records`]).
     pub(crate) fn records_in<T: serde::de::DeserializeOwned>(&self, dir: &str) -> Result<Vec<T>> {
@@ -703,6 +748,20 @@ pub(crate) fn list_ids(
 }
 
 /// Relative path of record `id` in `dir`.
+pub(crate) fn list_ids_strict(stores: &[Arc<dyn JournalStore>]) -> Result<BTreeSet<String>> {
+    anyhow::ensure!(!stores.is_empty(), "no migration journal replicas");
+    let mut ids = BTreeSet::new();
+    for result in concurrently(stores.to_vec(), |store| store.list_migrations()) {
+        ids.extend(
+            result
+                .context("migrations could not be listed on every replica")?
+                .into_iter()
+                .filter(|id| validate_migration_id(id).is_ok()),
+        );
+    }
+    Ok(ids)
+}
+
 fn object_path(dir: &str, id: &str) -> String {
     format!("{dir}/{id}.json")
 }
@@ -935,6 +994,16 @@ impl JournalStore for CloudStore {
             Err(error) if not_found(&error) => Ok(None),
             Err(error) => Err(self.explain_timeout(error)),
         }
+    }
+    fn read_strict(&self, migration: &str, rel: &str) -> Result<Option<Vec<u8>>> {
+        let address = self.address(migration, rel);
+        let result = match self.read_timeout {
+            Some(timeout) => StorageReader::rclone(&self.rclone)
+                .with_deadline(Instant::now() + timeout)
+                .read_optional_metadata(&address),
+            None => self.writer().reader().read_optional_metadata(&address),
+        };
+        result.map_err(|error| self.explain_timeout(error))
     }
     fn create(&self, migration: &str, rel: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         let storage = self.writer();

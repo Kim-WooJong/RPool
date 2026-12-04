@@ -5,10 +5,13 @@
 
 pub(crate) mod args;
 mod badges;
+pub(crate) mod batch_export;
 pub(crate) mod changes;
 pub(crate) mod clock;
 mod dialog;
+mod export;
 mod format;
+pub(crate) mod live_version;
 pub(crate) mod parse;
 pub(crate) mod paths;
 pub(crate) mod query;
@@ -26,8 +29,11 @@ mod trash_list;
 mod trash_rows;
 mod trash_view;
 mod versions_panel;
+#[cfg(windows)]
+pub(crate) mod windows_drag;
 
 pub(crate) use changes::handle_task_completion;
+pub(crate) use dialog::modal as confirm_modal;
 pub(crate) use state::HistoryForm;
 pub(crate) use trash_view::show as trash;
 pub(crate) use versions_panel::show as versions;
@@ -40,7 +46,7 @@ use eframe::egui;
 /// Starts the listings the open views need and collects finished ones.
 /// Returns true while any is running (to keep repainting).
 pub(crate) fn poll(form: &mut HistoryForm, pool: &str, rclone: &str) -> bool {
-    let mut busy = false;
+    let mut busy = export::poll(form) | form.batch.poll();
     if !pool.is_empty() {
         let trash_open = form.trash_open;
         let state = form.pool(pool);
@@ -51,6 +57,7 @@ pub(crate) fn poll(form: &mut HistoryForm, pool: &str, rclone: &str) -> bool {
     }
     if let Some(panel) = form.versions.as_mut() {
         if panel.fetch.needs_load() {
+            panel.requested = panel.observation;
             panel
                 .fetch
                 .start(rclone, args::versions_list(&panel.pool, &panel.path));
@@ -64,9 +71,39 @@ pub(crate) fn poll(form: &mut HistoryForm, pool: &str, rclone: &str) -> bool {
 }
 
 /// Opens what the explorer asked for.
-pub(crate) fn open(form: &mut HistoryForm, pool: &str, request: HistoryRequest) {
+pub(crate) fn open(
+    form: &mut HistoryForm,
+    pool: &str,
+    request: HistoryRequest,
+    tree: &DriveTree,
+    rclone: &str,
+) {
     match request {
         HistoryRequest::Versions(path) => form.open_versions(pool, paths::to_drive(&path)),
+        HistoryRequest::CopyBatch(files) => form.batch.start(rclone, pool, files),
+        HistoryRequest::CopyLocal { path, revision } => {
+            if super::explorer::copy_request(tree, &path)
+                == Some(HistoryRequest::CopyLocal {
+                    path: path.clone(),
+                    revision: revision.clone(),
+                })
+            {
+                let (_, name) = paths::split(&path);
+                export::start(form, rclone, pool, revision, &name);
+            }
+        }
+        #[cfg(windows)]
+        HistoryRequest::PrepareWindowsDrag { path, revision } => {
+            if super::explorer::copy_request(tree, &path).is_some_and(|request| {
+                request
+                    == (HistoryRequest::CopyLocal {
+                        path: path.clone(),
+                        revision: revision.clone(),
+                    })
+            }) {
+                form.windows_drag.prepare(rclone, pool, path, revision);
+            }
+        }
         HistoryRequest::Rollback(folder) => {
             let now = crate::utils::now_unix();
             let custom = clock::format_local(now.saturating_sub(3_600), clock::offset());

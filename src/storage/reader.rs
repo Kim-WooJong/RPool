@@ -255,13 +255,36 @@ impl StorageReader {
         let limit = limit.min(METADATA_LIMIT);
         let (backend, key) = self.resolve(raw)?;
         let metadata = backend.stat(&self.context, &key)?;
+        self.read_metadata_body(backend.as_ref(), &key, metadata, limit)
+    }
+
+    /// Only an absent object at the start of the read is optional. A failed
+    /// body read after a successful stat cannot establish absence.
+    pub(crate) fn read_optional_metadata(&self, raw: &str) -> Result<Option<Vec<u8>>> {
+        let (backend, key) = self.resolve(raw)?;
+        match backend.stat(&self.context, &key) {
+            Ok(metadata) => self
+                .read_metadata_body(backend.as_ref(), &key, metadata, METADATA_LIMIT)
+                .map(Some),
+            Err(error) if error.kind() == StorageErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn read_metadata_body(
+        &self,
+        backend: &dyn StorageBackend,
+        key: &ObjectKey,
+        metadata: ObjectMetadata,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         if metadata.is_dir || metadata.size > limit as u64 {
             return Err(StorageError::invalid_input(
                 "metadata object exceeds bounds or is a directory",
             )
             .into());
         }
-        let bytes = backend.read_all(&self.context, &key, Some(limit + 1))?;
+        let bytes = backend.read_all(&self.context, key, Some(limit + 1))?;
         if bytes.len() > limit {
             return Err(StorageError::invalid_input("metadata object exceeds bounds").into());
         }
@@ -676,9 +699,60 @@ pub(crate) fn check_read_context(context: &OperationContext) -> Result<()> {
 #[cfg(test)]
 mod recovery_exclusion_tests {
     use super::*;
-    use crate::storage::memory::faults::{Fault, FaultBackend};
+    use crate::storage::memory::faults::{Fault, FaultBackend, Operation, Rule};
     use crate::storage::memory::MemoryBackend;
     use crate::storage::traits::WriteOptions;
+
+    #[test]
+    fn folder_checkpoint_metadata_is_optional_only_before_a_successful_stat() {
+        let id = BackendId::new("metadata-fixture").unwrap();
+        let memory = Arc::new(MemoryBackend::new(id.clone()));
+        let found = ObjectKey::new("drive-freeze.json").unwrap();
+        let absent = ObjectKey::new("drive-adoption.json").unwrap();
+        let context = OperationContext::none();
+        let bytes = b"fixture";
+        memory
+            .write(
+                &context,
+                &found,
+                &mut std::io::Cursor::new(bytes),
+                &WriteOptions::default(),
+            )
+            .unwrap();
+        let fault = Fault::Error(StorageError::not_found("body disappeared after stat"));
+        let backend = Arc::new(
+            FaultBackend::new(
+                memory,
+                vec![Rule {
+                    operation: Operation::ReadAll,
+                    call: 1,
+                    fault,
+                }],
+            )
+            .unwrap(),
+        );
+        let mut registry = BackendRegistry::new();
+        registry.register(backend).unwrap();
+        let reader = StorageReader::from_registry(
+            registry,
+            BTreeMap::from([
+                ("freeze".into(), ObjectRef::new(id.clone(), found)),
+                ("adoption".into(), ObjectRef::new(id, absent)),
+            ]),
+            context,
+        );
+        assert_eq!(reader.read_optional_metadata("adoption").unwrap(), None);
+        assert_eq!(reader.stat("freeze").unwrap().size, bytes.len() as u64);
+        let error = reader.read_optional_metadata("freeze").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<StorageError>().unwrap().kind(),
+            StorageErrorKind::NotFound
+        );
+        assert_eq!(
+            reader.read_optional_metadata("freeze").unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
 
     #[test]
     fn exclusion_is_explicit_read_only_and_precedes_route_lookup() {

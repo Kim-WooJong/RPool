@@ -81,7 +81,7 @@ impl FsCore {
             .collect();
         let mut unsealed = Vec::new();
         for (file, slot) in slots {
-            let (Some((_, intent)), stamp) = slot.stamped()? else {
+            let (Some((_, intent, _)), stamp) = slot.stamped()? else {
                 continue;
             };
             if let Some(path) = lock(&self.ids)?.path(file) {

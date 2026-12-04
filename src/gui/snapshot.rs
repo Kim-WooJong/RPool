@@ -122,8 +122,7 @@ const PAGES: &[(&str, Setter)] = &[
 /// `RPOOL_GUI_SNAPSHOT_LIBRARY=1`: Files › Library on the nested sample
 /// drive (as the first pool); otherwise the plain Library page.
 fn library_sample(s: &mut GuiState, view: SampleView) {
-    s.page = Page::Files;
-    s.files_section = FilesSection::Inventory;
+    s.page = Page::Explorer;
     if std::env::var_os("RPOOL_GUI_SNAPSHOT_LIBRARY").is_none() {
         return;
     }
@@ -135,8 +134,7 @@ fn library_sample(s: &mut GuiState, view: SampleView) {
 /// `RPOOL_GUI_SNAPSHOT_HISTORY=1`: Files › Library on the sample drive with
 /// sample trash, versions or rollback data; otherwise the plain Library.
 fn history(s: &mut GuiState, fixture: Fixture) {
-    s.page = Page::Files;
-    s.files_section = FilesSection::Inventory;
+    s.page = Page::Explorer;
     if std::env::var_os("RPOOL_GUI_SNAPSHOT_HISTORY").is_none() {
         return;
     }

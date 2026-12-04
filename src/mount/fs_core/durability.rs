@@ -69,11 +69,24 @@ impl FsCore {
             return Ok(());
         };
         let path = lock(&self.ids)?.path(file).ok_or(FsError::Stale)?;
+        let local = self
+            .peer
+            .then(|| crate::mount::virtual_drive::Revision::Local {
+                id: current.intent.id.clone(),
+                path: self.drive.spool_path(&current.intent),
+                size: current.size,
+                _lease: self.drive.local_lease(&current.intent.id),
+            });
         current.seal(&self.drive)?;
         *generation = None;
         // Acknowledged. Rebasing only serves reads after an unlink, so a failed
         // view refresh must not report the seal as failed.
-        if let Ok(sealed) = self.visible(&path) {
+        let sealed = if let Some(local) = local {
+            Ok(Some(local))
+        } else {
+            self.visible(&path)
+        };
+        if let Ok(sealed) = sealed {
             if let Some(revision) = &sealed {
                 lock(&self.observed)?.insert(file, Ancestry::of(revision));
             }

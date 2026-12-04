@@ -87,6 +87,10 @@ pub(crate) struct MountMonitor {
 }
 
 impl MountMonitor {
+    pub(crate) fn registry_id(&self) -> Option<&str> {
+        self.entry.as_ref()?.file_stem()?.to_str()
+    }
+
     /// Starts the monitor. Monitoring problems never fail the mount; they
     /// are reported on stderr.
     pub(crate) fn start(spec: Spec, queue: QueueFn) -> Self {

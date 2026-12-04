@@ -21,11 +21,7 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, form: &mut DriveForm, rclone: &str) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
-    // Mounted here: every few seconds; otherwise every half minute.
-    if form.needs_refresh() {
-        form.start(rclone);
-    }
-    if form.needs_load() || !form.is_loading() && std::mem::take(&mut form.history.refresh_drive) {
+    if !form.is_loading() && (form.history.refresh_drive.remove(&form.pool) || form.needs_load()) {
         form.start(rclone);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
@@ -71,6 +67,15 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, form: &mut DriveForm, rclone: &str) {
         .clicked()
     {
         form.start(rclone);
+    }
+    if form.needs_refresh() {
+        form.refresh_mounted();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    } else if form.needs_cloud_refresh() {
+        form.start(rclone);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     let hint = if form.explorer.search_all {
         tr("Search all folders…")
@@ -138,6 +143,7 @@ pub(crate) fn body(ui: &mut egui::Ui, form: &mut DriveForm, task: &mut TaskRunne
     let mut retry = false;
     let loading = form.is_loading();
     let freshness = form.freshness();
+    let actions_ready = form.history_actions_ready();
     let parts = form.parts();
     let tree = match parts.load {
         Some(DriveLoad::Ready(tree)) => Some(tree),
@@ -163,6 +169,7 @@ pub(crate) fn body(ui: &mut egui::Ui, form: &mut DriveForm, task: &mut TaskRunne
                 parts.pool,
                 tree,
                 freshness.as_deref(),
+                actions_ready,
                 parts.explorer,
                 parts.query,
                 parts.history,
@@ -191,6 +198,7 @@ fn drive_view(
     pool: &str,
     tree: &DriveTree,
     freshness: Option<&str>,
+    actions_ready: bool,
     explorer: &mut ExplorerState,
     query: &mut String,
     history: &mut HistoryForm,
@@ -201,12 +209,16 @@ fn drive_view(
         ui.add(egui::Label::new(egui::RichText::new(freshness).small().weak()).wrap());
     }
     if tree.mode == "none" {
+        #[cfg(windows)]
+        history.windows_drag.clear();
         theme::hint(
             ui,
             tr("This pool has no drive yet (mount it once from Drive)."),
         );
         return;
     }
+    #[cfg(windows)]
+    history.windows_drag.show(ui, pool, tree);
     if let Some((success, text)) = history
         .get(pool)
         .and_then(|state| state.notice.clone())
@@ -223,6 +235,18 @@ fn drive_view(
             }
         });
     }
+    if let Some(copy) = history
+        .get(pool)
+        .and_then(|state| state.exported_path.as_ref())
+    {
+        if ui
+            .small_button(tr("Copy saved file location"))
+            .on_hover_text(copy.display().to_string())
+            .clicked()
+        {
+            ui.ctx().copy_text(copy.display().to_string());
+        }
+    }
     if !tree.notes.is_empty() {
         egui::CollapsingHeader::new(trf("Notes ({n})", &[("n", &tree.notes.len())]))
             .id_salt(("library-drive-notes", pool))
@@ -232,15 +256,19 @@ fn drive_view(
                 }
             });
     }
-    if tree.nodes.is_empty() {
+    if tree.nodes.is_empty() && history.versions.is_none() {
         theme::hint(ui, tr("The drive is empty."));
         return;
     }
     let width = ui.available_width();
+    let observed = history
+        .versions
+        .as_ref()
+        .and_then(|panel| tree.versions.get(panel.path.trim_start_matches('/')));
     let request = if history.versions.is_none() {
         explorer::show(ui, pool, tree, explorer, query)
     } else if width < VERSIONS_BESIDE_MIN {
-        history::versions(ui, history, task, rclone, true);
+        history::versions(ui, history, task, rclone, true, observed, actions_ready);
         None
     } else {
         let height = ui.available_height();
@@ -261,13 +289,21 @@ fn drive_view(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(side);
-                    history::versions(ui, history, task, rclone, false);
+                    history::versions(ui, history, task, rclone, false, observed, actions_ready);
                 },
             );
         });
         request
     };
+    history.batch.show(ui, pool);
     if let Some(request) = request {
-        history::open(history, pool, request);
+        if matches!(request, explorer::HistoryRequest::CopyBatch(_)) && !actions_ready {
+            history.pool(pool).notice = Some((
+                false,
+                tr("Refresh the drive before saving selected copies.").into(),
+            ));
+        } else {
+            history::open(history, pool, request, tree, rclone);
+        }
     }
 }

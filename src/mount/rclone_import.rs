@@ -420,7 +420,7 @@ fn import_one(
         )?;
         *unsynced = 0;
     }
-    let anc = drive.unread_ancestry(&target, false)?;
+    let anc = drive.unread_ancestry(&target, None)?;
     let intent = match drive.begin_based(&target, None, &anc) {
         Ok(intent) => intent,
         Err(e) => {

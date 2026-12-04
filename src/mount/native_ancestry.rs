@@ -3,7 +3,7 @@
 //! the revision whose bytes it was built on, not from whatever is visible at
 //! write time. A peer's concurrent edit therefore becomes a preserved
 //! conflict instead of being overwritten.
-use super::namespace::Intent;
+use super::namespace::{Intent, Namespace};
 use super::virtual_drive::{Revision, VirtualDrive};
 use crate::prelude::*;
 
@@ -70,32 +70,65 @@ impl VirtualDrive {
         Ok(())
     }
 
-    /// Ancestry for an edit that inherits no bytes and has no read revision:
-    /// this workspace's latest pending intent at `path` (a save or delete not
-    /// yet uploaded), else, if the path does not exist, the events that ended
-    /// its history (so a recreate follows the delete), else the default.
-    pub(crate) fn unread_ancestry(&self, path: &str, exists: bool) -> Result<Ancestry> {
+    /// A peer path is only a lookup key. An unread operation follows the
+    /// selected revision, or the exact deletion that made the slot vacant.
+    /// An older read base remains valid only within that live lineage.
+    pub(crate) fn unread_ancestry(
+        &self,
+        path: &str,
+        visible: Option<&Revision>,
+    ) -> Result<Ancestry> {
         let s = self
             .state
             .lock()
             .map_err(|_| anyhow!("namespace lock poisoned"))?;
+        if s.version == 6 {
+            if let Some(revision @ Revision::Cloud { .. }) = visible {
+                if let Some(ids) = s.bases.get(path) {
+                    if matches!(ids.as_slice(), [id] if s.events.get(id).is_some_and(|e| e.content.is_some()))
+                    {
+                        let base = Ancestry::Parents(ids.clone());
+                        if Self::revision_continues_in(&s, revision, &base) {
+                            return Ok(base);
+                        }
+                    }
+                }
+            }
+            return Self::selected_ancestry(&s, path, visible);
+        }
         if let Some(latest) = s.pending.iter().rev().find(|i| i.path == path) {
             return Ok(Ancestry::Continue(latest.id.clone()));
         }
-        if !exists {
-            let referenced: BTreeSet<&String> =
-                s.events.values().flat_map(|e| e.parents.iter()).collect();
-            let heads: Vec<String> = s
-                .events
-                .iter()
-                .filter(|(id, e)| e.path == path && !referenced.contains(id))
-                .map(|(id, _)| id.clone())
-                .collect();
+        if visible.is_none() {
+            let heads = s.heads_at(path)?;
             if !heads.is_empty() {
                 return Ok(Ancestry::Parents(heads));
             }
         }
         Ok(Ancestry::Default)
+    }
+
+    /// Explicit MOVE never inherits an editor's cached read base. Native
+    /// creates also use this for missing slots so a hidden write is not followed.
+    pub(super) fn selected_ancestry(
+        state: &Namespace,
+        path: &str,
+        visible: Option<&Revision>,
+    ) -> Result<Ancestry> {
+        if let Some(revision) = visible {
+            return Ok(Ancestry::of(revision));
+        }
+        if !state.pending.is_empty() {
+            let displayed = state.display_pending(&state.projected()?)?;
+            if let Some(tombstone) = displayed.get(path).map(|i| &state.pending[*i]) {
+                if tombstone.spool.is_none() {
+                    return Ok(Ancestry::Continue(tombstone.id.clone()));
+                }
+            }
+        }
+        let mut heads = state.heads_at(path)?;
+        heads.retain(|id| state.events[id].content.is_none());
+        Ok(Ancestry::Parents(heads))
     }
 
     /// Rewrites a fresh `intent`'s `depends_on`, `parents` and `event_path` to
@@ -118,15 +151,27 @@ impl VirtualDrive {
                     if let Some(parent) = s.events.get(event) {
                         intent.event_path = parent.path.clone();
                     }
+                } else if s.version == 6 {
+                    bail!("selected local ancestry is no longer known");
                 }
             }
             Ancestry::Parents(ids) => {
+                if ids.is_empty() {
+                    intent.depends_on = None;
+                    intent.parents.clear();
+                    intent.event_path.clone_from(&intent.path);
+                    return Ok(());
+                }
                 if let Some(first) = ids.first().and_then(|id| s.events.get(id)) {
                     if ids.iter().all(|id| s.events.contains_key(id)) {
                         intent.depends_on = None;
                         intent.parents = ids.clone();
                         intent.event_path = first.path.clone();
+                        return Ok(());
                     }
+                }
+                if s.version == 6 {
+                    bail!("selected cloud ancestry is no longer known");
                 }
             }
         }
@@ -140,19 +185,26 @@ impl VirtualDrive {
         visible: Option<&Revision>,
         ancestry: &Ancestry,
     ) -> Result<Intent> {
+        if !self.pool_sync_roots.is_empty() && *ancestry != Ancestry::Default {
+            // An exact edit does not seed a persistent "observed" base on open.
+            let mut intent = Self::draft_intent(path)?;
+            self.apply_ancestry(&mut intent, ancestry)?;
+            return self.create_intent_spool(intent);
+        }
         let mut intent = self.begin_intent(path, visible)?;
         self.apply_ancestry(&mut intent, ancestry)?;
         Ok(intent)
     }
 
     /// Deletes `path` as a successor of `ancestry` (what the caller last saw).
-    pub(crate) fn delete_based(&self, path: &str, ancestry: &Ancestry) -> Result<()> {
-        let revision = self
-            .view()?
-            .get(path)
-            .cloned()
-            .context("delete source missing")?;
-        let mut intent = self.deletion_for(path, &revision)?;
+    pub(crate) fn delete_based(
+        &self,
+        path: &str,
+        revision: &Revision,
+        ancestry: &Ancestry,
+    ) -> Result<()> {
+        let mut intent = self.deletion_for(path, revision)?;
+        intent.spool = None;
         self.apply_ancestry(&mut intent, ancestry)?;
         self.record_deletion(path, intent)
     }

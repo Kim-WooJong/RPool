@@ -4,11 +4,12 @@
 //! peer-named file and the common original stays at the path, reported as a
 //! [`Conflict`]. Entry point: [`project`], used by the v6 namespace, drive
 //! generations and drive history.
-use super::shared_model::{self, Event, Resolved};
+pub(crate) use super::shared_model::Resolved;
+use super::shared_model::{self, Event};
 use crate::prelude::*;
 
 /// One concurrent head (branch) in a [`Conflict`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Branch {
     /// Event id of the head revision.
     pub revision: String,
@@ -20,8 +21,11 @@ pub(crate) struct Branch {
     pub file: Option<String>,
 }
 /// Concurrent heads at one path, shown in the GUI's conflict list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Conflict {
+    /// Portable filesystems cannot show this logical path as written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_collision: bool,
     /// Path that has more than one head.
     pub path: String,
     /// Visible paths where the common original(s) were placed.
@@ -41,6 +45,8 @@ pub(crate) struct Projection {
     pub files: BTreeMap<String, Resolved>,
     /// One entry per path with concurrent heads.
     pub conflicts: Vec<Conflict>,
+    /// Late heads displayed at a move destination instead of their event path.
+    pub(crate) carried: BTreeSet<String>,
 }
 /// `id` and all its transitive parents (including `id`).
 fn ancestors(id: &str, events: &BTreeMap<String, Event>) -> BTreeSet<String> {
@@ -79,32 +85,45 @@ fn allocate(
 /// its path; multiple heads become a [`Conflict`] with originals and
 /// peer-named branches. Deleted-only paths are omitted.
 pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
-    // Validate IDs, DAG, portable paths and case/directory collisions first.
-    shared_model::reduce(events)?;
-    let referenced: BTreeSet<_> = events
-        .values()
-        .flat_map(|e| e.parents.iter().cloned())
+    let raw_heads = shared_model::validated_heads(events)?;
+    let effective = super::move_lineage::effective(events)?;
+    let events = effective.as_ref();
+    let heads = if matches!(&effective, std::borrow::Cow::Borrowed(_)) {
+        raw_heads
+    } else {
+        shared_model::validated_heads(events)?
+    };
+    let carries: Vec<_> = super::move_lineage::carries(events, &heads)?
+        .into_iter()
+        .map(|carry| {
+            (
+                carry.from.to_owned(),
+                carry.to.to_owned(),
+                carry.edit.to_owned(),
+            )
+        })
         .collect();
-    let mut heads: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, event) in events {
-        if !referenced.contains(id) {
-            heads
-                .entry(event.path.clone())
-                .or_default()
-                .push(id.clone());
+    let mut heads = heads;
+    for (from, _, edit) in &carries {
+        if let Some(ids) = heads.get_mut(from) {
+            ids.remove(edit);
         }
     }
-    // Only live logical slots reserve names; deleted files may become directories.
-    let reserved: Vec<_> = heads
-        .iter()
-        .filter(|(_, ids)| ids.iter().any(|id| events[id].content.is_some()))
-        .map(|(path, _)| path.clone())
-        .collect();
+    let bases = super::path_projection::place(
+        heads
+            .iter()
+            .filter(|(_, ids)| ids.iter().any(|id| events[id].content.is_some()))
+            .map(|(path, _)| path.as_str())
+            .chain(carries.iter().map(|(_, to, _)| to.as_str())),
+        &BTreeSet::new(),
+    )?;
+    let reserved: Vec<String> = bases.values().cloned().collect();
     let mut result = Projection {
         files: BTreeMap::new(),
         conflicts: vec![],
+        carried: BTreeSet::new(),
     };
-    for (path, ids) in heads {
+    for (path, ids) in &heads {
         let live: Vec<_> = ids
             .iter()
             .filter(|id| events[*id].content.is_some())
@@ -112,15 +131,31 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
         if live.is_empty() {
             continue;
         }
+        let visible = &bases[path];
         if ids.len() == 1 {
-            let id = &ids[0];
+            let id = ids.first().expect("one live head");
             result.files.insert(
-                path,
+                visible.clone(),
                 Resolved {
                     event_id: id.clone(),
                     event: events[id].clone(),
                 },
             );
+            if visible != path {
+                result.conflicts.push(Conflict {
+                    path_collision: true,
+                    path: path.clone(),
+                    originals: vec![],
+                    branches: vec![Branch {
+                        revision: id.clone(),
+                        worker: events[id].worker.clone(),
+                        device: events[id].device.clone(),
+                        file: Some(visible.clone()),
+                    }],
+                    original_unavailable: false,
+                    ambiguous_original: false,
+                });
+            }
             continue;
         }
         let ancestry: Vec<_> = ids.iter().map(|id| ancestors(id, events)).collect();
@@ -135,12 +170,16 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
             older.extend(prior);
         }
         let maximal: Vec<_> = common.difference(&older).cloned().collect();
+        let departed = ids
+            .iter()
+            .any(|id| events[id].content.is_none() && events[id].moved.is_some());
         let bases: Vec<_> = maximal
             .iter()
-            .filter(|id| events[*id].content.is_some())
+            .filter(|id| !departed && events[*id].content.is_some())
             .cloned()
             .collect();
         let mut group = Conflict {
+            path_collision: visible != path,
             path: path.clone(),
             originals: vec![],
             branches: vec![],
@@ -149,10 +188,10 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
         };
         for id in &bases {
             let target = if maximal.len() == 1 {
-                path.clone()
+                visible.clone()
             } else {
                 allocate(
-                    &path,
+                    visible,
                     "original",
                     id,
                     &reserved,
@@ -170,10 +209,10 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
             group.originals.push(target);
         }
         for id in ids {
-            let event = &events[&id];
+            let event = &events[id];
             let file = if event.content.is_some() {
                 let target = allocate(
-                    &path,
+                    visible,
                     &event.worker,
                     &id,
                     &reserved,
@@ -192,7 +231,7 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
                 None
             };
             group.branches.push(Branch {
-                revision: id,
+                revision: id.clone(),
                 worker: event.worker.clone(),
                 device: event.device.clone(),
                 file,
@@ -200,14 +239,100 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
         }
         result.conflicts.push(group);
     }
+    for (_, to, edit) in carries {
+        let event = &events[&edit];
+        let target = &bases[&to];
+        let alias = allocate(
+            target,
+            &event.worker,
+            &edit,
+            &reserved,
+            &result.files,
+            events.len() + 1,
+        )?;
+        let branch = Branch {
+            revision: edit.clone(),
+            worker: event.worker.clone(),
+            device: event.device.clone(),
+            file: Some(alias.clone()),
+        };
+        result.files.insert(
+            alias,
+            Resolved {
+                event_id: edit.clone(),
+                event: event.clone(),
+            },
+        );
+        result.carried.insert(edit);
+        if let Some(group) = result.conflicts.iter_mut().find(|group| group.path == to) {
+            group.branches.push(branch);
+        } else {
+            let originals = result
+                .files
+                .contains_key(target)
+                .then(|| target.clone())
+                .into_iter()
+                .collect();
+            result.conflicts.push(Conflict {
+                path_collision: false,
+                path: to,
+                originals,
+                branches: vec![branch],
+                original_unavailable: false,
+                ambiguous_original: false,
+            });
+        }
+    }
+    result.conflicts.retain(|group| {
+        !group.originals.is_empty() || group.branches.iter().any(|b| b.file.is_some())
+    });
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_move_structural_union_preserves_every_id_with_portable_names() {
+        let long = format!("node.{} z", "x".repeat(30));
+        let child = format!("{long}/leaf");
+        let paths = [
+            "Doc",
+            "doc",
+            "node",
+            "node/leaf",
+            "Dept/a",
+            "dept/b",
+            &long,
+            &child,
+        ];
+        let events = map(paths
+            .into_iter()
+            .map(|path| event("pc", path, vec![], path))
+            .collect());
+        assert!(shared_model::reduce(&events).is_err());
+        let projected = project(&events).unwrap();
+        let ids: BTreeSet<_> = projected
+            .files
+            .values()
+            .map(|r| r.event_id.clone())
+            .collect();
+        assert_eq!(ids, events.keys().cloned().collect());
+        assert!(projected.files.contains_key("node/leaf"));
+        assert!(!projected.files.contains_key("node"));
+        assert!(projected.files.contains_key("Dept/a"));
+        assert!(projected.files.contains_key("Dept/b"));
+        let actual = projected.files.keys().collect::<Vec<_>>();
+        for (i, first) in actual.iter().enumerate() {
+            assert!(actual[i + 1..]
+                .iter()
+                .all(|other| !shared_model::overlaps(first, other)));
+        }
+    }
     pub(crate) fn event(worker: &str, path: &str, parents: Vec<String>, text: &str) -> Event {
         Event {
+            moved: None,
             version: 1,
             worker: worker.into(),
             device: format!("device-{worker}"),

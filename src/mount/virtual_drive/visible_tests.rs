@@ -12,6 +12,7 @@ fn event(
     worker: &str,
 ) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: worker.into(),
         worker: worker.into(),
@@ -88,6 +89,9 @@ fn assert_matches_full_view(d: &VirtualDrive, probes: &[&str]) {
     }
     let used = d.visible_used().unwrap();
     let state = d.state.lock().unwrap();
+    if d.pins.lock().unwrap().is_empty() {
+        assert_eq!(used, full.values().map(Revision::size).sum::<u64>());
+    }
     assert_eq!(used, state.visible_logical_used().unwrap());
     assert_eq!(view.directories(), &*state.directories);
     assert_eq!(view.generation(), state.generation);

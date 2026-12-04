@@ -26,7 +26,31 @@ pub(crate) fn lineages(history: &History, path: &str) -> Result<Vec<String>> {
     if result.is_empty() {
         bail!("no file history at {}", display_path(path));
     }
-    follow_moves(history, &mut result);
+    let mut linked = false;
+    let mut queue: Vec<String> = current.get(path).cloned().into_iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(source) = history
+            .move_sources
+            .get(&id)
+            .and_then(|id| history.revs.get_key_value(id))
+        {
+            linked = true;
+            if !result.contains(&source.1.lineage) {
+                result.push(source.1.lineage.clone());
+            }
+            queue.push(source.0.clone());
+        }
+        if let Some(rev) = history.revs.get(&id) {
+            queue.extend(rev.parents.iter().cloned());
+        }
+    }
+    if !linked {
+        follow_moves(history, &mut result);
+    }
     Ok(result)
 }
 
@@ -120,7 +144,7 @@ pub(crate) fn list(history: &History, path: &str) -> Result<Vec<VersionEntry>> {
     let mut ids: Vec<String> = history
         .revs
         .iter()
-        .filter(|(_, r)| lineages.contains(&r.lineage))
+        .filter(|(id, r)| !history.hidden_moves.contains(*id) && lineages.contains(&r.lineage))
         .map(|(id, _)| id.clone())
         .collect();
     history.newest_first(&mut ids);

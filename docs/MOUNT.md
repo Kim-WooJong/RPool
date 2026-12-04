@@ -152,7 +152,7 @@ overwritten. This reduces repeated uploads, not retained revisions.
 
 Deleting or overwriting a file never erases cloud data. `rpool drive trash`,
 `rpool drive versions`, `rpool drive rollback` and `rpool drive retention`
-(GUI: Files › Library, Storage › Pools › Trash & versions) list deleted files
+(GUI: File Explorer, Storage › Pools › Trash & versions) list deleted files
 and earlier revisions and restore them as new revisions — mounted, unmounted or
 from the cloud without a workspace. Purge and expiry hide entries; reclaiming
 the data is described in [DRIVE_HISTORY_DESIGN.md](DRIVE_HISTORY_DESIGN.md).
@@ -312,6 +312,124 @@ smallest reported budget; once some are declared, undeclared accounts are
 excluded until mapped. Capacity uses the same allocator as uploads
 (round-robin, free-ratio, resilient, capacity-first); the simulation is capped
 at 262,144 shards and then reported as a lower bound.
+
+## Live file versions in File Explorer
+
+Open **File Explorer** from the sidebar, choose a pool, and select **Versions…** for a file.
+While the pool is mounted here the Explorer follows this PC’s last applied
+metadata, even if an application still has an older file open. A peer save
+appears after that PC publishes it and this mount pulls it. For an unmounted
+pool, File Explorer periodically reads cloud metadata; use Refresh to check now.
+
+The Explorer shows outstanding local saves and distinguishes a common
+original from concurrent branches; different branches do not have one
+unique latest version. You can save an exact published revision or conflict
+branch to a folder you choose on a supported local filesystem, without
+reopening or replacing your edit. Existing files are never overwritten.
+On Windows and macOS, choose a local folder on the same volume as your user
+temporary directory, so the verified copy can be published without exposing
+an unfinished file.
+Select a file or drag it to **Copy to this PC** inside the Explorer. Refresh
+the version history explicitly to see any older entries after the file changes.
+To copy regular PC files into the current drive folder, open it in File
+Explorer, drag files from the operating system into RPool, and confirm the
+shown pool, mount and folder. A current, writable native WinFsp or FUSE
+mount is required. Links and folders are excluded; existing names are
+skipped, and successful copies are queued for background synchronization.
+Use **Queue local files…** instead to review files for an archive upload.
+
+On Windows, for an unambiguous published file use **Prepare Windows
+Explorer drag…**. Once verified, drag the displayed handle into a folder in
+Windows Explorer. This copies the chosen version without moving the RPool
+file. The earlier **Save local copy…** action remains available (including for
+explicitly selected conflict versions).
+
+This does not live-reload another application, merge edits, or change Windows
+Explorer or file associations.
+
+### Folder version checkpoints
+
+Open a folder on a writable native mount and choose **Named checkpoints…**.
+Choose the current published versions of the files to save (up to 128), and
+give the checkpoint a name. The list omits conflicting, pending and
+unpublished files. A checkpoint stays on this PC and is bound to the same
+workspace and drive generation. It does not pin content against retention or
+purge, and does not infer a batch from file times.
+
+Choose a saved checkpoint to compare its exact revisions with the current
+ones, then confirm the switch. Only the selected, still-present files in the
+same history change; other files and directories are not removed. A moved,
+missing, conflicted, unavailable or changed target stops the switch. Close
+files being switched before applying. RPool verifies all selected data and
+keeps a sealed local copy of altered files before saving the switch in one
+namespace transaction. This needs local spool space; the normal uploader
+publishes the restored content. Earlier versions stay in history. A delete
+and recreate breaks the history chain; an overwrite recorded as a normal edit
+at the same path is treated as part of that history. This is not a backup.
+The other PCs update through normal background synchronization, not
+at the same instant. If the apply result is uncertain, refresh the drive and
+check the result before trying again.
+
+### File Explorer navigation and file work
+
+- A file shows this listing's observed publication state. **Published** is
+  not a confirmation that other PCs have applied the version. Import review
+  and results explain individual exclusions, duplicate names and failures.
+- Use **Ctrl+L** (Command+L on macOS) to go to an exact drive path; pasting a
+  file path opens its parent and selects it. Back and Forward restore search
+  terms, search scope, selection and scroll position.
+- Ctrl/Command-click toggles selection; Shift-click selects a range in the
+  current sort order. **Save selected local copies…** pins the selected IDs,
+  asks for a destination once and never replaces existing names. A mixed
+  selection can include files without an unambiguous published version;
+  those are skipped and appear in the per-file result. Cancelling does not
+  remove copies that have already been saved.
+- **New folder…** creates a folder on a writable native mount under the
+  drive root or an established folder, without replacing an existing entry.
+- Select one file or folder and use **Rename or move…**. Edit its exact
+  destination path in this pool and confirm. A writable native mount is
+  required. Close open source files first and wait for pending or conflicting
+  entries to settle. The mount checks the confirmed listing and does not
+  replace an existing file or folder. This is not a distributed reservation:
+  another PC can still publish an unseen conflict, which is preserved by sync.
+  Changes are saved locally before background replication. Refresh and check
+  the drive if the mount cannot confirm the result.
+- **Roll back by date…** is a separate folder or drive operation and can
+  put newer files in Trash. Named checkpoints report selection blockers
+  and leave all nonselected files in place. Ready means eligible for data
+  verification, not that verification or cross-PC synchronization finished.
+
+### Concurrent path conflicts and move lineage
+
+Upgraded readers place case and file/directory collisions at distinct,
+deterministic display paths without rewriting events or replacing either
+file. Sealed local writes keep their spool, observed ancestry and receipt;
+their portable name can change when a conflicting listing is applied.
+An unsaved writer remains attached to its original bytes but cannot hide a
+different file or directory that just arrived. Its conflicting display name
+becomes available after a successful seal. A WebDAV write with a saved read
+base for an unrelated file is rejected; refresh and read the intended file
+before retrying (remount if the session still fences reads at that name).
+This is eventual synchronization, not a lock or a promise that other PCs
+have already published any edits they still hold locally.
+
+**Experimental move lineage is off by default.** On an isolated test pool
+with updated clients only, set `RPOOL_MOVE_LINEAGE_POOL` to that exact pool
+name before launching the mount. Supported no-replace native moves of
+quiet, already committed cloud files publish the source/departure and exact
+destination revision under one operation ID. Eligible folder moves group
+their file members; empty-folder records retain their existing semantics.
+Updated readers don't apply either half until all file members arrive. An
+unambiguous late old-path edit is preserved as a named branch at the current
+move destination, not used to replace that file. Ambiguous moves and deleted
+destinations keep the old-path conflict instead.
+
+Older clients reject move-tagged records and may reject structural collision
+sets even in the old event format. Removing the environment flag stops new
+tags; it does not erase existing tags or make the pool safe to downgrade.
+Do not opt in a production or mixed-version pool without separately testing
+the rollout. Pending/local-image moves and other ineligible variants keep
+their existing write behavior and are not marked as grouped moves.
 
 ## Limits
 

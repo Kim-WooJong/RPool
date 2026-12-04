@@ -193,6 +193,7 @@ mod tests {
             state.add_folder("Report").unwrap();
             state.save(temp.path()).unwrap();
             let file = Event {
+                moved: None,
                 version: 1,
                 worker: "peer".into(),
                 device: "peer".into(),

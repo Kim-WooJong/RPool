@@ -28,7 +28,7 @@ pub(super) struct RpoolWinFs {
     /// One listing per directory for all pages of an enumeration while the
     /// directory is unchanged.
     listings: ListingCache,
-    opens: Mutex<Opens>,
+    opens: Arc<Mutex<Opens>>,
     read_only: bool,
     security: SecurityDescriptor,
     started: u64,
@@ -46,11 +46,26 @@ impl RpoolWinFs {
             "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
         ))
         .map_err(|e| anyhow!("security descriptor: {e}"))?;
+        let opens = Arc::new(Mutex::new(Opens::new()));
+        let busy_opens = opens.clone();
+        core.observe_native_opens(move |from, to| {
+            busy_opens
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .busy(from, to)
+        });
+        let moved_opens = opens.clone();
+        core.observe_path_moves(move |from, to, _external| {
+            moved_opens
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rename(from, to);
+        });
         Ok(Self {
             core,
             names: CaseIndex::default(),
             listings: ListingCache::default(),
-            opens: Mutex::new(Opens::new()),
+            opens,
             read_only,
             security,
             started: filetime_now(),
@@ -141,6 +156,7 @@ impl FileSystemInterface for RpoolWinFs {
         create_file_info: CreateFileInfo,
         _security_descriptor: SecurityDescriptor,
     ) -> Result<(OpenId, FileInfo), NTSTATUS> {
+        let _identity = self.core.native_identity_guard();
         self.writable()?;
         let (parent, leaf) = split(&self.core, &self.names, &core_path(file_name)?);
         if find(&self.core, &self.names, &parent, &leaf).is_some() {
@@ -180,6 +196,7 @@ impl FileSystemInterface for RpoolWinFs {
         create_options: CreateOptions,
         granted_access: FileAccessRights,
     ) -> Result<(OpenId, FileInfo), NTSTATUS> {
+        let _identity = self.core.native_identity_guard();
         let path = resolve(&self.core, &self.names, &core_path(file_name)?);
         let attr = self.core.lookup(&path).map_err(status)?;
         if attr.directory && create_options.is(CreateOptions::FILE_NON_DIRECTORY_FILE) {
@@ -234,6 +251,7 @@ impl FileSystemInterface for RpoolWinFs {
 
     const CLEANUP_DEFINED: bool = true;
     fn cleanup(&self, file_context: OpenId, _file_name: Option<&U16CStr>, flags: CleanupFlags) {
+        let _identity = self.core.native_identity_guard();
         let Ok(open) = self.open_of(file_context) else {
             return;
         };
@@ -260,6 +278,7 @@ impl FileSystemInterface for RpoolWinFs {
 
     const CLOSE_DEFINED: bool = true;
     fn close(&self, file_context: OpenId) {
+        let _identity = self.core.native_identity_guard();
         let Some(open) = self.opens().remove(file_context) else {
             return;
         };
@@ -391,6 +410,7 @@ impl FileSystemInterface for RpoolWinFs {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> Result<(), NTSTATUS> {
+        let _identity = self.core.native_identity_guard();
         self.writable()?;
         let from = self.open_of(file_context)?.path;
         let (parent, leaf) = split(&self.core, &self.names, &core_path(new_file_name)?);
@@ -408,7 +428,6 @@ impl FileSystemInterface for RpoolWinFs {
             }
         }
         self.core.rename(&from, &to).map_err(status)?;
-        self.opens().rename(&from, &to);
         Ok(())
     }
 

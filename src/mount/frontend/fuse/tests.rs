@@ -3,11 +3,13 @@
 //! run them in the Linux container or on a Mac with macFUSE:
 //! `cargo test --bin rpool frontend::fuse -- --ignored --test-threads=1`.
 use super::*;
-use crate::mount::virtual_drive::{fixture, fixture_reopen};
+use crate::mount::virtual_drive::{fixture, fixture_reopen, VirtualDrive};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 struct Mounted {
     session: Option<FuseMount>,
+    core: Arc<FsCore>,
+    drive: Arc<VirtualDrive>,
     root: tempfile::TempDir,
     mnt: tempfile::TempDir,
 }
@@ -15,10 +17,13 @@ impl Mounted {
     fn new(read_only: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mnt = tempfile::tempdir().unwrap();
-        let core = Arc::new(FsCore::new(Arc::new(fixture(root.path()))).unwrap());
-        let session = session(core, mnt.path(), "rpool-test", read_only, false).unwrap();
+        let drive = Arc::new(fixture(root.path()));
+        let core = Arc::new(FsCore::new(drive.clone()).unwrap());
+        let session = session(core.clone(), mnt.path(), "rpool-test", read_only, false).unwrap();
         Self {
             session: Some(session),
+            core,
+            drive,
             root,
             mnt,
         }
@@ -34,8 +39,12 @@ impl Mounted {
     /// Unmount, then reopen the workspace as a new process would.
     fn remount(&mut self) {
         self.unmount();
-        let core = Arc::new(FsCore::new(Arc::new(fixture_reopen(self.root.path()))).unwrap());
-        self.session = Some(session(core, self.mnt.path(), "rpool-test", false, false).unwrap());
+        let drive = Arc::new(fixture_reopen(self.root.path()));
+        let core = Arc::new(FsCore::new(drive.clone()).unwrap());
+        self.session =
+            Some(session(core.clone(), self.mnt.path(), "rpool-test", false, false).unwrap());
+        self.core = core;
+        self.drive = drive;
     }
 }
 impl Drop for Mounted {
@@ -43,6 +52,51 @@ impl Drop for Mounted {
         self.unmount();
     }
 }
+#[test]
+#[ignore = "requires /dev/fuse or macFUSE"]
+fn explorer_move_updates_native_lookup_without_replacing_existing_paths() {
+    let m = Mounted::new(false);
+    fs::create_dir(m.path("src")).unwrap();
+    fs::create_dir(m.path("dest")).unwrap();
+    fs::write(m.path("src/empty"), b"").unwrap();
+    let local = m
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .last()
+        .unwrap()
+        .clone();
+    m.drive
+        .commit_uploaded(&local, Some(crate::mount::virtual_tests::content(b"")))
+        .unwrap();
+    assert!(fs::metadata(m.path("src/empty")).unwrap().is_file());
+    let before = m.drive.state.lock().unwrap().generation;
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    assert!(m
+        .core
+        .explorer_move(before, "src", "dest", &stopped)
+        .is_err());
+    m.core
+        .explorer_move(before, "src", "dest/new", &stopped)
+        .unwrap();
+    assert_eq!(fs::read(m.path("dest/new/empty")).unwrap(), b"");
+    assert!(
+        File::open(m.path("src/empty")).is_err(),
+        "a cached old path must not open the moved file"
+    );
+    // Directory-entry caching is bounded by the frontend's one-second TTL.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while fs::metadata(m.path("src")).is_ok() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::metadata(m.path("src")).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 7919 % 251) as u8).collect()
 }

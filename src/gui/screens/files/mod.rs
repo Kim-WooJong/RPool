@@ -32,7 +32,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         ui,
         &mut state.files_section,
         &[
-            (FilesSection::Inventory, tr("Library")),
+            (FilesSection::Inventory, tr("Uploaded archives")),
             (FilesSection::Upload, tr("Upload")),
             (FilesSection::Restore, tr("Restore")),
         ],

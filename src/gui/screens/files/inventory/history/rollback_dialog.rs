@@ -56,9 +56,9 @@ pub(crate) fn show(
         *pool == open.pool && matches!(change, Change::Rollback { .. })
     });
     let title = if open.scope == "/" {
-        tr("Roll back the whole drive").to_string()
+        tr("Roll back the whole drive by date").to_string()
     } else {
-        trf("Roll back “{folder}”", &[("folder", &open.scope)])
+        trf("Roll back “{folder}” by date", &[("folder", &open.scope)])
     };
     let (step, close) = dialog::modal(ctx, "rollback", &title, 560.0, |ui| {
         if let Some(text) = &failure {
@@ -78,10 +78,13 @@ pub(crate) fn show(
         Step::Preview(at) => {
             let args = args::rollback(&open.pool, &open.scope, at, false);
             open.confirming = false;
+            open.preview = Default::default();
             open.preview.start(rclone, args);
         }
         Step::Apply(at, summary) => {
             let args = args::rollback(&pool, &open.scope, at, true);
+            open.confirming = false;
+            open.preview = Default::default();
             let change = Change::Rollback {
                 changes: summary.changes(),
                 trashed: summary.trashed_paths(),
@@ -195,6 +198,13 @@ fn body(ui: &mut egui::Ui, open: &mut RollbackDialog, idle: bool, applying: bool
         badges::warning(
             ui,
             &trf(
+                "Date rollback preview: {n} file(s) would move to Trash.",
+                &[("n", &summary.trashed_paths().len())],
+            ),
+        );
+        badges::warning(
+            ui,
+            &trf(
                 "Apply {n} changes? Files are put back as they were at {time}; you can undo this by restoring versions or items from the trash.",
                 &[
                     ("n", &summary.changes()),
@@ -203,7 +213,13 @@ fn body(ui: &mut egui::Ui, open: &mut RollbackDialog, idle: bool, applying: bool
             ),
         );
         ui.horizontal_wrapped(|ui| {
-            if theme::danger_button(ui, idle, tr("Yes, apply rollback")).clicked() {
+            if theme::danger_button(
+                ui,
+                idle && !loading && matches!(step, Step::Keep),
+                tr("Yes, apply rollback"),
+            )
+            .clicked()
+            {
                 step = Step::Apply(plan.at_unix, summary.clone());
             }
             if ui.button(tr("Back")).clicked() {

@@ -27,15 +27,13 @@ fn migration(state: &mut GuiState, step: Step) {
 
 /// Files › Library on the nested sample drive of the pool "family".
 fn library(state: &mut GuiState, view: SampleView) {
-    state.page = Page::Files;
-    state.files_section = FilesSection::Inventory;
+    state.page = Page::Explorer;
     files::inventory::drive_sample::show(&mut state.inventory.drive, "family", view);
 }
 
 /// Files › Library with a trash/versions/rollback sample open.
 fn history(state: &mut GuiState, fixture: files::inventory::history::sample::Fixture) {
-    state.page = Page::Files;
-    state.files_section = FilesSection::Inventory;
+    state.page = Page::Explorer;
     files::inventory::history::sample::show(&mut state.inventory.drive, "family", fixture);
 }
 
@@ -43,6 +41,7 @@ fn page(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner, usage: &
     match state.page {
         Page::Dashboard => dashboard::show(ui, state, usage),
         Page::Drive => storage::mount::show(ui, state),
+        Page::Explorer => files::inventory::show_explorer(ui, state, task),
         Page::Files => files::show(ui, state, task),
         Page::Storage => storage::show(ui, state, task),
         Page::Monitoring => monitoring::show(ui, state, &crate::gui::task::TaskRunner::default()),

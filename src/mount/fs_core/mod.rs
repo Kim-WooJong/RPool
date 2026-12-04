@@ -17,15 +17,18 @@
     not(test),
     allow(dead_code, reason = "each OS builds only its own native frontend")
 )]
+mod checkpoint;
 mod clone;
 mod core;
 #[cfg(test)]
 mod crash_tests;
 mod durability;
 mod error;
+mod explorer_move;
 mod generation;
 mod handles;
 mod identity;
+mod local_copy;
 #[cfg(test)]
 mod move_tests;
 mod namespace_ops;

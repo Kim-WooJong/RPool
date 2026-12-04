@@ -54,7 +54,9 @@ impl EncryptionSetup {
 pub(crate) fn launch(startup_rclone: &str, from_login: bool) -> Result<()> {
     // A leftover or duplicate OS trigger is a no-op before loading the GUI.
     let _login_lock = if from_login {
-        let Some(lock) = crate::login_mount::launch_lock()? else { return Ok(()) };
+        let Some(lock) = crate::login_mount::launch_lock()? else {
+            return Ok(());
+        };
         Some(lock)
     } else {
         super::config_tidy::run();
@@ -160,7 +162,10 @@ impl RpoolGui {
 
     /// A mount or job is pending or running: closing for real would stop it.
     fn busy(&self) -> bool {
-        self.login_due.is_some() || self.state.mount.any_running() || self.task.is_running()
+        self.login_due.is_some()
+            || self.state.mount.any_running()
+            || self.task.is_running()
+            || self.state.inventory.drive.folder_checkpoints.busy()
     }
 
     /// Shows and focuses the window (order matters: Windows cannot focus a
@@ -183,8 +188,12 @@ impl RpoolGui {
             match command {
                 TrayCommand::Show => self.show_window(ctx),
                 TrayCommand::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if self.state.inventory.drive.folder_checkpoints.busy() {
+                        self.show_window(ctx);
+                    } else {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -206,6 +215,10 @@ impl RpoolGui {
     fn poll_background(&mut self) {
         self.rclone_banner.poll(&self.state.settings.rclone);
         self.state.mount.poll();
+        let explorer = &mut self.state.inventory.drive;
+        if let Some(pool) = explorer.folder_checkpoints.poll() {
+            explorer.history.refresh_drive.insert(pool);
+        }
         // Keeps the live graphs filling while another page is shown.
         self.state.monitoring.poll(std::time::Instant::now());
         let connection_result = self
@@ -290,10 +303,16 @@ impl RpoolGui {
                     self.state.backing_remotes = snapshot.backing_remotes;
                     for (old, new) in &snapshot.providers.aliases {
                         let rewrite = |value: &mut String| {
-                            if let Some(path) = value.strip_prefix(&format!("{old}:")) { *value = format!("{new}{path}"); }
+                            if let Some(path) = value.strip_prefix(&format!("{old}:")) {
+                                *value = format!("{new}{path}");
+                            }
                         };
-                        for value in &mut self.state.settings.remotes { rewrite(value); }
-                        for value in &mut self.state.pools.remotes { rewrite(value); }
+                        for value in &mut self.state.settings.remotes {
+                            rewrite(value);
+                        }
+                        for value in &mut self.state.pools.remotes {
+                            rewrite(value);
+                        }
                         rewrite(&mut self.state.pools.manual_remote);
                         rewrite(&mut self.state.upload.manual_remote);
                     }
@@ -350,6 +369,15 @@ impl RpoolGui {
 }
 
 impl eframe::App for RpoolGui {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.state
+            .inventory
+            .drive
+            .history
+            .windows_drag
+            .reconcile(input);
+    }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Dock/native restoration bypasses the tray command queue. Synchronize
         // our bookkeeping before completion handling can decide to show again.
@@ -383,11 +411,21 @@ impl eframe::App for RpoolGui {
                     }
                 }
                 CloseAction::Quit => {
-                    self.login_due = None;
-                    self.state.mount.stop_all();
+                    if self.state.inventory.drive.folder_checkpoints.busy() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.quitting = false;
+                        self.show_window(ctx);
+                    } else {
+                        self.login_due = None;
+                        self.state.mount.stop_all();
+                    }
                 }
             }
-        } else if !self.quitting && self.login_due.is_some_and(|due| std::time::Instant::now() >= due) {
+        } else if !self.quitting
+            && self
+                .login_due
+                .is_some_and(|due| std::time::Instant::now() >= due)
+        {
             self.login_due = None;
             storage::mount::start_login_mounts(&mut self.state);
         }
@@ -454,6 +492,11 @@ impl eframe::App for RpoolGui {
                 });
             });
         self.rclone_banner.show(ui);
+        self.state
+            .inventory
+            .drive
+            .folder_checkpoints
+            .show_status(ui);
 
         // The console starts collapsed on short windows and opens while a
         // task runs, unless the user chose otherwise.
@@ -481,9 +524,17 @@ impl eframe::App for RpoolGui {
                 });
         }
 
+        if self.state.page != Page::Explorer {
+            self.state.inventory.drive.drive_drop.cancel_review();
+            self.state.inventory.drive.new_folder.cancel();
+            self.state.inventory.drive.folder_checkpoints.close();
+            #[cfg(windows)]
+            self.state.inventory.drive.history.windows_drag.clear();
+        }
         egui::CentralPanel::default().show(ui, |ui| match self.state.page {
             Page::Dashboard => dashboard::show(ui, &mut self.state, &mut self.usage),
             Page::Drive => storage::mount::show(ui, &mut self.state),
+            Page::Explorer => files::inventory::show_explorer(ui, &mut self.state, &mut self.task),
             Page::Files => files::show(ui, &mut self.state, &mut self.task),
             Page::Storage => storage::show(ui, &mut self.state, &mut self.task),
             Page::Monitoring => monitoring::show(ui, &mut self.state, &self.task),
@@ -503,6 +554,13 @@ impl eframe::App for RpoolGui {
             ui.ctx().request_repaint();
         }
         self.schedule_next_tick(ui.ctx());
+        #[cfg(windows)]
+        self.state
+            .inventory
+            .drive
+            .history
+            .windows_drag
+            .dispatch(ui.ctx());
     }
 }
 
@@ -560,6 +618,7 @@ fn page_title(page: Page) -> &'static str {
     match page {
         Page::Dashboard => tr("Overview"),
         Page::Drive => tr("Drive"),
+        Page::Explorer => tr("File Explorer"),
         Page::Files => tr("Files"),
         Page::Storage => tr("Storage"),
         Page::Monitoring => tr("Monitoring"),

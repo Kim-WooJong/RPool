@@ -5,7 +5,7 @@
 pub(crate) mod browse;
 pub(crate) mod browse_cache;
 pub(crate) mod browse_generations;
-mod browse_local;
+pub(crate) mod browse_local;
 pub(crate) mod capacity;
 pub(crate) mod estimate;
 /// Loading the pool store.
@@ -30,6 +30,6 @@ pub(crate) use validate::{validate_pool, validate_pool_name};
 
 mod reprocess;
 pub(crate) use reprocess::{
-    build_plan, completed_reprocess_replacements, execute_plan, load_plan, reencode_manifest, reencode_manifest_frozen,
-    ReprocessPlan,
+    build_plan, completed_reprocess_replacements, execute_plan, load_plan, reencode_manifest,
+    reencode_manifest_frozen, ReprocessPlan,
 };

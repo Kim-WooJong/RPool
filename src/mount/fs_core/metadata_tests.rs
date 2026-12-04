@@ -11,6 +11,7 @@ fn peer(root: &Path) -> (FsCore, String) {
     let mut drive = fixture(root);
     drive.pool_sync_roots = vec!["unused:metadata".into()];
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer".into(),
         worker: "peer".into(),
@@ -129,6 +130,7 @@ fn alternating_snapshot_reads_persist_the_revision_actually_read() {
     let old = core.open("doc", Access::Read, false, false).unwrap();
     core.read_at(old, 0, 1).unwrap();
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer".into(),
         worker: "peer".into(),
@@ -156,7 +158,7 @@ fn alternating_snapshot_reads_persist_the_revision_actually_read() {
 }
 
 #[test]
-fn repeated_native_saves_only_persist_the_initial_base_and_each_seal() {
+fn repeated_unread_native_saves_persist_each_seal_without_seeding_read_bases() {
     let root = tempfile::tempdir().unwrap();
     let mut drive = fixture(root.path());
     drive.pool_sync_roots = vec!["unused:metadata".into()];
@@ -182,9 +184,10 @@ fn repeated_native_saves_only_persist_the_initial_base_and_each_seal() {
     let state = core.drive.state.lock().unwrap();
     assert_eq!(
         state.generation - before,
-        13,
-        "one base save plus twelve seals"
+        12,
+        "only twelve seals; no read baseline was observed"
     );
+    assert!(!state.bases.contains_key("doc"));
     assert_eq!(state.pending.len(), 12);
     for pair in state.pending.windows(2) {
         assert_eq!(pair[1].depends_on.as_deref(), Some(pair[0].id.as_str()));
@@ -211,6 +214,7 @@ fn slow_paths(f: impl FnOnce()) -> usize {
 /// Second cloud revision of `doc` descending from `first` (a peer's edit).
 fn next_revision(core: &FsCore, first: &str) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer".into(),
         worker: "peer".into(),

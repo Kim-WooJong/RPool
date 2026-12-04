@@ -29,6 +29,7 @@ impl Family {
     /// v6: an event older RPool rejects ("unsupported namespace event version").
     pub(crate) fn v6() -> Self {
         let gate = super::shared_model::Event {
+            moved: None,
             version: 2,
             worker: "rpool-compaction".into(),
             device: format!("format-{FORMAT}"),

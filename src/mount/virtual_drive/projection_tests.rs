@@ -20,6 +20,7 @@ fn drive() -> (tempfile::TempDir, Arc<VirtualDrive>) {
 }
 fn event(path: &str, bytes: &[u8], parents: Vec<String>, worker: &str) -> Event {
     Event {
+        moved: None,
         version: 1,
         path: path.into(),
         worker: worker.into(),

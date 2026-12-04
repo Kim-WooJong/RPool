@@ -132,6 +132,57 @@ pub(crate) fn known(rclone: &str, pool: &str) -> Result<Known> {
     known_in(pool, cloud, cache)
 }
 
+/// Cloud-only and fail-closed scan for a folder checkpoint mutation.
+pub(crate) fn known_strict(rclone: &str, pool: &str) -> Result<Known> {
+    let (cloud, _) = super::journal::pool_stores_bounded(rclone, pool, KNOWN_TIMEOUT)?;
+    let ids = super::journal::list_ids_strict(&cloud)?;
+    let mut known = Known {
+        migration_ids: ids.clone(),
+        ..Default::default()
+    };
+    for id in ids {
+        let journal = Journal::with_stores(pool, &id, cloud.clone(), None)?;
+        let adoption = earliest_strict(
+            &journal,
+            DRIVE_ADOPTION,
+            |a: &DriveAdoption| (a.ts_unix, a.pc_id.clone()),
+            |a| &a.migration_id,
+        )?;
+        if let Some(adoption) = adoption {
+            known.adoptions.push(adoption);
+            continue;
+        }
+        let freeze = earliest_strict(
+            &journal,
+            DRIVE_FREEZE,
+            |f: &DriveFreeze| (f.ts_unix, f.pc_id.clone()),
+            |f| &f.migration_id,
+        )?;
+        if let Some(freeze) = freeze {
+            if !super::execute::is_abandoned(&journal.records_strict()?) {
+                known.freezes.push(freeze);
+            }
+        }
+    }
+    Ok(known)
+}
+
+fn earliest_strict<T: serde::de::DeserializeOwned>(
+    journal: &Journal,
+    rel: &str,
+    key: impl Fn(&T) -> (u64, String),
+    owner: impl Fn(&T) -> &str,
+) -> Result<Option<T>> {
+    let mut copies = Vec::new();
+    for bytes in journal.documents_strict(rel)? {
+        let value = serde_json::from_slice::<T>(&bytes).context("invalid migration marker")?;
+        check_owner(journal, owner(&value))?;
+        copies.push(value);
+    }
+    copies.sort_by_key(key);
+    Ok(copies.into_iter().next())
+}
+
 /// [`known`] over explicit stores (tests inject in-memory stores). Reads each
 /// migration in parallel; a freeze counts only while the migration is neither
 /// adopted nor abandoned.

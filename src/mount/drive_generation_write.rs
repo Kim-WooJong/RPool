@@ -82,6 +82,7 @@ pub(crate) fn records(files: &[DriveFile], seed: &str) -> Result<Vec<Record>> {
             pack: file.pack,
         };
         let event = Event {
+            moved: None,
             version: content.event_version(),
             worker: WORKER.into(),
             device: device.clone(),
@@ -99,7 +100,16 @@ pub(crate) fn records(files: &[DriveFile], seed: &str) -> Result<Vec<Record>> {
     }
     // The set must project cleanly (no case or directory collisions).
     if !events.is_empty() {
-        super::peer_projection::project(&events)?;
+        let projected = super::peer_projection::project(&events)?;
+        anyhow::ensure!(
+            projected.files.len() == files.len()
+                && projected.conflicts.is_empty()
+                && projected
+                    .files
+                    .iter()
+                    .all(|(name, file)| name == &file.event.path),
+            "migration output namespace contains conflicting paths"
+        );
     }
     Ok(out)
 }

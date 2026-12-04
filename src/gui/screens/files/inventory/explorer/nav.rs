@@ -2,14 +2,25 @@
 //! Paths are normalized drive paths; "" is the drive root.
 
 /// Current folder plus Back / Forward stacks, owned by `ExplorerState`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Nav {
     /// Folder being shown; `""` is the drive root.
     current: String,
+    pub(super) view: Visit,
     /// Folders to return to with Back; the most recent is last.
-    back: Vec<String>,
+    back: Vec<(String, Visit)>,
     /// Folders undone by Back, for Forward; cleared by every new `open`.
-    forward: Vec<String>,
+    forward: Vec<(String, Visit)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Visit {
+    pub(super) query: String,
+    pub(super) search_all: bool,
+    pub(super) selected: Option<String>,
+    pub(super) selection: std::collections::BTreeSet<String>,
+    pub(super) anchor: Option<String>,
+    pub(super) scroll: f32,
 }
 
 impl Nav {
@@ -36,31 +47,41 @@ impl Nav {
     /// Opens `path` (a folder or a breadcrumb segment): the old folder goes
     /// to Back and Forward is cleared, as in a file manager.
     pub(crate) fn open(&mut self, path: &str) {
-        if path == self.current {
-            return;
+        if path != self.current {
+            self.open_visit(path);
         }
-        self.back
-            .push(std::mem::replace(&mut self.current, path.to_string()));
+    }
+
+    pub(super) fn open_visit(&mut self, path: &str) {
+        self.back.push((
+            std::mem::replace(&mut self.current, path.into()),
+            std::mem::take(&mut self.view),
+        ));
         self.forward.clear();
     }
 
     /// Returns to the previous folder, pushing the current one to Forward.
     /// Returns false when there is no history.
     pub(crate) fn back(&mut self) -> bool {
-        let Some(previous) = self.back.pop() else {
+        let Some((previous, view)) = self.back.pop() else {
             return false;
         };
-        self.forward
-            .push(std::mem::replace(&mut self.current, previous));
+        self.forward.push((
+            std::mem::replace(&mut self.current, previous),
+            std::mem::replace(&mut self.view, view),
+        ));
         true
     }
 
     /// Redoes the last Back. Returns false when Forward is empty.
     pub(crate) fn forward(&mut self) -> bool {
-        let Some(next) = self.forward.pop() else {
+        let Some((next, view)) = self.forward.pop() else {
             return false;
         };
-        self.back.push(std::mem::replace(&mut self.current, next));
+        self.back.push((
+            std::mem::replace(&mut self.current, next),
+            std::mem::replace(&mut self.view, view),
+        ));
         true
     }
 
@@ -81,8 +102,10 @@ impl Nav {
             self.current = parent(&self.current).to_string();
         }
         // The root always exists.
-        self.back.retain(|path| path.is_empty() || exists(path));
-        self.forward.retain(|path| path.is_empty() || exists(path));
+        self.back
+            .retain(|(path, _)| path.is_empty() || exists(path));
+        self.forward
+            .retain(|(path, _)| path.is_empty() || exists(path));
     }
 }
 

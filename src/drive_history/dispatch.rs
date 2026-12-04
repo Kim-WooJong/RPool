@@ -72,6 +72,13 @@ fn is_pool_sync_workspace(path: &Path) -> bool {
 
 /// Runs `op` for `pool`; returns the JSON value and notes for stderr.
 pub(crate) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, op: &Op) -> Result<Answer> {
+    anyhow::ensure!(
+        !matches!(
+            op,
+            Op::CopyLocal(_) | Op::FolderCheckpoint(_) | Op::ExplorerMkdir(_) | Op::ExplorerMove(_)
+        ),
+        "local copy requires an exact native mount session"
+    );
     crate::pool::validate_pool_name(pool)?;
     match route(
         pool,
@@ -113,7 +120,16 @@ pub(crate) fn on_drive(drive: &VirtualDrive, rclone: &str, pool: &str, op: &Op) 
 }
 
 /// Mount side: answers waiting requests (called by the maintenance loop).
+#[cfg(test)]
 pub(crate) fn serve_mount(drive: &VirtualDrive) -> Result<usize> {
+    serve_mount_with_copy(drive, None, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub(crate) fn serve_mount_with_copy(
+    drive: &VirtualDrive,
+    local_copy: Option<&(Arc<crate::mount::fs_core::FsCore>, String)>,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<usize> {
     super::request::serve(&drive.root, &|request| {
         if request.pool != drive.pool {
             bail!(
@@ -121,6 +137,47 @@ pub(crate) fn serve_mount(drive: &VirtualDrive) -> Result<usize> {
                 drive.pool,
                 request.pool
             );
+        }
+        if let Op::CopyLocal(copy) = &request.op {
+            let (core, id) =
+                local_copy.context("a writable native mount is required for local copy")?;
+            anyhow::ensure!(id == &copy.mount_id, "the chosen mount session has changed");
+            return Ok((
+                serde_json::to_value(super::drop_import::receive(core, copy, stopped)?)?,
+                Vec::new(),
+            ));
+        }
+        if let Op::ExplorerMove(moving) = &request.op {
+            let (core, id) =
+                local_copy.context("a writable native mount is required to move entries")?;
+            anyhow::ensure!(
+                id == &moving.mount_id,
+                "the chosen mount session has changed; nothing changed"
+            );
+            core.explorer_move(moving.generation, &moving.from, &moving.to, stopped)?;
+            return Ok((Value::Null, Vec::new()));
+        }
+        if let Op::ExplorerMkdir(create) = &request.op {
+            let (core, id) =
+                local_copy.context("a writable native mount is required to create a folder")?;
+            anyhow::ensure!(
+                id == &create.mount_id,
+                "the chosen mount session has changed; nothing changed"
+            );
+            core.explorer_mkdir(&create.evidence, &create.parent, &create.name, stopped)?;
+            return Ok((Value::Null, Vec::new()));
+        }
+        if let Op::FolderCheckpoint(checkpoint) = &request.op {
+            let (core, id) =
+                local_copy.context("a writable native mount is required for folder checkpoints")?;
+            anyhow::ensure!(
+                id == &checkpoint.mount_id,
+                "the chosen mount session has changed; preview again"
+            );
+            return Ok((
+                super::checkpoint::receive(core, drive, checkpoint, stopped)?,
+                Vec::new(),
+            ));
         }
         on_drive(drive, &drive.rclone, &drive.pool, &request.op)
     })

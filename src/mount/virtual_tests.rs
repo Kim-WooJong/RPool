@@ -72,6 +72,7 @@ fn add(
     worker: &str,
 ) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: worker.into(),
         worker: worker.into(),

@@ -163,7 +163,7 @@ mod tests {
         assert!(pool.from_rollback.contains("/Docs/new.txt"));
         assert!(pool.trash.needs_load(), "trash reloads");
         assert!(matches!(&pool.notice, Some((true, text)) if text.contains('7')));
-        assert!(form.refresh_drive);
+        assert!(form.refresh_drive.contains("family"));
 
         // Another task's completion leaves a running change alone.
         let mut other = TaskRunner::default();

@@ -115,6 +115,133 @@ fn op<T: serde::de::DeserializeOwned>(
 
 #[test]
 #[ignore = "requires rclone; sets process environment"]
+fn live_explorer_exports_an_exact_peer_revision_while_the_old_file_is_open() {
+    use crate::monitor::{model::MountEntry, registry};
+    use crate::mount::fs_core::{Access, FsCore};
+    use crate::pool::browse_local::{refresh_mounted, MountedRead};
+
+    let rclone = rclone();
+    let temp = tempfile::tempdir().unwrap();
+    let pool = "live-versions";
+    setup(temp.path(), &rclone, &[pool]);
+    let a = open(&rclone, pool, &temp.path().join("a"), "PC-A");
+    let ws = temp.path().join("b");
+    let b = Arc::new(open(&rclone, pool, &ws, "PC-B"));
+    let core = FsCore::new(b.clone()).unwrap();
+    write(&a, "doc.txt", b"older");
+    b.pull().unwrap();
+    let old = core.open("doc.txt", Access::Read, false, false).unwrap();
+    let writer = core
+        .open(
+            "doc.txt",
+            Access::Write {
+                truncate: false,
+                append: false,
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    let fake_mount = temp.path().join("mount-anchor");
+    fs::create_dir(&fake_mount).unwrap();
+    let registry_path = registry::registry_dir().unwrap();
+    registry::register(
+        &registry_path,
+        &MountEntry {
+            id: registry::new_id(),
+            pool: pool.into(),
+            workspace: ws.display().to_string(),
+            mountpoint: fake_mount.display().to_string(),
+            frontend: "fixture".into(),
+            pid: std::process::id(),
+            started_unix: crate::utils::now_unix(),
+        },
+    )
+    .unwrap();
+    let MountedRead::Changed(first, key) = refresh_mounted(pool, None).unwrap() else {
+        panic!("missing local listing")
+    };
+    assert!(matches!(
+        refresh_mounted(pool, Some(&key)).unwrap(),
+        MountedRead::Unchanged
+    ));
+    write(&a, "doc.txt", b"newer");
+    b.pull().unwrap();
+    let MountedRead::Changed(second, _) = refresh_mounted(pool, Some(&key)).unwrap() else {
+        panic!("missing peer update")
+    };
+    assert_eq!(
+        first.entries, second.entries,
+        "a byte-size diff would have missed this revision"
+    );
+    let peer = &second.versions["doc.txt"].visible.as_ref().unwrap().id;
+    assert_ne!(
+        first.versions["doc.txt"].visible.as_ref().unwrap().id,
+        *peer
+    );
+    assert_eq!(core.read_at(old, 0, 20).unwrap(), b"older");
+    assert_eq!(core.read_at(writer, 0, 20).unwrap(), b"older");
+
+    let copy = super::export::save_in(&rclone, pool, peer, "separate.txt", temp.path()).unwrap();
+    assert_eq!(
+        copy.parent().unwrap().parent(),
+        Some(temp.path().canonicalize().unwrap().as_path())
+    );
+    assert_eq!(fs::read(&copy).unwrap(), b"newer");
+    let folder = temp.path().join("local-copies");
+    fs::create_dir(&folder).unwrap();
+    let saved = super::export::save_to_folder(&rclone, pool, peer, "doc.txt", &folder).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), b"newer");
+    fs::write(&saved, b"keep my local edits").unwrap();
+    let error = super::export::save_to_folder(&rclone, pool, peer, "doc.txt", &folder).unwrap_err();
+    assert!(error.to_string().contains("nothing was replaced"));
+    assert_eq!(fs::read(&saved).unwrap(), b"keep my local edits");
+    assert!(super::export::save_in(
+        &rclone,
+        pool,
+        peer,
+        "mount-anchor/not-local.txt",
+        temp.path()
+    )
+    .is_err());
+    assert!(!fake_mount.join("not-local.txt").exists());
+    assert_eq!(core.read_at(old, 0, 20).unwrap(), b"older");
+
+    core.write_at(writer, 0, b"local").unwrap();
+    core.release(writer).unwrap();
+    b.sync().unwrap();
+    a.pull().unwrap();
+    let ids = a.view().unwrap();
+    assert_eq!(ids.len(), 3, "common original and two edit branches");
+    assert!(ids.values().any(|revision| revision.id() == peer));
+    let MountedRead::Changed(conflict, _) = refresh_mounted(pool, None).unwrap() else {
+        panic!("missing conflict listing")
+    };
+    let branches = &conflict.versions["doc.txt"]
+        .conflict
+        .as_ref()
+        .unwrap()
+        .branches;
+    assert_eq!(branches.len(), 2);
+    assert!(branches.iter().any(|branch| branch.revision == *peer));
+    let local = branches
+        .iter()
+        .find(|branch| branch.revision != *peer)
+        .unwrap();
+    let fork = super::export::save_in(
+        &rclone,
+        pool,
+        &local.revision,
+        "other-branch.txt",
+        temp.path(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&fork).unwrap(), b"local");
+    core.release(old).unwrap();
+}
+
+#[test]
+#[ignore = "requires rclone; sets process environment"]
 fn v6_trash_versions_rollback_and_mount_requests_end_to_end() {
     let rclone = rclone();
     let temp = tempfile::tempdir().unwrap();

@@ -9,7 +9,7 @@ use crate::gui::theme;
 use eframe::egui;
 
 /// Size of one tile of the Icons grid, in points.
-const TILE: egui::Vec2 = egui::vec2(112.0, 96.0);
+const TILE: egui::Vec2 = egui::vec2(112.0, 112.0);
 
 /// Tiles per row at this width (at least one).
 pub(crate) fn columns(width: f32) -> usize {
@@ -22,6 +22,7 @@ pub(crate) fn columns(width: f32) -> usize {
 /// Called by `explorer::show` when the view mode is Icons.
 pub(crate) fn show(
     ui: &mut egui::Ui,
+    pool: &str,
     tree: &DriveTree,
     rows: &[usize],
     state: &mut ExplorerState,
@@ -37,7 +38,9 @@ pub(crate) fn show(
             .id_salt("library-explorer-icons")
             .max_height(height)
             .auto_shrink([false, false]);
-        if std::mem::take(&mut state.reveal) {
+        if let Some(offset) = state.scroll_to.take() {
+            area = area.vertical_scroll_offset(offset);
+        } else if std::mem::take(&mut state.reveal) {
             if let Some(index) =
                 selected.and_then(|path| rows.iter().position(|&id| tree.nodes[id].path == path))
             {
@@ -50,8 +53,10 @@ pub(crate) fn show(
                 ui.horizontal(|ui| {
                     let start = line * per_row;
                     for &id in rows.iter().skip(start).take(per_row) {
-                        let is_selected = selected == Some(tree.nodes[id].path.as_str());
-                        if let Some(clicked) = tile(ui, tree, id, is_selected) {
+                        let path = &tree.nodes[id].path;
+                        let is_selected = state.selection.contains(path)
+                            || (state.selection.is_empty() && selected == Some(path.as_str()));
+                        if let Some(clicked) = tile(ui, pool, tree, id, is_selected) {
                             action = Some(clicked);
                         }
                     }
@@ -66,9 +71,15 @@ pub(crate) fn show(
 
 /// One tile: highlight, icon, name wrapped to two lines and context menu.
 /// Double click opens a folder, single click selects.
-fn tile(ui: &mut egui::Ui, tree: &DriveTree, id: usize, selected: bool) -> Option<Action> {
+fn tile(
+    ui: &mut egui::Ui,
+    pool: &str,
+    tree: &DriveTree,
+    id: usize,
+    selected: bool,
+) -> Option<Action> {
     let node = &tree.nodes[id];
-    let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::click_and_drag());
     let p = theme::pal(ui);
     let body = rect.shrink(3.0);
     if selected {
@@ -104,15 +115,43 @@ fn tile(ui: &mut egui::Ui, tree: &DriveTree, id: usize, selected: bool) -> Optio
         galley,
         p.text,
     );
-    let response = response.on_hover_text(&node.path);
-    let mut action = if response.double_clicked() && node.is_dir {
+    let badge = (!node.is_dir).then(|| super::sync_badge::Badge::of(tree.versions.get(&node.path)));
+    if let Some(badge) = &badge {
+        let mut job = egui::text::LayoutJob::simple(
+            badge.label().into(),
+            egui::FontId::proportional(10.0),
+            p.muted,
+            body.width() - 6.0,
+        );
+        job.wrap.max_rows = 1;
+        job.halign = egui::Align::Center;
+        let label = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(body.center().x, body.bottom() - 24.0),
+            label,
+            p.muted,
+        );
+    }
+    let response = response.on_hover_text(match badge {
+        Some(badge) => format!("{}\n{}", node.path, badge.hint()),
+        None => node.path.clone(),
+    });
+    let modified = ui.input(|input| input.modifiers.command || input.modifiers.shift);
+    let mut action = if !modified && response.double_clicked() && node.is_dir {
         Some(Action::Open(node.path.clone()))
     } else if response.clicked() {
-        Some(Action::Select(node.path.clone()))
+        Some(super::action::select(ui, &node.path))
     } else {
         None
     };
-    super::context::menu(&response, node, &mut action);
+    super::start_drag(&response, pool, tree, &node.path);
+    super::context::menu(
+        &response,
+        node,
+        super::copy_request(tree, &node.path),
+        selected,
+        &mut action,
+    );
     action
 }
 

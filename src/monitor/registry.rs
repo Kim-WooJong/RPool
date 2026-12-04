@@ -43,6 +43,15 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 /// mountpoint). Entries of dead processes are deleted; unreadable files are
 /// skipped.
 pub(crate) fn list(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<MountEntry> {
+    list_inner(dir, alive, true)
+}
+
+/// Lists live mount entries without changing the registry.
+pub(crate) fn list_read_only(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<MountEntry> {
+    list_inner(dir, alive, false)
+}
+
+fn list_inner(dir: &Path, alive: impl Fn(u32) -> bool, prune: bool) -> Vec<MountEntry> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -64,7 +73,7 @@ pub(crate) fn list(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<MountEntry> {
         };
         if alive(entry.pid) {
             mounts.push(entry);
-        } else {
+        } else if prune {
             let _ = std::fs::remove_file(&path);
         }
     }

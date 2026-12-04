@@ -1,0 +1,712 @@
+//! Protected scratch and no-clobber publication on a verified local
+//! filesystem. The user can choose the final folder, not archive staging.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use anyhow::bail;
+use anyhow::{ensure, Result};
+#[cfg(unix)]
+use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+pub(super) fn user_temp_dir() -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+    let mut path = null_mut();
+    // SAFETY: the API allocates a NUL-terminated string and writes its pointer.
+    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut path) };
+    ensure!(
+        status >= 0 && !path.is_null(),
+        "cannot find this user's local app data directory"
+    );
+    // SAFETY: path is valid up to the terminating NUL on success. Free it
+    // with the allocator documented by SHGetKnownFolderPath after copying.
+    let dir = unsafe {
+        let len = (0..).find(|&i| *path.add(i) == 0).unwrap();
+        let dir = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)));
+        CoTaskMemFree(path.cast());
+        dir
+    };
+    Ok(dir.join("Temp"))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn user_temp_dir() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: confstr accepts null with length zero to return the required size.
+    let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    ensure!(
+        len > 1 && len <= 65536,
+        "cannot find this user's system temporary directory"
+    );
+    let mut path = vec![0_u8; len];
+    // SAFETY: path is writable for the supplied length.
+    let actual = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            path.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    ensure!(
+        actual > 1 && actual <= len && path[actual - 1] == 0,
+        "invalid system temporary directory"
+    );
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        &path[..actual - 1],
+    )))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) fn user_temp_dir() -> Result<PathBuf> {
+    Ok(std::env::temp_dir())
+}
+
+pub(super) struct LocalRoot {
+    path: PathBuf,
+    guard: File,
+}
+
+impl LocalRoot {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let guard = open_directory(&path)?;
+        check_volume(&guard, &path)?;
+        #[cfg(unix)]
+        check_ancestors(&path)?;
+        let local = Self { path, guard };
+        local.check_path()?;
+        Ok(local)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn check_path(&self) -> Result<()> {
+        ensure!(
+            identity(&self.guard)? == identity(&open_directory(&self.path)?)?,
+            "local export directory changed"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn install_new(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let destination = CString::new(name)?;
+        self.check_path()?;
+        // Darwin extended ACLs can grant a read handle *at creation*, before
+        // the app has time to remove inheritance. Never stage in the chosen
+        // folder there. Linking from the private temp volume retains the ACL.
+        #[cfg(target_os = "macos")]
+        let (private_dir, private) = self.protected_staging()?;
+        #[cfg(target_os = "macos")]
+        let stage_parent = &private.guard;
+        #[cfg(target_os = "linux")]
+        let stage_parent = &self.guard;
+        let temporary = CString::new(format!(
+            ".rpool-copy-{}",
+            crate::monitor::registry::new_id()
+        ))?;
+        let stage_fd = stage_parent.as_raw_fd();
+        let destination_fd = self.guard.as_raw_fd();
+        // SAFETY: stage_fd is pinned by its owner and the name is NUL terminated.
+        let new_file = unsafe {
+            libc::openat(
+                stage_fd,
+                temporary.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600 as libc::c_int,
+            )
+        };
+        if new_file < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let cleanup = UnlinkOnDrop {
+            parent: stage_parent,
+            name: temporary,
+        };
+        // SAFETY: successful openat returned a new descriptor owned here.
+        let mut file = unsafe { File::from_raw_fd(new_file) };
+        #[cfg(target_os = "macos")]
+        remove_macos_acl(&file)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        self.check_path()?;
+        // A hard link installs this verified inode only if the name is free.
+        // Neither pathname is resolved against a possibly replaced directory.
+        // SAFETY: the descriptors and both CString names live for the call.
+        if unsafe {
+            libc::linkat(
+                stage_fd,
+                cleanup.name.as_ptr(),
+                destination_fd,
+                destination.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(anyhow::Error::new(error).context(
+                    "a file or folder with this name already exists; nothing was replaced",
+                ));
+            }
+            return Err(error.into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            drop(cleanup);
+            drop(private);
+            drop(private_dir);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn install_new(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        // A chosen shared folder is never asked to host an empty staging
+        // directory that another account could swap before the pin is taken.
+        let (private_dir, private) = self.protected_staging()?;
+        let mut temp = create_windows_private_file(private.path())?;
+        write(temp.as_file_mut())?;
+        temp.as_file().sync_all()?;
+        self.check_path()?;
+        temp.persist_noclobber(self.path.join(name))
+            .map_err(|error| error.error)?;
+        drop(private);
+        drop(private_dir);
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn check_staging_volume(&self, user: &LocalRoot) -> Result<()> {
+        ensure!(
+            identity(&user.guard)?.0 == identity(&self.guard)?.0,
+            "choose a local folder on the same volume as your private temporary folder"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn protected_staging(&self) -> Result<(PrivateDir, LocalRoot)> {
+        let user = LocalRoot::open(&user_temp_dir()?)?;
+        self.check_staging_volume(&user)?;
+        let folder = user.private_dir()?;
+        let staging = LocalRoot::open(folder.path())?;
+        Ok((folder, staging))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub(super) fn install_new(
+        &self,
+        _: &str,
+        _: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        bail!("local export unsupported on this platform")
+    }
+
+    pub(super) fn private_dir(&self) -> Result<PrivateDir> {
+        self.check_path()?;
+        #[cfg(windows)]
+        let path = create_windows_private_dir(&self.path)?;
+        #[cfg(not(windows))]
+        let path = {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("rpool-version-").rand_bytes(20);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            builder.tempdir_in(&self.path)?.keep()
+        };
+        let guard = open_directory(&path)?;
+        check_volume(&guard, &path)?;
+        #[cfg(target_os = "macos")]
+        remove_macos_acl(&guard)?;
+        Ok(PrivateDir {
+            path: Some(path),
+            guard: Some(guard),
+        })
+    }
+}
+
+pub(super) struct PrivateDir {
+    path: Option<PathBuf>,
+    guard: Option<File>,
+}
+
+impl PrivateDir {
+    pub(super) fn path(&self) -> &Path {
+        self.path.as_deref().expect("owned output directory")
+    }
+
+    pub(super) fn remove_generated(&self, name: &str) {
+        let Some(guard) = &self.guard else { return };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(name) = std::ffi::CString::new(name) {
+            drop(UnlinkOnDrop {
+                parent: guard,
+                name,
+            });
+        }
+        #[cfg(windows)]
+        if identity(guard)
+            .ok()
+            .zip(open_directory(self.path()).and_then(|f| identity(&f)).ok())
+            .is_some_and(|(expected, seen)| expected == seen)
+        {
+            let _ = std::fs::remove_file(self.path().join(name));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn keep(mut self) -> PathBuf {
+        self.path.take().expect("owned output directory")
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if let (Some(path), Some(guard)) = (self.path.take(), self.guard.take()) {
+            let same = identity(&guard)
+                .ok()
+                .zip(open_directory(&path).and_then(|f| identity(&f)).ok())
+                .is_some_and(|(expected, seen)| expected == seen);
+            drop(guard); // Windows disallows removing a pinned directory.
+            if same {
+                // Unknown entries are never recursively deleted.
+                let _ = std::fs::remove_dir(path);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct UnlinkOnDrop<'a> {
+    parent: &'a File,
+    name: std::ffi::CString,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for UnlinkOnDrop<'_> {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the parent is still open. Flags zero forbids directory removal.
+        unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_macos_acl(file: &File) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    // Darwin sys/acl.h. A fresh empty ACL replaces inherited entries on
+    // this *newly created* inode before we write any plaintext to it.
+    unsafe extern "C" {
+        fn acl_init(entries: libc::c_int) -> *mut c_void;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut c_void, kind: libc::c_int) -> libc::c_int;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x00000100;
+    // SAFETY: acl_init allocates a new empty ACL with writable capacity.
+    let acl = unsafe { acl_init(1) };
+    if acl.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: file owns the fd, and acl was allocated by acl_init.
+    let ret = unsafe { acl_set_fd_np(file.as_raw_fd(), acl, ACL_TYPE_EXTENDED) };
+    let error = (ret != 0).then(io::Error::last_os_error);
+    // SAFETY: release the allocation exactly once via the ACL API.
+    unsafe { acl_free(acl) };
+    if let Some(error) = error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_ancestors(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no parameters and does not retain any memory.
+    let user = unsafe { libc::geteuid() };
+    for ancestor in path.ancestors() {
+        let m = fs::symlink_metadata(ancestor)?;
+        // Sticky, system-owned temp directories are also safe: other users
+        // cannot replace our newly created private directory under them.
+        ensure!(
+            m.is_dir()
+                && (m.uid() == user || m.uid() == 0)
+                && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0),
+            "export needs a protected local temporary directory"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn check_volume(file: &File, _: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fd is owned by file; stat points to storage for this exact OS struct.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: successful fstatfs initialized stat.
+    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "linux")]
+    let local = linux_local(stat.f_type as u64);
+    #[cfg(target_os = "macos")]
+    let local = {
+        let name: Vec<_> = stat
+            .f_fstypename
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        stat.f_flags & libc::MNT_LOCAL as u32 != 0
+            && matches!(name.as_slice(), b"apfs" | b"hfs" | b"tmpfs" | b"ufs")
+    };
+    ensure!(
+        local,
+        "export needs a supported local filesystem, not a virtual or network mount"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_local(kind: u64) -> bool {
+    // ext2/3/4, XFS, Btrfs, tmpfs, ramfs and F2FS; FUSE and network filesystems fail closed.
+    matches!(
+        kind,
+        0xEF53 | 0x58465342 | 0x9123683E | 0x01021994 | 0x858458F6 | 0xF2F52010
+    )
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Keeping a handle without FILE_SHARE_DELETE pins the directory name
+    // during reconstruction and installation.
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn private_acl<T>(
+    text: &str,
+    create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> Result<T>,
+) -> Result<T> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    struct Descriptor(*mut std::ffi::c_void);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: descriptor was allocated by ConvertStringSecurityDescriptor.
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+    let acl: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // SAFETY: ACL is NUL-terminated; descriptor is a writable out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let descriptor = Descriptor(descriptor);
+    let security = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    create(&security)
+}
+
+#[cfg(windows)]
+fn create_windows_private_dir(root: &Path) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let path = root.join(format!(
+        "rpool-version-{}",
+        crate::monitor::registry::new_id()
+    ));
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    private_acl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", |security| {
+        // SAFETY: wide and security descriptor are valid for this entire call.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), security) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(path)
+    })
+}
+
+#[cfg(windows)]
+fn create_windows_private_file(root: &Path) -> Result<tempfile::NamedTempFile> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let path = root.join("payload.tmp");
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Protection belongs to the file itself and is not inherited; moving
+    // the file to another directory on this volume preserves that protection.
+    let file = private_acl("D:P(A;;FA;;;OW)(A;;FA;;;SY)", |security| {
+        // SAFETY: wide and security descriptor are valid for this call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                security,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: successful CreateFileW returns an owned file handle.
+        Ok(unsafe { File::from_raw_handle(handle.cast()) })
+    })?;
+    Ok(tempfile::NamedTempFile::from_parts(
+        file,
+        tempfile::TempPath::try_from_path(path)?,
+    ))
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns this handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+#[cfg(windows)]
+pub(super) fn check_volume(file: &File, path: &Path) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationByHandleW};
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        bail!("export needs a local disk")
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        bail!("export needs a local disk")
+    };
+    let root = [u16::from(letter), b':' as u16, 0x005C, 0]; // C:\ in UTF-16
+                                                            // SAFETY: root is a terminated UTF-16 drive root without interior NUL.
+    ensure!(
+        unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED,
+        "export needs a fixed local disk"
+    );
+    let mut filesystem = [0u16; 64];
+    // SAFETY: file owns the handle, filesystem is sized as passed; all unused outputs are null.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle().cast(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let end = filesystem
+        .iter()
+        .position(|v| *v == 0)
+        .unwrap_or(filesystem.len());
+    let kind = String::from_utf16_lossy(&filesystem[..end]);
+    ensure!(
+        matches!(kind.to_ascii_uppercase().as_str(), "NTFS" | "REFS"),
+        "export needs a supported local filesystem, not a virtual or network mount"
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn open_directory(_: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "local export unsupported on this platform",
+    ))
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn identity(_: &File) -> io::Result<(u64, u64)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn check_volume(_: &File, _: &Path) -> Result<()> {
+    bail!("local export unsupported on this platform")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::io::Write;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn directory_replaced_during_copy_receives_no_plaintext() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        let original = temp.path().join("original");
+        fs::create_dir(&selected).unwrap();
+        let root = LocalRoot::open(&selected).unwrap();
+        let result = root.install_new("copy.txt", |file| {
+            fs::rename(&selected, &original)?;
+            fs::create_dir(&selected)?;
+            file.write_all(b"private")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        for dir in [&selected, &original] {
+            assert!(fs::read_dir(dir).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exported_files_do_not_keep_inherited_acl() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("inheriting");
+        fs::create_dir(&directory).unwrap();
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,readattr,file_inherit"])
+            .arg(&directory)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let probe = directory.join("probe");
+        fs::write(&probe, b"fixture").unwrap();
+        let list = |p: &Path| {
+            let out = Command::new("/bin/ls")
+                .env("LC_ALL", "C")
+                .arg("-le")
+                .arg(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(list(&probe).contains("group:everyone inherited allow"));
+        let local = LocalRoot::open(&directory).unwrap();
+        local
+            .install_new("private.txt", |file| {
+                // The selected, ACL-inheriting folder contains only the probe
+                // until publication; no other user can open a staging inode here.
+                assert_eq!(fs::read_dir(&directory)?.count(), 1);
+                file.write_all(b"sealed revision")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!list(&directory.join("private.txt")).contains("group:everyone"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rejects_replaced_export_root_before_creating_any_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        fs::create_dir(&root).unwrap();
+        let local = LocalRoot::open(&root).unwrap();
+        fs::rename(&root, temp.path().join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(local.private_dir().is_err());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    #[ignore = "requires supported local user temporary storage"]
+    fn native_user_temp_can_create_protected_export_directory() {
+        let local = LocalRoot::open(&user_temp_dir().unwrap()).unwrap();
+        let copy = local.private_dir().unwrap();
+        assert!(copy.path().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(copy.path()).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_allowlist_rejects_fuse_nfs_and_unknown() {
+        assert!(linux_local(0xEF53));
+        assert!(!linux_local(0x65735546));
+        assert!(!linux_local(0x6969));
+        assert!(!linux_local(0));
+    }
+}

@@ -73,6 +73,7 @@ pub(crate) fn browse() -> PoolBrowse {
         mode: "v6".into(),
         entries,
         notes: Vec::new(),
+        ..Default::default()
     }
 }
 

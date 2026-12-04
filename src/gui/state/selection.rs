@@ -9,6 +9,8 @@ pub(crate) enum Page {
     Dashboard,
     /// The mounted drive and everything used with it (was Storage › Mount).
     Drive,
+    /// Browse and manage the files on the pool drive.
+    Explorer,
     /// Inventory, upload and restore of archived files.
     Files,
     /// Providers (accounts), pools and account changes.

@@ -18,6 +18,39 @@ const TRUNC: Access = Access::Write {
     append: false,
 };
 
+#[test]
+fn peer_move_late_writer_keeps_spool_across_structural_pull_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let handle = core.open("docs", TRUNC, true, true).unwrap();
+    core.write_at(handle, 0, b"first").unwrap();
+    peer_edit(&core.drive, "docs/nested", vec![], false);
+    assert!(core.lookup("docs").unwrap().directory);
+    assert!(core
+        .readdir("docs")
+        .unwrap()
+        .iter()
+        .any(|(name, _)| name == "nested"));
+    core.fsync(handle).unwrap();
+    assert_eq!(read(&core, handle), b"first");
+    core.write_at(handle, 5, b" second").unwrap();
+    core.fsync(handle).unwrap();
+    assert_eq!(read(&core, handle), b"first second");
+    core.release(handle).unwrap();
+    let files = core.drive.view().unwrap();
+    assert!(files.contains_key("docs/nested"));
+    let (alias, rev) = files
+        .iter()
+        .find(|(_, r)| matches!(r, Revision::Local { .. }))
+        .unwrap();
+    assert_ne!(alias, "docs");
+    assert_eq!(core.drive.read(rev, 0, 128).unwrap(), b"first second");
+    let durable = crate::mount::namespace::Namespace::load_existing(root.path()).unwrap();
+    assert!(durable.pending.iter().all(|intent| intent.path == "docs"));
+    let view = durable.projected().unwrap();
+    assert!(durable.display_pending(&view).unwrap().contains_key(alias));
+}
+
 fn peer_core(root: &Path) -> FsCore {
     let mut drive = fixture(root);
     drive.pool_sync_roots = vec!["crypt:pool".into()];
@@ -51,6 +84,7 @@ fn commit_all(drive: &VirtualDrive) -> Vec<String> {
 /// A peer PC's edit of `path` (empty content) descending from `parents`.
 fn peer_edit(drive: &VirtualDrive, path: &str, parents: Vec<String>, deleted: bool) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer-device".into(),
         worker: "peer".into(),
@@ -249,6 +283,7 @@ fn conflict_copies_are_listed_with_their_own_identities() {
     let origin = peer_edit(&core.drive, "x", vec![], false);
     peer_edit(&core.drive, "x", vec![origin.clone()], false);
     let mut other = Event {
+        moved: None,
         version: 1,
         device: "third".into(),
         worker: "third".into(),
@@ -271,4 +306,372 @@ fn conflict_copies_are_listed_with_their_own_identities() {
         })
         .collect();
     assert_eq!(ids.len(), names.len());
+}
+
+#[test]
+fn peer_move_reused_alias_opens_a_new_identity_without_capturing_the_old_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    // The peer fixture has no backend. Start from a readable empty event
+    // and put distinguishable bytes in the real, still-open spool.
+    let old = peer_edit(&core.drive, "doc", vec![], false);
+    peer_edit(&core.drive, "Doc", vec![], false);
+    let (alias, _) = core
+        .drive
+        .view()
+        .unwrap()
+        .into_iter()
+        .find(|(p, rev)| p != "doc" && rev.id() == old)
+        .unwrap();
+    let writer = core.open(&alias, W, false, false).unwrap();
+    let old_id = core.stat(writer).unwrap().id;
+    core.write_at(writer, 0, b"OLD").unwrap();
+    let new = peer_edit(&core.drive, &alias, vec![], false);
+    assert_eq!(core.lookup(&alias).unwrap().tag, new);
+    let fresh = core.open(&alias, W, false, false).unwrap();
+    assert_ne!(core.stat(fresh).unwrap().id, old_id);
+    assert_eq!(read(&core, fresh), b"");
+    assert_eq!(read(&core, writer), b"OLD");
+    core.release(fresh).unwrap();
+    core.release(writer).unwrap();
+    let state = core.drive.state.lock().unwrap();
+    assert!(state
+        .pending
+        .iter()
+        .any(|i| i.event_path == "doc" && i.parents == [old.clone()]));
+    drop(state);
+    assert_eq!(core.drive.view().unwrap()[&alias].id(), new);
+}
+
+fn reused_alias_fixture(core: &FsCore) -> (String, String) {
+    let old = peer_edit(&core.drive, "doc", vec![], false);
+    peer_edit(&core.drive, "Doc", vec![], false);
+    let alias = core
+        .drive
+        .view()
+        .unwrap()
+        .into_iter()
+        .find(|(path, revision)| path != "doc" && revision.id() == old)
+        .unwrap()
+        .0;
+    (alias, old)
+}
+
+fn reopen_peer_core(root: &Path) -> FsCore {
+    let mut drive = crate::mount::virtual_drive::fixture_reopen(root);
+    drive.pool_sync_roots = vec!["crypt:pool".into()];
+    FsCore::new(Arc::new(drive)).unwrap()
+}
+
+#[test]
+fn peer_move_rebound_alias_persists_only_its_current_readers_base() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let (alias, _) = reused_alias_fixture(&core);
+    let old = core.open(&alias, Access::Read, false, false).unwrap();
+    let old_file = core.stat(old).unwrap().id;
+    let new = peer_edit(&core.drive, &alias, vec![], false);
+    let fresh = core.open(&alias, Access::Read, false, false).unwrap();
+    assert_ne!(core.stat(fresh).unwrap().id, old_file);
+    assert_eq!(read(&core, fresh), b"");
+    assert_eq!(
+        core.drive.state.lock().unwrap().bases[&alias],
+        [new.clone()]
+    );
+    assert_eq!(read(&core, old), b"");
+    assert_eq!(
+        core.drive.state.lock().unwrap().bases[&alias],
+        [new.clone()]
+    );
+    core.release(old).unwrap();
+    core.release(fresh).unwrap();
+    peer_edit(&core.drive, &alias, vec![new.clone()], false);
+    core.drive.state.lock().unwrap().save(root.path()).unwrap();
+    drop(core);
+    let core = reopen_peer_core(root.path());
+    put(&core, &alias, b"edited from the read revision");
+    assert_eq!(last_pending(&core.drive).parents, [new]);
+}
+
+#[test]
+fn peer_move_remount_truncating_a_reused_alias_targets_its_new_file() {
+    let root = tempfile::tempdir().unwrap();
+    let old_core = peer_core(root.path());
+    let (alias, old) = reused_alias_fixture(&old_core);
+    let reader = old_core.open(&alias, Access::Read, false, false).unwrap();
+    assert_eq!(read(&old_core, reader), b"");
+    old_core.release(reader).unwrap();
+    let new = peer_edit(&old_core.drive, &alias, vec![], false);
+    old_core
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .save(root.path())
+        .unwrap();
+    drop(old_core);
+
+    let core = reopen_peer_core(root.path());
+    assert_eq!(core.lookup(&alias).unwrap().tag, new);
+    assert_eq!(
+        core.drive.state.lock().unwrap().bases[&alias],
+        [old.clone()]
+    );
+    put(&core, &alias, b"new bytes");
+    let write = last_pending(&core.drive);
+    assert_eq!(write.event_path, alias);
+    assert_eq!(write.parents, [new]);
+    assert!(core
+        .drive
+        .view()
+        .unwrap()
+        .values()
+        .any(|rev| rev.id() == old));
+    assert_eq!(
+        core.drive
+            .read(&core.drive.view().unwrap()[&alias], 0, 64)
+            .unwrap(),
+        b"new bytes"
+    );
+}
+
+#[test]
+fn peer_move_remount_deleting_reused_alias_leaves_acknowledged_old_spool() {
+    let root = tempfile::tempdir().unwrap();
+    let old_core = peer_core(root.path());
+    let (alias, _) = reused_alias_fixture(&old_core);
+    put(&old_core, &alias, b"acknowledged old bytes");
+    let old = last_pending(&old_core.drive);
+    assert_eq!(old.event_path, "doc");
+    let new = peer_edit(&old_core.drive, &alias, vec![], false);
+    old_core
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .save(root.path())
+        .unwrap();
+    drop(old_core);
+
+    let core = reopen_peer_core(root.path());
+    let reader = core.open(&alias, Access::Read, false, false).unwrap();
+    core.release(reader).unwrap();
+    core.delete(&alias).unwrap();
+    let deletion = last_pending(&core.drive);
+    assert!(deletion.spool.is_none());
+    assert_eq!(deletion.event_path, alias);
+    assert_eq!(deletion.parents, [new]);
+    assert_eq!(deletion.depends_on, None);
+    let view = core.drive.view().unwrap();
+    assert!(!view.contains_key(&alias));
+    let old_image = view.values().find(|rev| rev.id() == old.id).unwrap();
+    assert_eq!(
+        core.drive.read(old_image, 0, 64).unwrap(),
+        b"acknowledged old bytes"
+    );
+}
+
+#[test]
+fn peer_move_rename_can_recreate_an_idle_retired_path() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let old = peer_edit(&core.drive, "gone", vec![], false);
+    let reader = core.open("gone", Access::Read, false, false).unwrap();
+    assert_eq!(read(&core, reader), b"");
+    core.release(reader).unwrap();
+    let gone = peer_edit(&core.drive, "gone", vec![old], true);
+    put(&core, "draft", b"replacement");
+    core.rename("draft", "gone").unwrap();
+    let current = core.drive.view().unwrap();
+    assert_eq!(
+        core.drive.read(&current["gone"], 0, 64).unwrap(),
+        b"replacement"
+    );
+    assert_eq!(last_pending(&core.drive).path, "draft");
+    assert!(core
+        .drive
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .iter()
+        .any(|i| i.event_path == "gone" && i.parents == [gone.clone()]));
+}
+
+#[test]
+fn peer_move_rename_seals_a_still_visible_open_writer_after_peer_unlink() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let old = peer_edit(&core.drive, "a", vec![], false);
+    let writer = core.open("a", W, false, false).unwrap();
+    core.write_at(writer, 0, b"not yet sealed").unwrap();
+    peer_edit(&core.drive, "a", vec![old], true);
+    assert_eq!(core.lookup("a").unwrap().size, 14);
+    core.rename("a", "renamed").unwrap();
+    assert_eq!(read(&core, writer), b"not yet sealed");
+    core.release(writer).unwrap();
+    let new = core.open("renamed", Access::Read, false, false).unwrap();
+    assert_eq!(read(&core, new), b"not yet sealed");
+    assert!(matches!(core.lookup("a"), Err(FsError::NotFound)));
+}
+
+#[test]
+fn peer_move_refuses_to_rename_a_peer_recreation_instead_of_the_sealed_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let old = peer_edit(&core.drive, "a", vec![], false);
+    let writer = core.open("a", W, false, false).unwrap();
+    core.write_at(writer, 0, b"original writer").unwrap();
+    let deletion = peer_edit(&core.drive, "a", vec![old.clone()], true);
+    let newest = peer_edit(&core.drive, "a", vec![deletion], false);
+    assert!(matches!(core.rename("a", "wrong"), Err(FsError::Stale)));
+    assert_eq!(core.lookup("a").unwrap().tag, newest);
+    assert!(matches!(core.lookup("wrong"), Err(FsError::NotFound)));
+    assert_eq!(read(&core, writer), b"original writer");
+    core.release(writer).unwrap();
+    let saved = last_pending(&core.drive);
+    assert_eq!(saved.parents, [old]);
+    assert!(core
+        .drive
+        .view()
+        .unwrap()
+        .values()
+        .any(|rev| rev.id() == saved.id));
+}
+
+#[test]
+fn peer_move_directory_settles_the_projected_tombstone_not_the_old_display_key() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    peer_edit(&core.drive, "src/leaf", vec![], false);
+    let target = peer_edit(&core.drive, "dst/leaf", vec![], false);
+    let revision = visible(&core.drive, "dst/leaf").unwrap();
+    let deletion = core.drive.deletion_for("former-alias", &revision).unwrap();
+    assert_eq!(deletion.parents, [target]);
+    {
+        let mut state = core.drive.state.lock().unwrap();
+        state.pending.push(deletion.clone());
+        state.save(root.path()).unwrap();
+    }
+    assert!(visible(&core.drive, "dst/leaf").is_none());
+    core.rename("src", "dst").unwrap();
+    let view = core.drive.view().unwrap();
+    assert!(view.contains_key("dst/leaf"));
+    assert!(!view.contains_key("src/leaf"));
+    let state = core.drive.state.lock().unwrap();
+    let settled = &state.committed_intents[&deletion.id];
+    assert_eq!(
+        state.events[view["dst/leaf"].id()].parents,
+        [settled.clone()]
+    );
+}
+
+#[test]
+fn peer_move_directory_can_queue_behind_an_acknowledged_destination_write_and_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    peer_edit(&core.drive, "src/leaf", vec![], false);
+    put(&core, "dst/leaf", b"acknowledged before replacement");
+    let old = last_pending(&core.drive);
+    core.delete("dst/leaf").unwrap();
+    let deletion = last_pending(&core.drive);
+    assert_eq!(deletion.depends_on.as_deref(), Some(old.id.as_str()));
+    core.rename("src", "dst").unwrap();
+    let view = core.drive.view().unwrap();
+    assert!(!view.contains_key("src/leaf"));
+    let replacement = &view["dst/leaf"];
+    assert!(matches!(replacement, Revision::Local { .. }));
+    assert_eq!(replacement.size(), 0);
+    {
+        let state = core.drive.state.lock().unwrap();
+        let new = state
+            .pending
+            .iter()
+            .find(|i| i.id == replacement.id())
+            .unwrap();
+        assert_eq!(new.depends_on.as_deref(), Some(deletion.id.as_str()));
+        assert_eq!(
+            fs::read(core.drive.spool_path(&old)).unwrap(),
+            b"acknowledged before replacement"
+        );
+    }
+    commit_all(&core.drive);
+    let view = core.drive.view().unwrap();
+    assert!(!view.contains_key("src/leaf"));
+    assert_eq!(view["dst/leaf"].size(), 0);
+}
+
+#[test]
+fn peer_move_dav_fences_reused_bases_but_keeps_compatible_read_ancestry() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let (alias, old) = reused_alias_fixture(&core);
+    core.drive.observe_read(&alias, &old).unwrap();
+    let new = peer_edit(&core.drive, &alias, vec![], false);
+    let current = visible(&core.drive, &alias).unwrap();
+    assert!(core.drive.begin_dav(&alias, Some(&current)).is_err());
+    core.drive.observe_read(&alias, &new).unwrap();
+    let new_head = peer_edit(&core.drive, &alias, vec![new.clone()], false);
+    let current = visible(&core.drive, &alias).unwrap();
+    assert_eq!(current.id(), new_head);
+    let intent = core.drive.begin_dav(&alias, Some(&current)).unwrap();
+    assert_eq!(intent.event_path, alias);
+    assert_eq!(intent.parents, [new]);
+    assert_eq!(intent.depends_on, None);
+}
+
+#[test]
+fn peer_move_dav_accepts_a_local_snapshot_that_committed_before_put() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    let base = peer_edit(&core.drive, "doc", vec![], false);
+    core.drive.observe_read("doc", &base).unwrap();
+    put(&core, "doc", b"saved");
+    let selected = visible(&core.drive, "doc").unwrap();
+    assert!(matches!(selected, Revision::Local { .. }));
+    let unread = core.drive.begin_dav("doc", Some(&selected)).unwrap();
+    assert_eq!(unread.parents, [base.clone()]);
+    assert_eq!(unread.depends_on, None);
+    commit_all(&core.drive);
+    let intent = core.drive.begin_dav("doc", Some(&selected)).unwrap();
+    assert_eq!(intent.parents, [base]);
+    assert_eq!(intent.depends_on, None);
+}
+
+#[test]
+fn peer_move_deleting_a_pending_alias_keeps_the_logical_tombstone_valid() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    put(&core, "docs", b"held");
+    peer_edit(&core.drive, "docs/nested", vec![], false);
+    let (alias, old) = core
+        .drive
+        .view()
+        .unwrap()
+        .into_iter()
+        .find(|(path, rev)| path != "docs" && matches!(rev, Revision::Local { .. }))
+        .unwrap();
+    core.delete(&alias).unwrap();
+    assert!(!core.drive.view().unwrap().contains_key(&alias));
+    assert_eq!(last_pending(&core.drive).event_path, "docs");
+    assert_eq!(
+        last_pending(&core.drive).depends_on.as_deref(),
+        Some(old.id())
+    );
+    commit_all(&core.drive);
+    assert!(core.drive.view().unwrap().contains_key("docs/nested"));
+    assert!(core.drive.state.lock().unwrap().pending.is_empty());
+}
+
+#[test]
+fn peer_move_pending_unlink_frees_the_old_implicit_directory_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let core = peer_core(root.path());
+    put(&core, "dir/leaf", b"old");
+    commit_all(&core.drive);
+    core.delete("dir/leaf").unwrap();
+    core.rmdir("dir").unwrap();
+    put(&core, "dir", b"new");
+    let current = core.drive.view().unwrap();
+    assert_eq!(core.drive.read(&current["dir"], 0, 64).unwrap(), b"new");
 }

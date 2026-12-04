@@ -6,11 +6,12 @@ use crate::gui::theme;
 use eframe::egui;
 
 /// Navigation entries: page, icon and English label (translated when drawn).
-/// A separator is drawn before the seventh entry (Activity).
+/// A separator is drawn before Activity.
 const ITEMS: &[(Page, &str, &str)] = &[
     (Page::Dashboard, "🏠", "Overview"),
     (Page::Drive, "💾", "Drive"),
-    (Page::Files, "📁", "Files"),
+    (Page::Explorer, "📂", "File Explorer"),
+    (Page::Files, "📦", "Files"),
     (Page::Storage, "☁", "Storage"),
     (Page::Monitoring, "📈", "Monitoring"),
     (Page::Maintenance, "✔", "Health"),
@@ -43,15 +44,18 @@ pub(crate) fn show(ui: &mut egui::Ui, page: &mut Page, compact: bool) {
         });
     }
     ui.add_space(18.0);
-    for (index, &(target, icon, label)) in ITEMS.iter().enumerate() {
-        if index == 6 {
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
-        // The labels are the page titles, translated in `app::page_title`.
-        nav_button(ui, page, target, icon, tr(label), compact);
-    }
+    egui::ScrollArea::vertical()
+        .id_salt("primary-nav-pages")
+        .show(ui, |ui| {
+            for &(target, icon, label) in ITEMS {
+                if target == Page::Jobs {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
+                nav_button(ui, page, target, icon, tr(label), compact);
+            }
+        });
 }
 
 /// One navigation button with selection accent; icon-only with hover text when `compact`.

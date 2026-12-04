@@ -43,6 +43,7 @@ pub(super) fn content(seed: &str, size: u64) -> Content {
 
 pub(super) fn event(path: &str, parents: Vec<String>, seed: &str) -> Event {
     Event {
+        moved: None,
         version: 1,
         worker: "bench".into(),
         device: "device".into(),

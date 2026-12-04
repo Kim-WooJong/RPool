@@ -1,6 +1,6 @@
-# rpool v2.24.1
+# rpool v2.25.0-rc.1
 
-This patch fixes an old folder path reappearing after a move when a file or case conflict had hidden a folder record. It does not change the drive format or make synchronization across PCs atomic. See the [v2.24.1 release notes](CHANGELOG.md#2241--2026-12-03).
+**Test prerelease; v2.24.1 remains the stable release.** This candidate adds the File Explorer, no-overwrite moves, local copies, named checkpoints, and shared-drive conflict preservation. Start with a disposable test pool and the same candidate on all participating PCs. See the [prerelease notes](CHANGELOG.md#2250-rc1--2026-12-04) and [mount guide](docs/MOUNT.md#file-explorer-navigation-and-file-work).
 
 Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
 

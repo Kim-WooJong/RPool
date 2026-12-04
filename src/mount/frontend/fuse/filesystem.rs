@@ -5,7 +5,7 @@ use super::bounded::Bounded;
 use super::detached::Detached;
 use super::errno::errno;
 use super::inodes::Inodes;
-use crate::mount::fs_core::{Access, Attr, FsCore, FsError, HandleId};
+use crate::mount::fs_core::{Access, Attr, FsCore, HandleId};
 use crate::prelude::*;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
@@ -51,7 +51,7 @@ pub(super) struct Shared {
     /// Shared filesystem core every operation goes through.
     core: Arc<FsCore>,
     /// Inode ↔ path table.
-    inodes: Mutex<Inodes>,
+    inodes: Arc<Mutex<Inodes>>,
     /// Mounted read-only: mutations return `EROFS` and permissions drop write bits.
     read_only: bool,
     /// Owner uid reported for every entry (the mountpoint's owner).
@@ -90,10 +90,23 @@ impl RpoolFs {
     /// Creates the filesystem; owner ids are taken from `mountpoint`.
     pub(super) fn new(core: Arc<FsCore>, mountpoint: &Path, read_only: bool) -> Result<Self> {
         let owner = fs::metadata(mountpoint).context("mountpoint must exist")?;
+        let inodes = Arc::new(Mutex::new(Inodes::new()));
+        let moved_inodes = inodes.clone();
+        core.observe_path_moves(move |from, to, external| {
+            let mut inodes = moved_inodes.lock().unwrap_or_else(|p| p.into_inner());
+            if external {
+                // The kernel didn't issue this rename. An old cached dentry
+                // must not open the file at its new path until the TTL expires.
+                inodes.forget_path(from);
+                inodes.forget_path(to);
+            } else {
+                inodes.rename(from, to);
+            }
+        });
         Ok(Self {
             shared: Arc::new(Shared {
                 core,
-                inodes: Mutex::new(Inodes::new()),
+                inodes,
                 read_only,
                 uid: owner.uid(),
                 gid: owner.gid(),
@@ -180,23 +193,50 @@ impl Shared {
         let ino = self.inodes().ino(path);
         Ok(self.attr(ino, &attr))
     }
-    /// Truncates through `fh`, or through a temporary write handle when none is given.
-    fn truncate(&self, path: &str, fh: Option<FileHandle>, size: u64) -> Result<(), FsError> {
-        if let Some(fh) = fh {
-            return self.core.truncate(handle(fh), size);
+    /// Pin a handle under the path gate before doing I/O that can block. The
+    /// open core handle fences Explorer moves without stalling other lookups.
+    fn truncate_inode(
+        &self,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        size: u64,
+    ) -> Result<FileAttr, Errno> {
+        let (handle, temporary) = {
+            let _identity = self.core.native_identity_guard();
+            let path = self.path(ino)?;
+            if let Some(fh) = fh {
+                (handle(fh), false)
+            } else {
+                (
+                    self.core
+                        .open(
+                            &path,
+                            Access::Write {
+                                truncate: false,
+                                append: false,
+                            },
+                            false,
+                            false,
+                        )
+                        .map_err(errno)?,
+                    true,
+                )
+            }
+        };
+        let result = self
+            .core
+            .truncate(handle, size)
+            .map_err(errno)
+            .and_then(|()| {
+                let _identity = self.core.native_identity_guard();
+                self.path(ino).and_then(|path| self.entry(&path))
+            });
+        if temporary {
+            let released = self.core.release(handle).map_err(errno);
+            result.and_then(|attr| released.map(|()| attr))
+        } else {
+            result
         }
-        let temporary = self.core.open(
-            path,
-            Access::Write {
-                truncate: false,
-                append: false,
-            },
-            false,
-            false,
-        )?;
-        let truncated = self.core.truncate(temporary, size);
-        let released = self.core.release(temporary);
-        truncated.and(released)
     }
 }
 
@@ -210,14 +250,22 @@ impl Filesystem for RpoolFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self.child(parent, name).and_then(|p| self.entry(&p)) {
+        let result = {
+            let _identity = self.core.native_identity_guard();
+            self.child(parent, name).and_then(|p| self.entry(&p))
+        };
+        match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.path(ino).and_then(|p| self.entry(&p)) {
+        let result = {
+            let _identity = self.core.native_identity_guard();
+            self.path(ino).and_then(|p| self.entry(&p))
+        };
+        match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -243,7 +291,11 @@ impl Filesystem for RpoolFs {
     ) {
         // Mode, owner and times are not stored; report the current attributes.
         let Some(size) = size else {
-            return match self.path(ino).and_then(|p| self.entry(&p)) {
+            let result = {
+                let _identity = self.core.native_identity_guard();
+                self.path(ino).and_then(|p| self.entry(&p))
+            };
+            return match result {
                 Ok(attr) => reply.attr(&TTL, &attr),
                 Err(e) => reply.error(e),
             };
@@ -256,11 +308,7 @@ impl Filesystem for RpoolFs {
         self.run_slow(
             reply,
             |reply: ReplyAttr| reply.error(Errno::ETIMEDOUT),
-            move || {
-                let path = shared.path(ino)?;
-                shared.truncate(&path, fh, size).map_err(errno)?;
-                shared.entry(&path)
-            },
+            move || shared.truncate_inode(ino, fh, size),
             |reply, result| match result {
                 Ok(attr) => reply.attr(&TTL, &attr),
                 Err(e) => reply.error(e),
@@ -278,6 +326,7 @@ impl Filesystem for RpoolFs {
         reply: ReplyEntry,
     ) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             self.writable()?;
             let path = self.child(parent, name)?;
             self.core.mkdir(&path).map_err(errno)?;
@@ -291,6 +340,7 @@ impl Filesystem for RpoolFs {
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             self.writable()?;
             let path = self.child(parent, name)?;
             self.core.delete(&path).map_err(errno)?;
@@ -305,6 +355,7 @@ impl Filesystem for RpoolFs {
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             self.writable()?;
             let path = self.child(parent, name)?;
             self.core.rmdir(&path).map_err(errno)?;
@@ -328,6 +379,7 @@ impl Filesystem for RpoolFs {
         reply: ReplyEmpty,
     ) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             self.writable()?;
             if flags.bits() & RENAME_EXCHANGE != 0 {
                 return Err(Errno::EINVAL);
@@ -338,7 +390,6 @@ impl Filesystem for RpoolFs {
                 return Err(Errno::EEXIST);
             }
             self.core.rename(&from, &to).map_err(errno)?;
-            self.inodes().rename(&from, &to);
             Ok(())
         })();
         match result {
@@ -349,6 +400,7 @@ impl Filesystem for RpoolFs {
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             let path = self.path(ino)?;
             let access = match flags.acc_mode() {
                 OpenAccMode::O_RDONLY => Access::Read,
@@ -379,6 +431,7 @@ impl Filesystem for RpoolFs {
         reply: ReplyCreate,
     ) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             self.writable()?;
             let path = self.child(parent, name)?;
             let access = Access::Write {
@@ -525,6 +578,7 @@ impl Filesystem for RpoolFs {
         mut reply: ReplyDirectory,
     ) {
         let result = (|| {
+            let _identity = self.core.native_identity_guard();
             let path = self.path(ino)?;
             let entries = self.core.readdir(&path).map_err(errno)?;
             let mut listing = vec![

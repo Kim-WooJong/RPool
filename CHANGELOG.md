@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 2.25.0-rc.1 — 2026-12-04
+
+**Test prerelease. Use a disposable pool and the same prerelease on all participating PCs. The stable release remains v2.24.1.**
+
+- Add the standalone File Explorer with observed sync status, exact-path navigation, search history, multi-selection, and verified local copies of published versions.
+- On a writable native mount, drop local files into a drive folder after review; on Windows, drag a selected published version out to Explorer. Existing files are not overwritten. Native Windows Explorer drag-and-drop and external cloud pools still need hands-on testing.
+- **Rename or move…** moves one file or folder within the same mounted drive without replacing an existing entry. It refuses a stale listing, open source, or unresolved pending/conflicting paths. Named checkpoints can restore selected files on the same lineage; they are local to this PC and are not backups.
+- Shared drives preserve both sides of case and file/folder name collisions. Experimental grouped moves are **off by default**. Set `RPOOL_MOVE_LINEAGE_POOL` to the exact disposable pool name on updated test clients to try them. A complete group is needed before the move appears. A late edit with unambiguous lineage is kept as a separate version at the destination. An edit that has not been published cannot be detected ahead of time.
+- Do not mix with older readers on a test pool using the new conflict behavior or tagged move records. Turning off the experiment prevents new tags; it does not remove existing records or make a downgrade safe. No changes are applied to configured mounts at install time by this prerelease.
+
 ## 2.24.1 — 2026-12-03
 
 - Fix old paths reappearing after a folder move when a file or a

@@ -49,6 +49,19 @@ impl Opens {
     pub(super) fn remove(&mut self, id: OpenId) -> Option<Open> {
         self.open.remove(&id.0)
     }
+    pub(super) fn busy(&self, from: &str, to: &str) -> bool {
+        let from = from.to_lowercase();
+        let to = to.to_lowercase();
+        self.open.values().any(|open| {
+            let path = open.path.to_lowercase();
+            [&from, &to].iter().any(|root| {
+                *root == &path
+                    || path
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+        })
+    }
     /// Opens below a renamed path follow it.
     pub(super) fn rename(&mut self, from: &str, to: &str) {
         let prefix = format!("{from}/");

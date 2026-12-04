@@ -48,6 +48,8 @@ pub(crate) struct History {
     effective: BTreeMap<String, u64>,
     /// Per revision: longest parent chain length, a causal tie-breaker.
     depth: BTreeMap<String, usize>,
+    pub(crate) hidden_moves: BTreeSet<String>,
+    pub(crate) move_sources: BTreeMap<String, String>,
 }
 
 impl History {
@@ -95,6 +97,16 @@ impl History {
                 remaining.remove(&id);
             }
         }
+        let active = crate::mount::move_lineage::effective(&events)?;
+        let hidden_moves = events
+            .keys()
+            .filter(|id| !active.contains_key(*id))
+            .cloned()
+            .collect();
+        let move_sources = crate::mount::move_lineage::complete(&active)?
+            .iter()
+            .map(|link| (link.arrival.to_owned(), link.tag.source.clone()))
+            .collect();
         Ok(Self {
             revs,
             payloads,
@@ -102,6 +114,8 @@ impl History {
             purged,
             effective,
             depth,
+            hidden_moves,
+            move_sources,
         })
     }
 
@@ -122,7 +136,9 @@ impl History {
 
     /// Head revisions (not a parent of any other) per lineage, at `at`.
     pub(crate) fn heads_at(&self, at: Option<u64>) -> BTreeMap<String, Vec<String>> {
-        let kept = |id: &str| at.is_none_or(|t| self.effective(id) <= t);
+        let kept = |id: &str| {
+            !self.hidden_moves.contains(id) && at.is_none_or(|t| self.effective(id) <= t)
+        };
         let referenced: BTreeSet<&String> = self
             .revs
             .iter()
@@ -208,6 +224,13 @@ impl History {
         self.heads_at(None)
             .into_iter()
             .filter(|(_, heads)| heads.iter().all(|id| self.revs[id].content.is_none()))
+            .filter(|(_, heads)| {
+                heads.iter().any(|id| {
+                    self.events
+                        .get(id)
+                        .is_none_or(|event| event.moved.is_none())
+                })
+            })
             .collect()
     }
 }

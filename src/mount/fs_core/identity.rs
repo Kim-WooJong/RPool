@@ -28,6 +28,23 @@ impl IdTable {
         self.paths.insert(id, path.into());
         id
     }
+
+    /// A peer reused a display path. Keep existing handles' logical origin
+    /// accessible, but bind new opens to a fresh local slot.
+    pub(super) fn fork(&mut self, path: &str) -> FileId {
+        self.by_path.remove(path);
+        self.id(path)
+    }
+
+    pub(super) fn forget_detached(&mut self, id: FileId) {
+        if self
+            .paths
+            .get(&id)
+            .is_some_and(|p| self.by_path.get(p) != Some(&id))
+        {
+            self.paths.remove(&id);
+        }
+    }
     /// Id of `path` without allocating one.
     pub(super) fn get(&self, path: &str) -> Option<FileId> {
         self.by_path.get(path).copied()

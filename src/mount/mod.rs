@@ -41,6 +41,8 @@ mod metadata_tests;
 pub(crate) mod namespace;
 mod native_ancestry;
 pub(crate) mod peer_projection;
+mod path_projection;
+pub(crate) mod move_lineage;
 pub(crate) mod pool_sync;
 mod pool_transition;
 pub(crate) mod rclone_import;

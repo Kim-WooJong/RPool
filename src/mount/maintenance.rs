@@ -138,6 +138,8 @@ pub(super) struct Maintenance {
     keepalive: Periodic,
     /// Drive history requests of other processes (`drive_history::request`).
     history: Periodic,
+    /// Only the running writable native frontend can provide its core here.
+    local_copy: Option<(Arc<super::fs_core::FsCore>, String)>,
     /// Local cleanup of published, unused spool images.
     reclaim_spool: Periodic,
     /// Daily drive cleanup pass (`drive_history::cleanup::auto`).
@@ -162,10 +164,15 @@ impl Maintenance {
             compaction: Periodic::delayed(Duration::from_secs(minutes.saturating_mul(60))),
             keepalive: Periodic::new(KEEPALIVE_CHECK),
             history: Periodic::new(HISTORY_REQUESTS),
+            local_copy: None,
             reclaim_spool: Periodic::new(SPOOL_RECLAIM_INTERVAL),
             cleanup: Periodic::first_after(CLEANUP_FIRST, CLEANUP_INTERVAL),
         }
     }
+    pub(super) fn enable_local_copy(&mut self, core: Arc<super::fs_core::FsCore>, id: String) {
+        self.local_copy = Some((core, id));
+    }
+
     /// Starts whichever worker is due; `report` refreshes and publishes capacity.
     pub(super) fn poll(
         &mut self,
@@ -283,11 +290,16 @@ impl Maintenance {
         })?;
         self.history.poll(|| {
             let (drive, cancelled) = (drive.clone(), cancelled.clone());
+            let local_copy = self.local_copy.clone();
             std::thread::spawn(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                match crate::drive_history::dispatch::serve_mount(&drive) {
+                match crate::drive_history::dispatch::serve_mount_with_copy(
+                    &drive,
+                    local_copy.as_ref(),
+                    &cancelled,
+                ) {
                     Ok(0) => {}
                     Ok(n) => println!("Answered {n} drive history request(s)"),
                     Err(e) => eprintln!("Drive history request failed: {e:#}"),
@@ -352,7 +364,11 @@ fn mounted_reclaim_runs_while_remote_publication_is_locked() {
     let publishing = drive.publish_gate.lock().unwrap();
     let report: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     maintenance.poll(&drive, &report, &cancelled).unwrap();
-    let job = maintenance.reclaim_spool.job.take().expect("startup reclaim");
+    let job = maintenance
+        .reclaim_spool
+        .job
+        .take()
+        .expect("startup reclaim");
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let waiter = std::thread::spawn(move || {
         let _ = tx.send(job.join().is_ok());

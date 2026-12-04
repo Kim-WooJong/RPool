@@ -59,6 +59,9 @@ impl HandleTable {
     pub(super) fn remove(&mut self, id: HandleId) -> FsResult<Handle> {
         self.open.remove(&id).ok_or(FsError::BadHandle)
     }
+    pub(super) fn files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.open.values().map(|open| open.file)
+    }
     /// Number of open write handles of `file`.
     pub(super) fn writers(&self, file: FileId) -> usize {
         self.open
@@ -77,6 +80,14 @@ impl HandleTable {
             _ => None,
         })
     }
+    /// An unread snapshot still owns its original file identity.
+    pub(super) fn snapshot_base(&self, file: FileId) -> Option<Revision> {
+        self.open.values().rev().find_map(|h| match &h.view {
+            View::Snapshot(revision) if h.file == file => Some(revision.clone()),
+            _ => None,
+        })
+    }
+
     /// After a seal, attached handles of the file read the sealed revision.
     pub(super) fn rebase(&mut self, file: FileId, revision: Option<Revision>) {
         for handle in self.open.values_mut().filter(|h| h.file == file) {

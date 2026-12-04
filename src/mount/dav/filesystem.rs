@@ -138,9 +138,7 @@ impl DavFileSystem for VirtualFs {
                     if !options.create && revision.is_none() {
                         return Err(FsError::NotFound);
                     }
-                    let intent = drive
-                        .begin_observed(&p, revision.as_ref())
-                        .map_err(failure)?;
+                    let intent = drive.begin_dav(&p, revision.as_ref()).map_err(failure)?;
                     let mut file = std::fs::OpenOptions::new()
                         .create_new(true)
                         .read(true)

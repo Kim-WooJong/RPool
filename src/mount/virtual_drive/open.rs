@@ -139,6 +139,7 @@ impl VirtualDrive {
             bail!("virtual workspace must initially be empty");
         }
         Event {
+            moved: None,
             version: 1,
             worker: worker.into(),
             device: "validation".into(),

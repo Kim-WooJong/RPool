@@ -12,6 +12,7 @@ fn populated(root: &Path, count: usize) -> VirtualDrive {
         let mut state = drive.state.lock().unwrap();
         for i in 0..count {
             let event = Event {
+                moved: None,
                 version: 1,
                 device: "benchmark".into(),
                 worker: "benchmark".into(),

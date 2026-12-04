@@ -1,12 +1,26 @@
 //! File and directory renames inside the virtual namespace.
 
 use super::*;
+use crate::mount::shared_model::{overlaps, MoveTag, MAX_MOVE_MEMBERS};
 
 impl VirtualDrive {
+    /// Explicit per-pool rollout gate. Older readers reject v4 events.
+    pub(in crate::mount) fn move_lineage_enabled(&self) -> bool {
+        !self.pool_sync_roots.is_empty()
+            && std::env::var("RPOOL_MOVE_LINEAGE_POOL").ok().as_deref() == Some(self.pool.as_str())
+    }
+
     /// MOVE expresses an explicit namespace operation, unlike an unconditioned PUT.
     /// A missing destination must descend from its current deletion, not an old editor base.
     pub(in crate::mount) fn move_destination(&self, path: &str) -> Result<Intent> {
-        let visible = self.view()?.get(path).cloned();
+        let visible = self.visible_revision(path)?;
+        if !self.pool_sync_roots.is_empty() {
+            let ancestry = {
+                let state = self.state.lock().unwrap();
+                Self::selected_ancestry(&state, path, visible.as_ref())?
+            };
+            return self.begin_based(path, visible.as_ref(), &ancestry);
+        }
         let mut intent = self.begin_observed(path, visible.as_ref())?;
         let state = self.state.lock().unwrap();
         if let Some(previous) = state.pending.iter().rev().find(|i| i.path == path) {
@@ -22,17 +36,7 @@ impl VirtualDrive {
                 .path
                 .clone();
         } else {
-            let referenced: BTreeSet<_> = state
-                .events
-                .values()
-                .flat_map(|event| event.parents.iter())
-                .collect();
-            intent.parents = state
-                .events
-                .iter()
-                .filter(|(id, event)| event.path == path && !referenced.contains(id))
-                .map(|(id, _)| id.clone())
-                .collect();
+            intent.parents = state.heads_at(path)?;
             intent.event_path = path.into();
         }
         Ok(intent)
@@ -73,16 +77,39 @@ impl VirtualDrive {
         to: &str,
         staged: &mut StagedMoves,
     ) -> Result<()> {
+        self.rename_file_checked(from, to, staged, None).map(|_| ())
+    }
+
+    /// A native writer may have been projected to a conflict path by sealing.
+    /// Never move the unrelated file now displayed in its former slot.
+    pub(in crate::mount) fn rename_file_checked(
+        &self,
+        from: &str,
+        to: &str,
+        staged: &mut StagedMoves,
+        sealed_source: Option<&str>,
+    ) -> Result<Option<Revision>> {
+        self.rename_file_staged_mode(from, to, staged, self.move_lineage_enabled(), sealed_source)
+    }
+
+    fn rename_file_staged_mode(
+        &self,
+        from: &str,
+        to: &str,
+        staged: &mut StagedMoves,
+        lineage: bool,
+        sealed_source: Option<&str>,
+    ) -> Result<Option<Revision>> {
         valid_path(from)?;
         valid_path(to)?;
         if from == to {
-            return Ok(());
+            return Ok(None);
         }
-        let revision = self
-            .view()?
-            .get(from)
-            .cloned()
-            .context("rename source missing")?;
+        let revision = self.visible_revision(from)?;
+        if let Some(id) = sealed_source {
+            self.require_move_source(revision.as_ref(), id)?;
+        }
+        let revision = revision.context("rename source missing")?;
         let mut destination = self.move_destination(to)?;
         let deletion = self.deletion_for(from, &revision)?;
         // A cloud revision moves as metadata only: the new path references the
@@ -94,32 +121,31 @@ impl VirtualDrive {
         if let Revision::Cloud { content, .. } = &revision {
             let mut s = self.state.lock().unwrap();
             let mut next = s.clone();
-            next.settle_deletions(to)?;
-            let ready = destination
-                .depends_on
-                .as_ref()
-                .is_none_or(|dep| next.committed_intents.contains_key(dep));
+            let ready = next.settle_move_destination(&destination)?;
             if ready {
-                let id = next.commit(&destination, Some(content.clone()))?;
-                next.commit(&deletion, None)?;
+                let tag = if lineage && move_member(&s, from, &destination, &deletion)? {
+                    Some(move_tag(random_id()?, 1, &destination, &deletion))
+                } else {
+                    None
+                };
+                let id = next.commit_tagged(&destination, Some(content.clone()), tag.clone())?;
+                next.commit_tagged(&deletion, None, tag)?;
                 super::preserve_parent_directories(&mut next, from)?;
                 crate::mount::crash::point("rename.before_namespace_save")?;
                 next.save(&self.root)?;
                 *s = next;
                 let mut pins = self.pins.lock().unwrap();
                 pins.remove(from);
-                pins.insert(
-                    to.into(),
-                    Revision::Cloud {
-                        id,
-                        content: content.clone(),
-                    },
-                );
+                let moved = Revision::Cloud {
+                    id,
+                    content: content.clone(),
+                };
+                pins.insert(to.into(), moved.clone());
                 drop(pins);
                 drop(s);
                 // Committed but unpublished: publish without waiting.
                 self.upload.notify();
-                return Ok(());
+                return Ok(Some(moved));
             }
         }
         // A sealed local image is immutable and its seal recorded its hash:
@@ -140,20 +166,39 @@ impl VirtualDrive {
         *s = next;
         let mut pins = self.pins.lock().unwrap();
         pins.remove(from);
-        pins.insert(
-            to.into(),
-            Revision::Local {
-                id: destination.id.clone(),
-                path: self.spool_path(&destination),
-                size,
-                _lease: self.local_lease(&destination.id),
-            },
-        );
+        let moved = Revision::Local {
+            id: destination.id.clone(),
+            path: self.spool_path(&destination),
+            size,
+            _lease: self.local_lease(&destination.id),
+        };
+        pins.insert(to.into(), moved.clone());
         drop(pins);
         drop(s);
         self.upload.notify();
+        Ok(Some(moved))
+    }
+    fn require_move_source(&self, revision: Option<&Revision>, intent: &str) -> Result<()> {
+        let same = if let Some(revision) = revision {
+            if revision.id() == intent {
+                true
+            } else {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .committed_intents
+                    .get(intent)
+                    .is_some_and(|id| id == revision.id())
+            }
+        } else {
+            false
+        };
+        if !same {
+            return Err(anyhow!(crate::mount::fs_core::FsError::Stale));
+        }
         Ok(())
     }
+
     /// [`Self::rename_directory_staged`] without pre-staged images.
     pub(crate) fn rename_directory(&self, from: &str, to: &str) -> Result<()> {
         self.rename_directory_staged(from, to, &mut StagedMoves::default())
@@ -164,6 +209,16 @@ impl VirtualDrive {
         from: &str,
         to: &str,
         staged: &mut StagedMoves,
+    ) -> Result<()> {
+        self.rename_directory_checked(from, to, staged, &BTreeMap::new())
+    }
+
+    pub(in crate::mount) fn rename_directory_checked(
+        &self,
+        from: &str,
+        to: &str,
+        staged: &mut StagedMoves,
+        sealed_sources: &BTreeMap<String, String>,
     ) -> Result<()> {
         valid_path(from)?;
         valid_path(to)?;
@@ -178,6 +233,9 @@ impl VirtualDrive {
             bail!("overlapping directory move");
         }
         let view = self.view()?;
+        for (path, intent) in sealed_sources {
+            self.require_move_source(view.get(path), intent)?;
+        }
         let prefix = format!("{from}/");
         if view
             .keys()
@@ -190,8 +248,15 @@ impl VirtualDrive {
             let target = format!("{to}/{}", &name[prefix.len()..]);
             let mut destination = self.move_destination(&target)?;
             let deletion = self.deletion_for(name, revision)?;
+            let inline = matches!(revision, Revision::Cloud { .. })
+                && self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .move_deletions(&destination)?
+                    .is_some();
             let content = match revision {
-                Revision::Cloud { content, .. } => Some(content.clone()),
+                Revision::Cloud { content, .. } if inline => Some(content.clone()),
                 revision => {
                     if !self.move_image(revision, &mut destination, staged)? {
                         self.copy_revision_to_spool(revision, &self.spool_path(&destination))?;
@@ -203,6 +268,23 @@ impl VirtualDrive {
             changes.push((name.clone(), destination, deletion, content));
         }
         let mut state = self.state.lock().unwrap();
+        let grouping = if self.move_lineage_enabled()
+            && !changes.is_empty()
+            && changes.len() <= MAX_MOVE_MEMBERS as usize
+            && changes.iter().all(|(_, _, _, content)| content.is_some())
+        {
+            let mut eligible = true;
+            for (name, destination, deletion, _) in &changes {
+                eligible &= move_member(&state, name, destination, deletion)?;
+            }
+            if eligible {
+                Some((random_id()?, changes.len() as u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut next = state.clone();
         // The projected directory list can hide a live record behind a file
         // or another spelling. Move those known heads too, or moving the
@@ -239,16 +321,18 @@ impl VirtualDrive {
         }
         let mut new_pins = vec![];
         for (name, destination, deletion, content) in changes {
-            // The destination tree is not visible, so only pending deletions
-            // can sit there; they upload nothing and are committed first.
-            next.settle_deletions(&destination.path)?;
+            let ready = next.settle_move_destination(&destination)?;
             let revision = if let Some(content) = content {
-                let id = next.commit(&destination, Some(content.clone()))?;
+                anyhow::ensure!(ready, "prepared move destination is no longer ready");
+                let tag = grouping
+                    .as_ref()
+                    .map(|(op, count)| move_tag(op.clone(), *count, &destination, &deletion));
+                let id = next.commit_tagged(&destination, Some(content.clone()), tag.clone())?;
                 // Commit deletion only if its dependency is already committed.
                 if deletion.depends_on.is_some() {
                     next.pending.push(deletion);
                 } else {
-                    next.commit(&deletion, None)?;
+                    next.commit_tagged(&deletion, None, tag)?;
                 }
                 Revision::Cloud { id, content }
             } else {
@@ -275,5 +359,105 @@ impl VirtualDrive {
         drop(state);
         self.upload.notify();
         Ok(())
+    }
+}
+
+fn move_tag(operation: String, members: u32, destination: &Intent, deletion: &Intent) -> MoveTag {
+    MoveTag {
+        operation,
+        members,
+        source: deletion.parents[0].clone(),
+        from: deletion.event_path.clone(),
+        to: destination.event_path.clone(),
+    }
+}
+
+/// A tagged move needs a quiet exact source and a locally free destination.
+fn move_member(
+    state: &Namespace,
+    from: &str,
+    destination: &Intent,
+    deletion: &Intent,
+) -> Result<bool> {
+    let [prior] = deletion.parents.as_slice() else {
+        return Ok(false);
+    };
+    if state.version != 6
+        || deletion.depends_on.is_some()
+        || destination.depends_on.is_some()
+        || deletion.event_path != from
+        || destination.event_path != destination.path
+        || state.pending.iter().any(|i| {
+            overlaps(&i.path, from)
+                || overlaps(&i.path, &destination.path)
+                || overlaps(&i.event_path, from)
+                || overlaps(&i.event_path, &destination.path)
+        })
+    {
+        return Ok(false);
+    }
+    let view = state.projected()?;
+    Ok(view
+        .get(from)
+        .is_some_and(|rev| &rev.event_id == prior && rev.event.path == from)
+        && !view
+            .keys()
+            .any(|p| p != from && overlaps(p, &destination.path)))
+}
+
+#[cfg(test)]
+mod lineage_tests {
+    use super::*;
+    use crate::mount::{history_bridge::testing::v6_drive, virtual_tests::content};
+
+    #[test]
+    fn peer_move_writer_commits_only_complete_explicit_pairs_and_defaults_to_legacy() {
+        for lineage in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let file = Event {
+                version: 1,
+                worker: "peer".into(),
+                device: "peer-device".into(),
+                path: "before".into(),
+                parents: vec![],
+                content: Some(content(b"bytes")),
+                moved: None,
+            };
+            let source = file.id().unwrap();
+            let drive = v6_drive(root.path(), BTreeMap::from([(source.clone(), file)]));
+            crate::mount::crash::arm("rename.before_namespace_save");
+            assert!(drive
+                .rename_file_staged_mode(
+                    "before",
+                    "after",
+                    &mut StagedMoves::default(),
+                    lineage,
+                    None
+                )
+                .is_err());
+            assert!(crate::mount::crash::disarm().is_none());
+            assert_eq!(
+                Namespace::load_existing(root.path()).unwrap().events.len(),
+                1
+            );
+            drive
+                .rename_file_staged_mode(
+                    "before",
+                    "after",
+                    &mut StagedMoves::default(),
+                    lineage,
+                    None,
+                )
+                .unwrap();
+            let state = Namespace::load_existing(root.path()).unwrap();
+            assert_eq!(state.events.len(), 3);
+            let moves = crate::mount::move_lineage::complete(&state.events).unwrap();
+            assert_eq!(moves.len(), usize::from(lineage));
+            if let Some(record) = moves.first() {
+                assert_eq!(record.tag.source, source);
+            }
+            let visible = state.projected().unwrap();
+            assert!(visible.contains_key("after") && !visible.contains_key("before"));
+        }
     }
 }

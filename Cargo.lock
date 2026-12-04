@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "rpool"
-version = "2.24.1"
+version = "2.25.0-rc.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -3364,6 +3364,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tray-icon",
+ "windows 0.62.2",
  "windows-sys 0.60.2",
  "winfsp_wrs",
  "winfsp_wrs_build",

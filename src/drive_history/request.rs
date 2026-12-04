@@ -118,6 +118,55 @@ pub(crate) fn wait(
     }
 }
 
+pub(crate) enum CopyWait {
+    Answer(Response),
+    Withdrawn,
+    Unknown {
+        may_read_staging: bool,
+        answer: PathBuf,
+    },
+}
+
+/// A stopped or replaced mount cannot let an unclaimed local copy execute
+/// later. An already-claimed operation is not retried when its receipt is lost.
+pub(crate) fn wait_copy(
+    workspace: &Path,
+    id: &str,
+    timeout: Duration,
+    session_status: impl Fn() -> (bool, bool),
+) -> CopyWait {
+    let answer = responses(workspace).join(format!("{id}.json"));
+    let pending = requests(workspace).join(format!("{id}.json"));
+    let read_answer = || -> Option<Response> {
+        let response = serde_json::from_slice::<Response>(&fs::read(&answer).ok()?).ok()?;
+        if response.id != id {
+            return None;
+        }
+        let _ = fs::remove_file(&answer);
+        Some(response)
+    };
+    let started = Instant::now();
+    loop {
+        if let Some(response) = read_answer() {
+            return CopyWait::Answer(response);
+        }
+        let (active, alive) = session_status();
+        if !active || started.elapsed() >= timeout {
+            if fs::remove_file(&pending).is_ok() {
+                return CopyWait::Withdrawn;
+            }
+            if let Some(response) = read_answer() {
+                return CopyWait::Answer(response);
+            }
+            return CopyWait::Unknown {
+                may_read_staging: alive,
+                answer,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Sends `op` to the mount of `workspace` and returns its answer.
 pub(crate) fn submit(workspace: &Path, pool: &str, op: &Op) -> Result<Answer> {
     let timeout = if op.long_running() {
@@ -250,5 +299,37 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error}").contains("withdrawn"));
         assert_eq!(serve(ws.path(), &|_| unreachable!()).unwrap(), 0);
+    }
+
+    #[test]
+    fn local_copy_wait_distinguishes_unclaimed_from_lost_receipt() {
+        let ws = tempfile::tempdir().unwrap();
+        let id = send(ws.path(), "p", &Op::TrashList).unwrap();
+        assert!(matches!(
+            wait_copy(ws.path(), &id, Duration::ZERO, || (false, false)),
+            CopyWait::Withdrawn
+        ));
+        assert_eq!(serve(ws.path(), &|_| unreachable!()).unwrap(), 0);
+        let id = send(ws.path(), "p", &Op::TrashList).unwrap();
+        let dir = requests(ws.path());
+        fs::rename(
+            dir.join(format!("{id}.json")),
+            dir.join(format!("{id}.working")),
+        )
+        .unwrap();
+        assert!(matches!(
+            wait_copy(ws.path(), &id, Duration::ZERO, || (false, true)),
+            CopyWait::Unknown {
+                may_read_staging: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            wait_copy(ws.path(), &id, Duration::ZERO, || (false, false)),
+            CopyWait::Unknown {
+                may_read_staging: false,
+                ..
+            }
+        ));
     }
 }

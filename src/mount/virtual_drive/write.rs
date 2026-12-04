@@ -69,20 +69,118 @@ impl VirtualDrive {
         // Randomness and spool-directory I/O do not inspect or mutate the
         // namespace. In particular, do not hold its mutex through this I/O.
         drop(s);
-        let id = random_id()?;
-        let dir = self.root.join("spool").join(&id);
-        fs::create_dir(&dir)?;
+        let mut intent = Self::draft_intent(path)?;
+        intent.event_path = event_path;
+        intent.parents = parents;
+        intent.depends_on = depends_on;
+        self.create_intent_spool(intent)
+    }
+
+    pub(in crate::mount) fn draft_intent(path: &str) -> Result<Intent> {
+        valid_path(path)?;
         Ok(Intent {
-            id: id.clone(),
+            id: random_id()?,
             path: path.into(),
-            event_path,
-            parents,
-            spool: Some(id),
+            event_path: path.into(),
+            parents: Vec::new(),
+            spool: None,
             size: 0,
             hash: String::new(),
-            depends_on,
+            depends_on: None,
         })
     }
+
+    pub(in crate::mount) fn create_intent_spool(&self, mut intent: Intent) -> Result<Intent> {
+        fs::create_dir(self.root.join("spool").join(&intent.id))?;
+        intent.spool = Some(intent.id.clone());
+        Ok(intent)
+    }
+    /// DAV has no editor revision token. Keep compatible observed bases,
+    /// but refuse writes under an alias which now names a different file.
+    /// A local intent is a dependency only if this DAV session observed it.
+    pub(in crate::mount) fn begin_dav(
+        &self,
+        path: &str,
+        visible: Option<&Revision>,
+    ) -> Result<Intent> {
+        use crate::mount::native_ancestry::Ancestry;
+        let mut state = self.state.lock().unwrap();
+        if state.version != 6 {
+            drop(state);
+            return self.begin_observed(path, visible);
+        }
+        let mut intent = Self::draft_intent(path)?;
+        let recorded = state.bases.get(path).cloned();
+        if let Some(revision) = visible {
+            let expected = match revision {
+                Revision::Cloud { id, .. } => state.events.get(id).map(|e| e.path.as_str()),
+                Revision::Local { id, .. } => state
+                    .pending
+                    .iter()
+                    .find(|entry| &entry.id == id)
+                    .map(|entry| entry.event_path.as_str())
+                    .or_else(|| {
+                        state
+                            .committed_intents
+                            .get(id)
+                            .and_then(|key| state.events.get(key))
+                            .map(|entry| entry.path.as_str())
+                    }),
+            }
+            .context("DAV write target is no longer known")?;
+            intent.event_path = expected.into();
+            if let Revision::Local { id, .. } = revision {
+                let observed = self
+                    .peer_read_pins
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .is_some_and(|seen| seen == id);
+                if observed {
+                    if let Some(committed) = state.committed_intents.get(id) {
+                        intent.parents = vec![committed.clone()];
+                    } else {
+                        intent.depends_on = Some(id.clone());
+                    }
+                    drop(state);
+                    return self.create_intent_spool(intent);
+                }
+            }
+            intent.parents = if let Some(base) = recorded {
+                if !base.is_empty() {
+                    anyhow::ensure!(
+                        matches!(base.as_slice(), [id] if state.events.get(id).is_some_and(|e| e.path == expected && e.content.is_some()))
+                            && Self::revision_continues_in(&state, revision, &Ancestry::Parents(base.clone())),
+                        "DAV write target changed; refresh and read the selected file before retrying"
+                    );
+                }
+                base
+            } else if let Revision::Cloud { id, .. } = revision {
+                let parents = vec![id.clone()];
+                let mut next = state.clone();
+                next.bases.insert(path.into(), parents.clone());
+                next.save(&self.root)?;
+                *state = next;
+                parents
+            } else {
+                Vec::new()
+            };
+        } else {
+            anyhow::ensure!(
+                recorded.as_ref().is_none_or(|base| base
+                    .iter()
+                    .all(|id| state.events.get(id).is_some_and(|e| e.path == path))),
+                "DAV write target changed; refresh before retrying"
+            );
+            intent.parents = state.heads_at(path)?;
+            intent
+                .parents
+                .retain(|id| state.events[id].content.is_none());
+        }
+        drop(state);
+        self.create_intent_spool(intent)
+    }
+
     /// The expensive half of a seal: fsync the spool image and hash all of it.
     /// Takes no lock, so callers may run it with no filesystem lock held; the
     /// result is only valid while nothing writes the image (callers check).
@@ -103,7 +201,7 @@ impl VirtualDrive {
         Ok((size, hash))
     }
     /// Records an intent whose image `hash_spool` flushed and hashed.
-    pub(super) fn record_intent(&self, intent: &Intent) -> Result<()> {
+    pub(in crate::mount) fn record_intent(&self, intent: &Intent) -> Result<()> {
         let path = self.spool_path(intent);
         durable_json(&path.parent().unwrap().join("intent.json"), intent)
             .context("seal: record intent")?;
@@ -156,10 +254,32 @@ impl VirtualDrive {
     /// Deletion intent for `path` at `revision`: depends on a local intent, or
     /// descends from the cloud event (on that event's path).
     pub(in crate::mount) fn deletion_for(&self, path: &str, revision: &Revision) -> Result<Intent> {
-        let mut intent = self.begin_observed(path, Some(revision))?;
+        let mut intent = if !self.pool_sync_roots.is_empty() {
+            // Native/shared deletion is exact and does not seed a DAV read base.
+            Self::draft_intent(path)?
+        } else {
+            self.begin_observed(path, Some(revision))?
+        };
         intent.spool = None;
         match revision {
             Revision::Local { id, .. } => {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("namespace lock poisoned"))?;
+                intent.event_path = state
+                    .pending
+                    .iter()
+                    .find(|pending| &pending.id == id)
+                    .map(|pending| pending.event_path.clone())
+                    .or_else(|| {
+                        state
+                            .committed_intents
+                            .get(id)
+                            .and_then(|event| state.events.get(event))
+                            .map(|event| event.path.clone())
+                    })
+                    .context("missing selected local revision")?;
                 intent.depends_on = Some(id.clone());
                 intent.parents.clear();
             }
@@ -254,6 +374,7 @@ impl VirtualDrive {
             .lock()
             .map_err(|_| anyhow!("namespace lock poisoned"))?;
         let event = Event {
+            moved: None,
             version: 1,
             device: s.device.clone(),
             worker: s.worker.clone(),

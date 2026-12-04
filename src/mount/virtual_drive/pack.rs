@@ -54,6 +54,11 @@ impl VirtualDrive {
             && intent.spool.is_some()
             && intent.size > 0
             && intent.size <= PACK_MEMBER_MAX
+            && self
+                .spool_path(intent)
+                .with_file_name("full-upload.json")
+                .try_exists()
+                .is_ok_and(|exists| !exists)
     }
 
     /// The drive's pack uploader: the eligible-target upload every file uses.

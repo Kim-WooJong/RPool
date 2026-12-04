@@ -1117,6 +1117,7 @@ mod tests {
                 0 => {
                     // A peer created the destination while replacement verification ran.
                     let event = super::super::shared_model::Event {
+                        moved: None,
                         version: 1,
                         worker: "peer".into(),
                         device: "peer".into(),

@@ -609,6 +609,7 @@ mod tests {
     }
     fn event(worker: &str, path: &str, parents: Vec<String>) -> Event {
         Event {
+            moved: None,
             version: 1,
             worker: worker.into(),
             device: worker.into(),

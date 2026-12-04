@@ -201,7 +201,14 @@ impl VirtualDrive {
     /// unretained revisions may already be deleted. Sharing is safe because
     /// archives are immutable: editing either file later writes a new one.
     pub(super) fn same_content(&self, intent: &Intent) -> Result<Option<Content>> {
-        if intent.size == 0 || intent.hash.is_empty() {
+        if intent.size == 0
+            || intent.hash.is_empty()
+            || (intent.spool.is_some()
+                && self
+                    .spool_path(intent)
+                    .with_file_name("full-upload.json")
+                    .try_exists()?)
+        {
             return Ok(None);
         }
         Ok(self

@@ -13,6 +13,8 @@ pub(crate) struct Loaded {
     pub history: History,
     /// Degraded information worth telling the user (stderr).
     pub notes: Vec<String>,
+    /// A copy must not expose a payload when purge/cleanup state is unknown.
+    pub marks_verified: bool,
 }
 
 /// History of an open drive. A failed refresh falls back to this PC's
@@ -28,11 +30,15 @@ pub(crate) fn from_drive(drive: &VirtualDrive, rclone: &str, now: u64) -> Result
     let native_crypt = drive.policy.native_crypt;
     let (times, time_notes) = super::times::list(rclone, &roots);
     notes.extend(time_notes);
-    let (purged, cleaned) = marks(rclone, &roots, native_crypt, &mut notes);
+    let (purged, cleaned, marks_verified) = marks(rclone, &roots, native_crypt, &mut notes);
     let (events, unpublished) = bridge::v6_events(drive);
     let mut history = super::source_v6::build(events, &times, &unpublished, now, purged)?;
     forget_cleaned(&mut history, &cleaned);
-    Ok(Loaded { history, notes })
+    Ok(Loaded {
+        history,
+        notes,
+        marks_verified,
+    })
 }
 
 /// Purged trash ids and archives the cleanup deleted (or is deleting).
@@ -41,7 +47,7 @@ fn marks(
     roots: &[String],
     native_crypt: bool,
     notes: &mut Vec<String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> (BTreeSet<String>, BTreeSet<String>, bool) {
     let result = super::marks::Remote::open(rclone, roots, native_crypt).and_then(|stores| {
         let stores: Vec<&dyn super::marks::MarkStore> = stores.iter().map(|s| s as _).collect();
         Ok((
@@ -49,12 +55,13 @@ fn marks(
             super::cleanup::records::unrestorable(&super::cleanup::records::read(&stores)?),
         ))
     });
-    result.unwrap_or_else(|error| {
-        notes.push(format!(
-            "purge marks unavailable ({error:#}); purged entries may show and restoring cleaned-up data fails"
-        ));
-        (BTreeSet::new(), BTreeSet::new())
-    })
+    match result {
+        Ok((purged, cleaned)) => (purged, cleaned, true),
+        Err(error) => {
+            notes.push(format!("purge marks unavailable ({error:#}); purged entries may show and restoring cleaned-up data fails"));
+            (BTreeSet::new(), BTreeSet::new(), false)
+        }
+    }
 }
 
 /// Revisions whose data the cleanup removed are no longer restorable.
@@ -113,10 +120,14 @@ pub(crate) fn from_cloud(rclone: &str, pool: &str, now: u64) -> Result<Loaded> {
     let mut notes = Vec::new();
     let (times, time_notes) = super::times::list(rclone, &roots);
     notes.extend(time_notes);
-    let (purged, cleaned) = marks(rclone, &roots, policy.native_crypt, &mut notes);
+    let (purged, cleaned, marks_verified) = marks(rclone, &roots, policy.native_crypt, &mut notes);
     let events =
         crate::mount::metadata_pool::read_v6(rclone, pool, &policy, generation.epoch.as_deref())?;
     let mut history = super::source_v6::build(events, &times, &BTreeSet::new(), now, purged)?;
     forget_cleaned(&mut history, &cleaned);
-    Ok(Loaded { history, notes })
+    Ok(Loaded {
+        history,
+        notes,
+        marks_verified,
+    })
 }

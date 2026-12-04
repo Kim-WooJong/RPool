@@ -28,11 +28,16 @@ pub(crate) fn pool_card(ui: &mut egui::Ui, state: &mut GuiState, task: &mut Task
     theme::card_section(
         ui,
         tr("Trash & versions"),
-        Some(tr("Deleted files wait in the trash and earlier versions of changed files are kept, so they can be restored from Files › Library.")),
+        Some(tr(
+            "Restore deleted files and earlier versions from File Explorer.",
+        )),
         |_| {},
         |ui| {
             let Some(pool) = saved else {
-                theme::hint(ui, tr("Select and load a saved pool to see its trash and version settings."));
+                theme::hint(
+                    ui,
+                    tr("Select and load a saved pool to see its trash and version settings."),
+                );
                 return;
             };
             body(ui, state, task, &pool);

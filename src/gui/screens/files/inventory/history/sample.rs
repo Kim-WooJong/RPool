@@ -287,6 +287,7 @@ pub(crate) fn show(
             path: path.into(),
             fetch: Fetch::ready(versions(path, now)),
             selected: Some("r3".into()),
+            ..Default::default()
         }
     });
     history.rollback =

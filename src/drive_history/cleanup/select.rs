@@ -103,6 +103,19 @@ pub(crate) fn kept_revisions(
     let clock = |id: &str| history.revs.get(id).and_then(|r| r.time);
     let mut keep = super::super::retention::protected(history, retention, now, &clock);
     keep.extend(history.view_at(None)?.into_values());
+    // A second replica can still complete a move not yet visible here.
+    for id in &history.hidden_moves {
+        if history.payloads.contains_key(id) {
+            keep.insert(id.clone());
+        }
+        if let Some(source) = history
+            .events
+            .get(id)
+            .and_then(|event| event.moved.as_ref())
+        {
+            keep.insert(source.source.clone());
+        }
+    }
     Ok(keep)
 }
 

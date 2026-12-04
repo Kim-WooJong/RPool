@@ -21,7 +21,7 @@ mod target;
 /// Preflight checks (`UploadPreflight`).
 mod validation;
 
-pub(crate) use state::UploadForm;
+pub(crate) use state::{UploadForm, UploadTargetMode};
 
 use crate::gui::i18n::{tr, trf};
 use crate::gui::state::GuiState;

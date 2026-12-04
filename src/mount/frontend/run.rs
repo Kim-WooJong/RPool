@@ -85,6 +85,8 @@ pub(crate) struct NativeRun<'a> {
     pub(crate) stop: &'a StopControl,
     /// Refreshes and publishes capacity (passed to `Maintenance::poll`).
     pub(crate) report: Arc<dyn Fn() + Send + Sync>,
+    /// Registry identity of this run, not a drive letter that can be reused.
+    pub(crate) registry_id: Option<&'a str>,
 }
 
 /// Mounts a native frontend over `drive`, runs background maintenance until a stop request
@@ -94,7 +96,7 @@ pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result
     let core = Arc::new(FsCore::new(drive.clone()).map_err(|e| anyhow!("{e}"))?);
     let mount = start(
         run.frontend,
-        core,
+        core.clone(),
         run.mountpoint,
         run.volume_name,
         run.read_only,
@@ -108,6 +110,22 @@ pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result
         run.read_only
     );
     let mut maintenance = super::super::maintenance::Maintenance::new(run.interval);
+    let copy_ready = if !run.read_only {
+        run.registry_id.and_then(|id| {
+            match crate::drive_history::drop_import::Ready::register(&drive.root, id) {
+                Ok(ready) => {
+                    maintenance.enable_local_copy(core, id.to_owned());
+                    Some(ready)
+                }
+                Err(error) => {
+                    eprintln!("Drive file drop is unavailable: {error:#}");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
     let outcome: Result<()> = (|| loop {
         if run.stop.requested() {
             return Ok(());
@@ -124,6 +142,7 @@ pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result
         }
         std::thread::sleep(Duration::from_millis(250));
     })();
+    drop(copy_ready);
     run.stop.cancel();
     println!("Unmounting native filesystem; pending local data will be retained");
     let stopped = mount.stop();

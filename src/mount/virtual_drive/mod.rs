@@ -47,7 +47,10 @@ mod write;
 /// Promote only parents that became empty because a file was removed or
 /// moved away. Ordinary writes or same-directory atomic saves do not create
 /// permanent folder records. A later explicit rmdir still removes them.
-fn preserve_parent_directories(state: &mut Namespace, path: &str) -> Result<()> {
+pub(in crate::mount) fn preserve_parent_directories(
+    state: &mut Namespace,
+    path: &str,
+) -> Result<()> {
     let files = state.visible_file_paths()?;
     for (index, _) in path.match_indices('/') {
         let parent = &path[..index];

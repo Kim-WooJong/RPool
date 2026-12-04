@@ -152,6 +152,7 @@ fn versions_kept(
     let mut level: Vec<(String, String)> = history.revs[head]
         .parents
         .iter()
+        .chain(history.move_sources.get(head))
         .map(|p| (p.clone(), head.to_owned()))
         .collect();
     let mut seen = BTreeSet::new();
@@ -182,7 +183,12 @@ fn versions_kept(
                 keep.insert(id.clone());
                 replaced_by = id.clone();
             }
-            next.extend(rev.parents.iter().map(|p| (p.clone(), replaced_by.clone())));
+            next.extend(
+                rev.parents
+                    .iter()
+                    .chain(history.move_sources.get(&id))
+                    .map(|p| (p.clone(), replaced_by.clone())),
+            );
         }
         level = next;
     }

@@ -29,6 +29,70 @@ pub(crate) struct PoolBrowse {
     pub entries: Vec<BrowseEntry>,
     /// Conflict copies and other notes worth showing, human readable.
     pub notes: Vec<String>,
+    /// GUI-only metadata; the CLI JSON and persisted cache formats stay unchanged.
+    #[serde(skip)]
+    pub(crate) versions: Versions,
+}
+
+use crate::mount::peer_projection::{Conflict, Resolved};
+use std::sync::Arc;
+
+pub(crate) type Versions = std::collections::BTreeMap<String, FileVersion>;
+
+/// Durable metadata for one visible path (or a path hidden by a local deletion).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    /// The committed revision displayed at this path. In a conflict this can
+    /// be the common ancestor rather than the latest edit.
+    pub(crate) visible: Option<ObservedRevision>,
+    pub(crate) conflict: Option<Arc<Conflict>>,
+    pub(crate) pending: Option<LocalChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedRevision {
+    pub(crate) id: String,
+    pub(crate) worker: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalChange {
+    Saved,
+    Unpublished,
+    Deleted,
+}
+
+/// Attach conflict information to the logical path and each visible alias.
+/// Never infer a conflict from a name, wall-clock order, or byte size.
+pub(crate) fn file_versions(
+    files: &std::collections::BTreeMap<String, Resolved>,
+    conflicts: &[Conflict],
+) -> Versions {
+    let mut versions: Versions = files
+        .iter()
+        .map(|(path, r)| {
+            (
+                path.clone(),
+                FileVersion {
+                    visible: Some(ObservedRevision {
+                        id: r.event_id.clone(),
+                        worker: r.event.worker.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    for conflict in conflicts {
+        let group = Arc::new(conflict.clone());
+        for path in std::iter::once(&conflict.path)
+            .chain(&conflict.originals)
+            .chain(conflict.branches.iter().filter_map(|b| b.file.as_ref()))
+        {
+            versions.entry(path.clone()).or_default().conflict = Some(group.clone());
+        }
+    }
+    versions
 }
 
 /// Lists the drive of `pool` from its cloud metadata. Read-only in the
@@ -116,7 +180,7 @@ pub(crate) fn browse(rclone: &str, pool: &str) -> anyhow::Result<PoolBrowse> {
         let outcome = source.refresh(&listed, snapshot)?;
         let projected = project_events(&outcome.snapshot.events)?;
         if projected.is_some() || !outcome.snapshot.folders.is_empty() {
-            let (files, conflicts) = projected.unwrap_or_default();
+            let (files, conflicts, versions) = projected.unwrap_or_default();
             if outcome.changed || !cached {
                 if let Err(error) =
                     super::browse_cache::save(pool, &policy, epoch, &outcome.snapshot)
@@ -129,6 +193,7 @@ pub(crate) fn browse(rclone: &str, pool: &str) -> anyhow::Result<PoolBrowse> {
                 &files.keys().cloned().collect(),
             );
             let mut result = listing(pool, "v6", files, &conflicts, &folders);
+            result.versions = versions;
             if let Some(epoch) = epoch {
                 result.notes.insert(0, generation_note(epoch));
             }
@@ -160,12 +225,13 @@ pub(crate) fn browse_cached(pool: &str) -> Option<(PoolBrowse, u64)> {
     if projected.is_none() && cached.snapshot.folders.is_empty() {
         return None;
     }
-    let (files, conflicts) = projected.unwrap_or_default();
+    let (files, conflicts, versions) = projected.unwrap_or_default();
     let folders = crate::mount::folders::projected(
         &cached.snapshot.folders,
         &files.keys().cloned().collect(),
     );
     let mut result = listing(pool, "v6", files, &conflicts, &folders);
+    result.versions = versions;
     if let Some(epoch) = &cached.epoch {
         result.notes.insert(0, generation_note(epoch));
     }
@@ -184,12 +250,13 @@ fn generation_note(epoch: &str) -> String {
 type Files = std::collections::BTreeMap<String, u64>;
 /// Concurrent-edit conflicts of the projection.
 type Conflicts = Vec<crate::mount::peer_projection::Conflict>;
+type VersionedFiles = (Files, Conflicts, Versions);
 
 /// `None` when no v6 events exist in any replica.
 #[cfg(test)]
 fn project_v6(
     stores: &[&dyn crate::mount::pool_sync::EventStore],
-) -> anyhow::Result<Option<(Files, Conflicts)>> {
+) -> anyhow::Result<Option<VersionedFiles>> {
     project_events(&crate::mount::pool_sync::collect(
         stores,
         &Default::default(),
@@ -200,17 +267,18 @@ fn project_v6(
 /// when there are no events.
 fn project_events(
     events: &crate::mount::pool_sync::Events,
-) -> anyhow::Result<Option<(Files, Conflicts)>> {
+) -> anyhow::Result<Option<VersionedFiles>> {
     if events.is_empty() {
         return Ok(None);
     }
     let projection = crate::mount::peer_projection::project(events)?;
+    let versions = file_versions(&projection.files, &projection.conflicts);
     let files = projection
         .files
         .into_iter()
         .filter_map(|(path, r)| r.event.content.map(|c| (path, c.size)))
         .collect();
-    Ok(Some((files, projection.conflicts)))
+    Ok(Some((files, projection.conflicts, versions)))
 }
 
 /// Builds the sorted [`PoolBrowse`] from files (adding implied
@@ -285,6 +353,7 @@ fn listing(
         mode: mode.into(),
         entries: all.into_values().collect(),
         notes,
+        versions: Versions::new(),
     }
 }
 

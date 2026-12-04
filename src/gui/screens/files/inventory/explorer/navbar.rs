@@ -48,7 +48,7 @@ pub(crate) fn show(ui: &mut egui::Ui, pool: &str, nav: &Nav) -> Option<Action> {
             tr("Put this folder back the way it was at an earlier time.")
         };
         if ui
-            .button(format!("↺ {}", tr("Roll back…")))
+            .button(format!("↺ {}", tr("Roll back by date…")))
             .on_hover_text(hint)
             .clicked()
         {

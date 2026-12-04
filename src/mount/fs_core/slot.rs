@@ -42,8 +42,8 @@ impl Counters {
     }
 }
 
-/// `(size, intent id)` of a file's unsealed generation.
-pub(super) type Summary = Option<(u64, String)>;
+/// `(size, intent id, logical event path)` of a file's unsealed generation.
+pub(super) type Summary = Option<(u64, String, String)>;
 
 /// Per-file slot: start lock, current unsealed generation and its lock-free summary.
 pub(super) struct SlotCell {
@@ -124,7 +124,7 @@ impl Drop for SlotGuard<'_> {
         let current = self
             .generation
             .as_ref()
-            .map(|g| (g.size, g.intent.id.clone()));
+            .map(|g| (g.size, g.intent.id.clone(), g.intent.event_path.clone()));
         let mut summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
         if summary.0 != current {
             // Both counters advance before the new summary can be read.

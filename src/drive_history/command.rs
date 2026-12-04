@@ -381,6 +381,9 @@ fn print_text(op: &Op, value: Value) -> Result<()> {
             }
         }
         Op::Cleanup(_) => print_cleanup(&serde_json::from_value(value)?),
+        Op::CopyLocal(_) | Op::FolderCheckpoint(_) | Op::ExplorerMkdir(_) | Op::ExplorerMove(_) => {
+            bail!("operation is handled by the file explorer")
+        }
         Op::TrashRestore { .. } | Op::VersionsRestore { .. } => {
             let report: RestoreReport = serde_json::from_value(value)?;
             for change in &report.changes {

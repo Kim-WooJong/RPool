@@ -48,22 +48,10 @@ impl CodingFilter {
     }
 }
 
-/// Library sub-view: the selected pool's drive, or its uploaded archives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum LibraryView {
-    /// Read-only explorer of the pool's drive.
-    #[default]
-    Drive,
-    /// Archives from the local inventory.
-    Archives,
-}
-
 /// Whole state of Files › Library, held in `GuiState::inventory`.
 #[derive(Debug, Default)]
 pub(crate) struct InventoryForm {
-    /// Selected tab (drive or archives).
-    pub(crate) view: LibraryView,
-    /// Pool drive browser; its `pool` is also the archives' pool filter.
+    /// State of the independent Explorer page, including version history.
     pub(crate) drive: DriveForm,
     /// Folder typed or picked in the Rebuild inventory panel.
     pub(crate) manifest_directory: String,

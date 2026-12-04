@@ -50,6 +50,7 @@ pub(crate) mod fixture {
     use crate::prelude::*;
     pub(crate) fn event(worker: &str, path: &str, parents: &[&str], text: Option<&str>) -> Event {
         Event {
+            moved: None,
             version: 1,
             worker: worker.into(),
             device: format!("device-{worker}"),

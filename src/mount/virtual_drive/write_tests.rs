@@ -5,6 +5,7 @@ use crate::mount::virtual_tests::content;
 
 fn cloud(drive: &VirtualDrive, path: &str) -> String {
     let event = Event {
+        moved: None,
         version: 1,
         device: "peer".into(),
         worker: "peer".into(),

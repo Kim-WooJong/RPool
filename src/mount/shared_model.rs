@@ -33,6 +33,19 @@ pub(crate) struct PackSlice {
 /// the pool instead of misreading a whole pack as the file; packing is
 /// therefore opt-in per pool.
 pub(crate) const PACKED_EVENT_VERSION: u32 = 3;
+pub(crate) const MOVE_EVENT_VERSION: u32 = 4;
+pub(crate) const MAX_MOVE_MEMBERS: u32 = 50_000;
+
+/// Explicit cross-path edge for one member of an immutable move operation.
+/// Ordinary parents remain within their own logical path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MoveTag {
+    pub(crate) operation: String,
+    pub(crate) members: u32,
+    pub(crate) source: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+}
 
 impl Content {
     /// Byte offset of the file in its archive: 0 unless packed.
@@ -66,6 +79,9 @@ pub(crate) struct Event {
     pub parents: Vec<String>,
     /// New content; `None` records a deletion.
     pub content: Option<Content>,
+    /// Omitted for legacy events, preserving their byte encoding and ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MoveTag>,
 }
 
 /// A visible file: the event that currently provides it.
@@ -128,14 +144,40 @@ impl Event {
     pub(crate) fn validate(&self) -> Result<()> {
         let packed = self.content.as_ref().is_some_and(|c| c.pack.is_some());
         match self.version {
-            1 if !packed => {}
-            PACKED_EVENT_VERSION if packed => {}
+            1 if !packed && self.moved.is_none() => {}
+            PACKED_EVENT_VERSION if packed && self.moved.is_none() => {}
+            MOVE_EVENT_VERSION if self.moved.is_some() => {}
             _ => bail!("unsupported namespace event version"),
         }
         component(&self.worker)?;
         component(&self.device)?;
         for part in self.path.split('/') {
             component(part)?;
+        }
+        if let Some(tag) = &self.moved {
+            anyhow::ensure!(
+                hash_valid(&tag.operation)
+                    && hash_valid(&tag.source)
+                    && (1..=MAX_MOVE_MEMBERS).contains(&tag.members)
+                    && tag.from != tag.to,
+                "invalid move operation identity or size"
+            );
+            for path in [&tag.from, &tag.to] {
+                for part in path.split('/') {
+                    component(part)?;
+                }
+            }
+            if self.content.is_some() {
+                anyhow::ensure!(
+                    self.path == tag.to && !self.parents.contains(&tag.source),
+                    "invalid move arrival"
+                );
+            } else {
+                anyhow::ensure!(
+                    self.path == tag.from && self.parents.as_slice() == [tag.source.as_str()],
+                    "invalid move departure"
+                );
+            }
         }
         let mut seen = BTreeSet::new();
         for parent in &self.parents {
@@ -201,7 +243,7 @@ fn labelled_path(path: &str, worker: &str, id: &str, attempt: usize, peer: bool)
         &value[..end]
     }
     let worker = shortened(worker, 64);
-    let extension = shortened(&extension, 32);
+    let extension = shortened(&extension, 32).trim_end_matches(['.', ' ']);
     let annotation = if peer {
         format!("_{worker}+a-{id}{suffix}")
     } else {
@@ -217,10 +259,10 @@ fn labelled_path(path: &str, worker: &str, id: &str, attempt: usize, peer: bool)
     })
 }
 
-/// Version-3 projection: validates the event DAG and paths, then places
-/// each live head at its path; extra heads (or all heads when a deletion is
-/// concurrent) get conflict names.
-pub(crate) fn reduce(events: &BTreeMap<String, Event>) -> Result<BTreeMap<String, Resolved>> {
+/// Validates the immutable event graph independently of placement.
+pub(super) fn validated_heads(
+    events: &BTreeMap<String, Event>,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut heads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (id, event) in events {
         event.validate()?;
@@ -249,6 +291,13 @@ pub(crate) fn reduce(events: &BTreeMap<String, Event>) -> Result<BTreeMap<String
             heads.get_mut(&event.path).unwrap().remove(parent);
         }
     }
+    Ok(heads)
+}
+
+/// Version-3 projection: validates the graph, then places each live head.
+/// Local-only namespaces still reject invalid file/directory combinations.
+pub(crate) fn reduce(events: &BTreeMap<String, Event>) -> Result<BTreeMap<String, Resolved>> {
+    let heads = validated_heads(events)?;
     // Deleted historical paths do not reserve a filesystem slot forever.
     // Their causal records remain for recreation/conflict handling.
     let reserved: Vec<_> = heads
@@ -378,6 +427,7 @@ mod tests {
             shards: vec![],
         };
         Event {
+            moved: None,
             version: 1,
             worker: worker.into(),
             device: worker.into(),
@@ -447,6 +497,7 @@ mod pack_tests {
 
     fn event(version: u32, pack: Option<u64>, size: u64) -> Event {
         Event {
+            moved: None,
             version,
             worker: "w".into(),
             device: "d".into(),

@@ -1,10 +1,108 @@
 //! Library listing of a pool that is mounted on this PC, read from the
 //! running mount's workspace instead of the cloud: no metadata download, and
 //! files saved but not uploaded yet are listed too (as the drive shows them).
-use super::browse::{BrowseEntry, PoolBrowse};
+use super::browse::{file_versions, BrowseEntry, LocalChange, PoolBrowse};
 use crate::mount::namespace::Namespace;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountedStamp {
+    mount: String,
+    files: [(u64, Option<std::time::SystemTime>); 2],
+    pub(crate) writable_native: bool,
+    pub(crate) generation: u64,
+}
+
+impl MountedStamp {
+    pub(crate) fn is_session(&self, id: &str) -> bool {
+        self.writable_native && self.mount == id
+    }
+
+    pub(crate) fn matches(&self, entry: &crate::monitor::model::MountEntry) -> bool {
+        stamp(Path::new(&entry.workspace), &entry.id).is_ok_and(|current| self.same_files(&current))
+    }
+
+    fn same_files(&self, other: &Self) -> bool {
+        self.mount == other.mount
+            && self.files == other.files
+            && self.writable_native == other.writable_native
+    }
+}
+
+pub(crate) enum MountedRead {
+    Absent,
+    Unchanged,
+    Busy,
+    Changed(PoolBrowse, MountedStamp),
+}
+
+fn stamp(workspace: &Path, mount: &str) -> anyhow::Result<MountedStamp> {
+    let mut files = [(0, None); 2];
+    for (i, name) in ["namespace.json", "namespace.journal"].iter().enumerate() {
+        match std::fs::metadata(workspace.join(name)) {
+            Ok(metadata) => files[i] = (metadata.len(), Some(metadata.modified()?)),
+            Err(error) if i == 1 && error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(MountedStamp {
+        mount: mount.into(),
+        files,
+        generation: 0, // Only filled from the namespace that produced the listing.
+        writable_native: crate::drive_history::drop_import::ready_file(workspace, mount).is_file(),
+    })
+}
+
+/// A GUI auto-refresh never calls rclone or writes a registry/cache file.
+pub(crate) fn refresh_mounted(
+    pool: &str,
+    previous: Option<&MountedStamp>,
+) -> anyhow::Result<MountedRead> {
+    use crate::monitor::registry;
+    let dir = registry::registry_dir()?;
+    let Some(mount) = registry::list_read_only(&dir, registry::pid_alive)
+        .into_iter()
+        .find(|mount| mount.pool == pool)
+    else {
+        return Ok(MountedRead::Absent);
+    };
+    read_consistent(&mount, previous, || list_mount(&mount))
+}
+
+fn read_consistent(
+    mount: &crate::monitor::model::MountEntry,
+    previous: Option<&MountedStamp>,
+    mut read: impl FnMut() -> Option<(PoolBrowse, u64)>,
+) -> anyhow::Result<MountedRead> {
+    let workspace = Path::new(&mount.workspace);
+    for _ in 0..3 {
+        let mut before = match stamp(workspace, &mount.id) {
+            Ok(stamp) => stamp,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(MountedRead::Absent);
+            }
+            Err(error) => return Err(error),
+        };
+        if previous.is_some_and(|previous| previous.same_files(&before)) {
+            return Ok(MountedRead::Unchanged);
+        }
+        let browse = read();
+        if stamp(workspace, &mount.id).is_ok_and(|after| after == before) {
+            let (browse, generation) =
+                browse.ok_or_else(|| anyhow::anyhow!("mounted workspace listing unavailable"))?;
+            before.generation = generation;
+            return Ok(MountedRead::Changed(browse, before));
+        }
+    }
+    // An active writer is not a failed remote sync. Keep the last listing
+    // and retry at the next bounded GUI tick.
+    Ok(MountedRead::Busy)
+}
 
 /// The listing of `pool` from a running mount's workspace, or None when no
 /// mount of it runs here or its namespace cannot be read (the caller then
@@ -13,8 +111,13 @@ pub(crate) fn browse_mounted(pool: &str) -> Option<PoolBrowse> {
     let mount = crate::monitor::active_mounts()
         .into_iter()
         .find(|m| m.pool == pool)?;
-    let mut result = listing(Path::new(&mount.workspace))?;
-    result.pool = pool.into();
+    list_mount(&mount).map(|(browse, _)| browse)
+}
+
+fn list_mount(mount: &crate::monitor::model::MountEntry) -> Option<(PoolBrowse, u64)> {
+    let state = Namespace::load_existing(Path::new(&mount.workspace)).ok()?;
+    let mut result = listing_of(&state)?;
+    result.pool = mount.pool.clone();
     result.notes.insert(
         0,
         format!(
@@ -22,27 +125,37 @@ pub(crate) fn browse_mounted(pool: &str) -> Option<PoolBrowse> {
             mount.mountpoint
         ),
     );
-    Some(result)
+    Some((result, state.generation))
 }
 
-/// Read-only: `Namespace::load` only writes when no checkpoint exists, which
-/// the `namespace.json` check rules out.
+#[cfg(test)]
 fn listing(workspace: &Path) -> Option<PoolBrowse> {
-    if !workspace.join("namespace.json").is_file() {
-        return None;
+    listing_of(&Namespace::load_existing(workspace).ok()?)
+}
+
+/// Construct the listing and its generation from the same durable snapshot.
+fn listing_of(state: &Namespace) -> Option<PoolBrowse> {
+    let projection = state.full_projection().ok()?;
+    let mut versions = file_versions(&projection.files, &projection.conflicts);
+    let mut files = BTreeMap::new();
+    for (path, revision) in &*projection.files {
+        let Some(content) = &revision.event.content else {
+            continue;
+        };
+        files.insert(path.clone(), content.size);
+        if revision.event.device == state.device && !state.published.contains(&revision.event_id) {
+            versions.entry(path.clone()).or_default().pending = Some(LocalChange::Unpublished);
+        }
     }
-    let state = Namespace::load(workspace, "library").ok()?;
-    let mut files: BTreeMap<String, u64> = state
-        .resolved()
-        .ok()?
-        .into_iter()
-        .filter_map(|(path, r)| r.event.content.map(|c| (path, c.size)))
-        .collect();
-    for intent in &state.pending {
+    for (path, index) in state.display_pending(&projection.files).ok()? {
+        let version = versions.entry(path.clone()).or_default();
+        let intent = &state.pending[index];
         if intent.spool.is_some() {
-            files.insert(intent.path.clone(), intent.size);
+            files.insert(path, intent.size);
+            version.pending = Some(LocalChange::Saved);
         } else {
-            files.remove(&intent.path);
+            files.remove(&path);
+            version.pending = Some(LocalChange::Deleted);
         }
     }
     let mut all: BTreeMap<String, BrowseEntry> = BTreeMap::new();
@@ -81,6 +194,7 @@ fn listing(workspace: &Path) -> Option<PoolBrowse> {
         mode: "v6-mounted".into(),
         entries: all.into_values().collect(),
         notes: Vec::new(),
+        versions,
     })
 }
 
@@ -116,7 +230,57 @@ mod tests {
         );
         assert!(find("docs").unwrap().is_dir);
         assert!(find("empty").unwrap().is_dir);
-        assert!(listing(&root.path().join("missing")).is_none());
+        assert_eq!(
+            listed.versions["docs/new.txt"].pending,
+            Some(LocalChange::Saved)
+        );
+        let missing = root.path().join("missing");
+        assert!(listing(&missing).is_none());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn active_journal_changes_defer_local_refresh_instead_of_failing_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("namespace.json"), b"fixture").unwrap();
+        let mount = crate::monitor::model::MountEntry {
+            id: "mount".into(),
+            pool: "test".into(),
+            workspace: root.path().display().to_string(),
+            mountpoint: "unused".into(),
+            frontend: "test".into(),
+            pid: 1,
+            started_unix: 0,
+        };
+        let mut attempts = 0;
+        let result = read_consistent(&mount, None, || {
+            attempts += 1;
+            std::fs::write(root.path().join("namespace.journal"), vec![1; attempts]).unwrap();
+            Some((PoolBrowse::default(), 9))
+        })
+        .unwrap();
+        assert!(matches!(result, MountedRead::Busy));
+        assert_eq!(attempts, 3);
+        assert!(matches!(
+            read_consistent(&mount, None, || Some((PoolBrowse::default(), 9))).unwrap(),
+            MountedRead::Changed(_, stamp) if stamp.generation == 9
+        ));
+    }
+
+    #[test]
+    fn sealed_write_invalidates_mounted_stamp_using_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let drive = crate::mount::virtual_drive::fixture(root.path());
+        let before = stamp(root.path(), "live-session").unwrap();
+        drive.create_directory("added").unwrap();
+        let changed = stamp(root.path(), "live-session").unwrap();
+        assert_ne!(before, changed);
+        assert_ne!(changed, stamp(root.path(), "new-session").unwrap());
+        assert!(listing(root.path())
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.path == "added"));
     }
 
     #[test]

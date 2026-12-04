@@ -50,6 +50,16 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 #[ignore = "requires rclone; sets process environment"]
 fn directory_move_converges_after_partial_publication_and_reopen() {
+    directory_move_replication(false);
+}
+
+#[test]
+#[ignore = "requires rclone; sets process environment"]
+fn tagged_move_preserves_late_edit_across_local_encrypted_replicas() {
+    directory_move_replication(true);
+}
+
+fn directory_move_replication(grouped: bool) {
     use super::fs_core::FsError;
     use super::virtual_drive::VirtualDrive;
 
@@ -74,6 +84,12 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
     unsafe {
         std::env::set_var("RPOOL_CONFIG_DIR", &config);
         std::env::set_var("RCLONE_CONFIG", &conf);
+        // The flag lives only in this test process, for its disposable pool.
+        if grouped {
+            std::env::set_var("RPOOL_MOVE_LINEAGE_POOL", "move-test");
+        } else {
+            std::env::remove_var("RPOOL_MOVE_LINEAGE_POOL");
+        }
     }
     crate::storage::admin::domains::update(
         &["b1=a1".into(), "b2=a2".into()],
@@ -133,7 +149,31 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
         assert_eq!(bc.readdir(&from).unwrap().len(), 3);
         assert!(matches!(bc.lookup(&to), Err(FsError::NotFound)));
 
-        ac.rename(&from, &to).unwrap();
+        let late = grouped.then(|| {
+            bc.open(
+                &format!("{from}/one.txt"),
+                Access::Write {
+                    truncate: false,
+                    append: false,
+                },
+                false,
+                false,
+            )
+            .unwrap()
+        });
+        if grouped {
+            ac.mkdir(to.rsplit_once('/').unwrap().0).unwrap();
+            let generation = a.state.lock().unwrap().generation;
+            ac.explorer_move(
+                generation,
+                &from,
+                &to,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        } else {
+            ac.rename(&from, &to).unwrap();
+        }
         ac.mkdir(&empty).unwrap();
         assert!(matches!(ac.lookup(&from), Err(FsError::NotFound)));
         let (id, event) = {
@@ -143,6 +183,7 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
                 .iter()
                 .find(|(_, e)| e.path == format!("{to}/one.txt"))
                 .unwrap();
+            assert_eq!(event.moved.is_some(), grouped);
             (id.clone(), serde_json::to_vec(event).unwrap())
         };
         // Expose only the first destination event on one test replica.
@@ -152,9 +193,12 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
             .unwrap();
         b.pull().unwrap();
         assert!(bc.lookup(&format!("{from}/one.txt")).is_ok());
-        assert!(bc.lookup(&format!("{to}/one.txt")).is_ok());
+        assert_eq!(bc.lookup(&format!("{to}/one.txt")).is_ok(), !grouped);
         assert!(matches!(bc.lookup(&empty), Err(FsError::NotFound)));
-        eprintln!("{case}: two paths before all records are published");
+        if let Some(handle) = late {
+            bc.write_at(handle, 0, b"late!").unwrap();
+            bc.release(handle).unwrap();
+        }
 
         if reopen {
             drop(ac);
@@ -166,13 +210,20 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
             ac = FsCore::new(a.clone()).unwrap();
             bc = FsCore::new(b.clone()).unwrap();
             assert!(bc.lookup(&format!("{from}/one.txt")).is_ok());
-            assert!(bc.lookup(&format!("{to}/one.txt")).is_ok());
+            assert_eq!(bc.lookup(&format!("{to}/one.txt")).is_ok(), !grouped);
         }
         a.sync().unwrap();
+        if grouped {
+            b.sync().unwrap();
+            a.pull().unwrap();
+        }
         b.pull().unwrap();
         for core in [&ac, &bc] {
             assert!(matches!(core.lookup(&from), Err(FsError::NotFound)));
-            assert_eq!(core.readdir(&to).unwrap().len(), 3);
+            assert_eq!(
+                core.readdir(&to).unwrap().len(),
+                if grouped { 4 } else { 3 }
+            );
             assert!(core.readdir(&format!("{to}/empty")).unwrap().is_empty());
             assert!(core.readdir(&empty).unwrap().is_empty());
             for (name, bytes) in expected {
@@ -186,16 +237,17 @@ fn directory_move_converges_after_partial_publication_and_reopen() {
         let from_prefix = format!("{from}/");
         let to_prefix = format!("{to}/");
         for drive in [&a, &b] {
-            assert_eq!(
-                drive
-                    .view()
-                    .unwrap()
-                    .keys()
-                    .filter(|p| p.starts_with(&from_prefix) || p.starts_with(&to_prefix))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                [format!("{to}/one.txt"), format!("{to}/src/two.txt")]
-            );
+            let view = drive.view().unwrap();
+            assert!(!view.keys().any(|p| p.starts_with(&from_prefix)));
+            let normal = [format!("{to}/one.txt"), format!("{to}/src/two.txt")];
+            let extra: Vec<_> = view
+                .iter()
+                .filter(|(path, _)| path.starts_with(&to_prefix) && !normal.contains(path))
+                .collect();
+            assert_eq!(extra.len(), usize::from(grouped));
+            if let Some((_, branch)) = extra.first() {
+                assert_eq!(drive.read(branch, 0, 64).unwrap(), b"late!");
+            }
         }
         eprintln!("{case}: old tree gone, exact file bytes and both empty directories present");
     }

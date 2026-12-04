@@ -112,8 +112,10 @@ pub(crate) struct Attr {
     pub(crate) tag: String,
 }
 
-/// Frontend-independent filesystem core of a mounted virtual drive. FUSE and WinFsp
-/// frontends call it for every operation; it owns handles, unsealed generations and ids.
+type MoveObserver = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
+type MoveBusy = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Native filesystem core: tracks handles, unsealed generations and identities.
 pub(crate) struct FsCore {
     /// Drive that stores revisions and pending writes.
     pub(super) drive: Arc<VirtualDrive>,
@@ -136,6 +138,9 @@ pub(crate) struct FsCore {
     /// Serializes changed read observations: each one's ancestry save and
     /// `observed` update finish before the next starts (see `remember`).
     pub(super) observing: Mutex<()>,
+    path_moves: Mutex<Option<MoveObserver>>,
+    native_opens_busy: Mutex<Option<MoveBusy>>,
+    native_identity: Mutex<()>,
 }
 
 /// Locks `mutex`, mapping poisoning to an I/O error.
@@ -163,8 +168,59 @@ impl FsCore {
             peer,
             observed: Mutex::new(BTreeMap::new()),
             observing: Mutex::new(()),
+            path_moves: Mutex::new(None),
+            native_opens_busy: Mutex::new(None),
+            native_identity: Mutex::new(()),
         })
     }
+    /// Installed by the native frontend before requests are served. The
+    /// observer owns only its path table, not the core or any namespace lock.
+    pub(crate) fn observe_path_moves(
+        &self,
+        observer: impl Fn(&str, &str, bool) + Send + Sync + 'static,
+    ) {
+        *self.path_moves.lock().unwrap() = Some(Box::new(observer));
+    }
+
+    /// Acquired before any namespace guard by WinFsp operations that use or
+    /// register path-based contexts, and by asynchronous Explorer moves.
+    pub(crate) fn native_identity_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.native_identity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(all(windows, feature = "winfsp"))]
+    pub(crate) fn observe_native_opens(
+        &self,
+        busy: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) {
+        *self.native_opens_busy.lock().unwrap() = Some(Box::new(busy));
+    }
+
+    pub(super) fn native_move_busy(&self, from: &str, to: &str) -> bool {
+        self.native_opens_busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|busy| busy(from, to))
+    }
+
+    /// The caller holds the exclusive namespace lock, after a durable move.
+    pub(super) fn finish_path_move(&self, from: &str, to: &str, directory: bool, external: bool) {
+        let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
+        if directory {
+            ids.rename_directory(from, to);
+        } else {
+            ids.rename(from, to);
+        }
+        drop(ids);
+        let observer = self.path_moves.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(observer) = &*observer {
+            observer(from, to, external);
+        }
+    }
+
     /// Records the revision a handle of `file` read; cloud reads persist it
     /// as the path's base so later edits descend from it.
     pub(super) fn remember(&self, file: FileId, revision: &Revision) -> FsResult<()> {
@@ -195,7 +251,10 @@ impl FsCore {
         // Persist before publishing: a failed ancestry save must be retried
         // by the next read of this revision, not hidden by `observed`.
         if let Revision::Cloud { id, .. } = revision {
-            let path = lock(&self.ids)?.path(file);
+            let path = {
+                let ids = lock(&self.ids)?;
+                ids.path(file).filter(|path| ids.get(path) == Some(file))
+            };
             if let Some(path) = path {
                 self.drive.observe_read(&path, id)?;
             }
@@ -208,12 +267,21 @@ impl FsCore {
     /// Ancestry for an edit that does not keep existing bytes (truncate,
     /// create, delete): the last revision read, else what this workspace last
     /// did at the path (see `VirtualDrive::unread_ancestry`).
+    #[cfg(test)]
     pub(super) fn read_ancestry(&self, file: FileId, path: &str) -> FsResult<Ancestry> {
+        self.ancestry_for(file, path, self.visible(path)?.as_ref())
+    }
+
+    pub(super) fn ancestry_for(
+        &self,
+        file: FileId,
+        path: &str,
+        visible: Option<&Revision>,
+    ) -> FsResult<Ancestry> {
         if let Some(read) = lock(&self.observed)?.get(&file) {
             return Ok(read.clone());
         }
-        let exists = self.visible(path)?.is_some();
-        Ok(self.drive.unread_ancestry(path, exists)?)
+        Ok(self.drive.unread_ancestry(path, visible)?)
     }
     /// Namespace lock in shared mode (data operations).
     pub(super) fn shared(&self) -> FsResult<std::sync::RwLockReadGuard<'_, ()>> {
@@ -242,7 +310,7 @@ impl FsCore {
     pub(super) fn unsealed_size(&self, file: FileId) -> FsResult<Option<(u64, String)>> {
         let slot = lock(&self.slots)?.get(&file).cloned();
         let Some(slot) = slot else { return Ok(None) };
-        slot.summary()
+        Ok(slot.summary()?.map(|(size, id, _)| (size, id)))
     }
 
     /// Opens `path` with `access`. `create` allows creating a missing file for writing,
@@ -257,9 +325,28 @@ impl FsCore {
     ) -> FsResult<HandleId> {
         checked(path)?;
         let _namespace = self.shared()?;
+        let view = self.peer.then(|| self.drive.visible()).transpose()?;
         let visible = self.visible(path)?;
-        let file = lock(&self.ids)?.id(path);
-        let unsealed = self.unsealed_size(file)?.is_some();
+        let known = lock(&self.ids)?.get(path);
+        let (unsealed, split) = if let Some(view) = &view {
+            if view.file(path).map(|(id, _)| id) != visible.as_ref().map(Revision::id) {
+                return Err(FsError::Stale);
+            }
+            let unsealed = self.unsealed_in(view)?.contains_key(path);
+            (
+                unsealed,
+                !unsealed && self.reused_path(path, visible.as_ref())?,
+            )
+        } else {
+            (
+                known
+                    .map(|id| self.unsealed_size(id))
+                    .transpose()?
+                    .flatten()
+                    .is_some(),
+                false,
+            )
+        };
         let exists = visible.is_some() || unsealed;
         if !exists && self.lookup(path).is_ok_and(|attr| attr.directory) {
             return Err(FsError::IsDir);
@@ -270,6 +357,11 @@ impl FsCore {
         if !exists && !(create && access != Access::Read) {
             return Err(FsError::NotFound);
         }
+        let file = if split {
+            lock(&self.ids)?.fork(path)
+        } else {
+            lock(&self.ids)?.id(path)
+        };
         if let Some(revision) = &visible {
             if self.peer {
                 // Retention protection only; ancestry comes from actual reads.
@@ -297,7 +389,11 @@ impl FsCore {
                 Some(g) => g.truncate(&self.drive, 0)?,
                 None => {
                     let ancestry = if self.peer {
-                        Some(self.read_ancestry(file, path)?)
+                        let ancestry = match (split, &visible) {
+                            (true, Some(revision)) => Ancestry::of(revision),
+                            _ => self.ancestry_for(file, path, visible.as_ref())?,
+                        };
+                        Some(ancestry)
                     } else {
                         None
                     };
@@ -323,6 +419,36 @@ impl FsCore {
             append,
             view,
         }))
+    }
+
+    /// A same-file peer successor may share the attached base, a reused
+    /// display path carrying unrelated bytes may not.
+    pub(super) fn reused_path(&self, path: &str, current: Option<&Revision>) -> FsResult<bool> {
+        if !self.peer {
+            return Ok(false);
+        }
+        let Some(file) = lock(&self.ids)?.get(path) else {
+            return Ok(false);
+        };
+        if self.unsealed_size(file)?.is_some() && !self.unsealed()?.contains_key(path) {
+            return Ok(true);
+        }
+        let base = lock(&self.handles)?
+            .attached_base(file)
+            .flatten()
+            .map(|rev| Ancestry::of(&rev));
+        let mut prior = base.or(lock(&self.observed)?.get(&file).cloned());
+        if prior.is_none() {
+            prior = lock(&self.handles)?
+                .snapshot_base(file)
+                .as_ref()
+                .map(Ancestry::of);
+        }
+        Ok(match (prior, current) {
+            (Some(prior), Some(current)) => !self.drive.continues_open_ancestry(current, &prior)?,
+            (Some(_), None) => true,
+            _ => false,
+        })
     }
 
     /// Reads `count` bytes at `offset` as the handle sees the file: its snapshot, the shared
@@ -475,7 +601,22 @@ impl FsCore {
                 let ancestry = base.as_ref().map(Ancestry::of).unwrap_or(Ancestry::Default);
                 (base, Some(ancestry))
             } else {
-                (self.visible(&path)?, Some(self.read_ancestry(file, &path)?))
+                let current = self.visible(&path)?;
+                if let Some(base) = &base {
+                    let same = match &current {
+                        Some(current) => self.drive.continues_open_revision(current, base)?,
+                        None => false,
+                    };
+                    if !same {
+                        return Ok(Plan {
+                            path,
+                            ancestry: Some(Ancestry::of(base)),
+                            base: Some(base.clone()),
+                        });
+                    }
+                }
+                let ancestry = self.ancestry_for(file, &path, current.as_ref())?;
+                (current, Some(ancestry))
             }
         } else {
             (self.visible(&path)?, None)
@@ -545,6 +686,8 @@ impl FsCore {
             if slots.get(&released.file).is_some_and(|slot| slot.idle()) {
                 slots.remove(&released.file);
             }
+            drop(slots);
+            lock(&self.ids)?.forget_detached(released.file);
         }
         result
     }

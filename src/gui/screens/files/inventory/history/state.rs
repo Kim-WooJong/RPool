@@ -24,6 +24,8 @@ pub(crate) struct PoolHistory {
     pub(crate) retention_draft: Option<Retention>,
     /// Result of the last change: `(success, text)`.
     pub(crate) notice: Option<(bool, String)>,
+    /// Path of a published revision copied to a chosen local folder.
+    pub(crate) exported_path: Option<std::path::PathBuf>,
     /// Result of the last retention change (shown on the Pools card).
     pub(crate) retention_notice: Option<(bool, String)>,
     /// Last `drive cleanup` preview ("Check now").
@@ -58,6 +60,20 @@ pub(crate) struct VersionsPanel {
     pub(crate) fetch: Fetch<Vec<VersionEntry>>,
     /// Id of the version picked in the list, if any.
     pub(crate) selected: Option<String>,
+    /// Observable changes to this path since the panel was opened.
+    pub(crate) observation: u64,
+    /// Observation at which the current history query started.
+    pub(crate) requested: u64,
+}
+
+impl VersionsPanel {
+    pub(crate) fn observe_change(&mut self) {
+        self.observation = self.observation.wrapping_add(1);
+    }
+
+    pub(crate) fn outdated(&self) -> bool {
+        self.observation != self.requested
+    }
 }
 
 /// The "Roll back…" dialog.
@@ -178,8 +194,12 @@ pub(crate) struct HistoryForm {
     pub(crate) dialog: Option<TrashDialog>,
     /// `(pool, change)` running in the task runner.
     pub(crate) running: Option<(String, Change)>,
+    pub(crate) export: Option<super::export::Running>,
+    pub(crate) batch: super::batch_export::Batch,
+    #[cfg(windows)]
+    pub(crate) windows_drag: super::windows_drag::WindowsDrag,
     /// The drive listing should be read again (after a change).
-    pub(crate) refresh_drive: bool,
+    pub(crate) refresh_drive: std::collections::BTreeSet<String>,
     /// Scroll the Pools page to the "Trash & versions" card next frame.
     pub(crate) reveal_retention: bool,
 }
@@ -198,6 +218,7 @@ impl HistoryForm {
     /// Forgets removed pools and closes panels of another pool.
     pub(crate) fn sync(&mut self, pools: &[String], current: &str) {
         self.pools.retain(|pool, _| pools.contains(pool));
+        self.refresh_drive.retain(|pool| pools.contains(pool));
         if self.versions.as_ref().is_some_and(|v| v.pool != current) {
             self.versions = None;
         }
@@ -251,7 +272,7 @@ impl HistoryForm {
         if let Some(panel) = self.versions.as_mut().filter(|v| v.pool == pool) {
             panel.fetch.stale = true;
         }
-        self.refresh_drive = true;
+        self.refresh_drive.insert(pool.into());
     }
 }
 
@@ -275,7 +296,7 @@ mod tests {
         form.invalidate("a");
         assert!(form.pool("a").trash.needs_load());
         assert!(form.versions.as_ref().unwrap().fetch.needs_load());
-        assert!(form.refresh_drive);
+        assert!(form.refresh_drive.contains("a"));
         form.sync(&["a".to_string()], "a");
         assert!(form.get("b").is_none() && form.versions.is_some());
         form.sync(&["a".to_string()], "c");

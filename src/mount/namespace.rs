@@ -8,9 +8,11 @@ use super::shared_model::{self, Content, Event, Resolved};
 use crate::prelude::*;
 pub(crate) use shared::Shared;
 
+mod copy_target;
 mod journal;
 mod shared;
 mod validation;
+pub(crate) use copy_target::FolderEvidence;
 
 /// A local write or deletion recorded in the namespace but not yet
 /// committed as an event. Created by `VirtualDrive` writes/deletes, persisted
@@ -84,6 +86,8 @@ pub(crate) struct Namespace {
     /// Cached validation results keyed by the collections they checked.
     #[serde(skip)]
     checks: validation::CheckCache,
+    #[serde(skip)]
+    checkpoint_write_fenced: bool,
 }
 
 /// The persisted state a save extends: the checkpoint, the journal's valid
@@ -131,6 +135,7 @@ pub(crate) struct FullProjection {
     pub files: Projected,
     /// Structured v6 conflicts; empty for the local-only v3 fixture.
     pub conflicts: Vec<super::peer_projection::Conflict>,
+    carried: BTreeSet<String>,
 }
 
 impl Clone for ProjectionCache {
@@ -249,6 +254,7 @@ pub(crate) fn valid_path(path: &str) -> Result<()> {
     }
     // Reuse portable event validation without creating any remote object.
     Event {
+        moved: None,
         version: 1,
         worker: "validator".into(),
         device: "validator".into(),
@@ -354,20 +360,25 @@ impl Namespace {
     }
 
     pub(crate) fn visible_file_paths(&self) -> Result<BTreeSet<String>> {
-        let mut files: BTreeSet<String> = self
-            .resolved_shared()?
+        let resolved = self.resolved_shared()?;
+        let mut files: BTreeSet<String> = resolved
             .iter()
             .filter(|(_, r)| r.event.content.is_some())
             .map(|(path, _)| path.clone())
             .collect();
-        for intent in &self.pending {
-            if intent.spool.is_some() {
-                files.insert(intent.path.clone());
+        for (path, index) in self.display_pending(&resolved)? {
+            if self.pending[index].spool.is_some() {
+                files.insert(path);
             } else {
-                files.remove(&intent.path);
+                files.remove(&path);
             }
         }
         Ok(files)
+    }
+
+    /// Display path to the exact pending write or deletion index.
+    pub(crate) fn display_pending(&self, resolved: &Projected) -> Result<BTreeMap<String, usize>> {
+        super::path_projection::pending(self, resolved)
     }
 
     pub(crate) fn refresh_directories(&mut self) -> Result<()> {
@@ -406,6 +417,7 @@ impl Namespace {
             durable: None,
             projection: ProjectionCache::default(),
             checks: Default::default(),
+            checkpoint_write_fenced: false,
         })
     }
     /// Checks the invariants `load` and `save` rely on: version, paths, event
@@ -462,7 +474,7 @@ impl Namespace {
                 Ok(())
             },
         )?;
-        let mut ids = BTreeSet::new();
+        let mut ids = BTreeMap::new();
         for intent in &self.pending {
             valid_path(&intent.path)?;
             valid_path(&intent.event_path)?;
@@ -475,11 +487,21 @@ impl Namespace {
                 bail!("invalid intent identity");
             }
             if let Some(previous) = &intent.depends_on {
-                if !ids.contains(previous) && !self.committed_intents.contains_key(previous) {
-                    bail!("missing or forward intent dependency");
-                }
+                let target = ids.get(previous).copied().or_else(|| {
+                    self.committed_intents
+                        .get(previous)
+                        .and_then(|id| self.events.get(id))
+                        .map(|event| event.path.as_str())
+                });
+                anyhow::ensure!(
+                    target == Some(intent.event_path.as_str()),
+                    "missing, forward, or cross-path intent dependency"
+                );
             }
-            if !ids.insert(intent.id.clone()) {
+            if ids
+                .insert(intent.id.clone(), intent.event_path.as_str())
+                .is_some()
+            {
                 bail!("duplicate pending intent");
             }
             if let Some(spool) = &intent.spool {
@@ -496,6 +518,18 @@ impl Namespace {
                     bail!("missing or cross-path intent ancestry");
                 }
             }
+        }
+        if self.version == 6 && !self.pending.is_empty() {
+            let displayed = self.display_pending(&resolved)?;
+            let mut live: BTreeSet<&str> = validation::committed_files(&resolved).collect();
+            for (path, index) in &displayed {
+                if self.pending[*index].spool.is_some() {
+                    live.insert(path);
+                } else {
+                    live.remove(path.as_str());
+                }
+            }
+            return validation::check_paths(&live, &self.directories);
         }
         let added: BTreeSet<&str> = self
             .pending
@@ -546,6 +580,12 @@ impl Namespace {
         }
         bail!("no valid namespace checkpoint ({error:#}); preserve spool and cache")
     }
+    /// Reads only the primary checkpoint and its journal; never initializes a
+    /// missing workspace or rolls back to a previous namespace.
+    pub(crate) fn load_existing(dir: &Path) -> Result<Self> {
+        Self::load_generation(dir, "namespace.json", journal::JOURNAL)
+    }
+
     /// A verified checkpoint plus the valid records of its journal.
     fn load_generation(dir: &Path, checkpoint: &str, journal_file: &str) -> Result<Self> {
         let bytes = fs::read(dir.join(checkpoint))?;
@@ -591,6 +631,10 @@ impl Namespace {
     /// state, as before the journal), the journal outgrew the checkpoint, or
     /// another writer changed the files since.
     pub(crate) fn save(&mut self, dir: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !self.checkpoint_write_fenced,
+            "namespace is write-fenced after an uncertain folder switch; stop and reopen the mount"
+        );
         if self.folders_version != 0 {
             self.refresh_directories()?;
         }
@@ -607,6 +651,10 @@ impl Namespace {
         }
         self.checkpoint(dir)
     }
+    pub(crate) fn fence_checkpoint_writes(&mut self) {
+        self.checkpoint_write_fenced = true;
+    }
+
     /// Advance the previous recovery generation before reclaiming local bytes.
     /// If memory was dirty, persist it first, then rotate with a no-op save.
     pub(super) fn checkpoint_for_spool_reclaim(&mut self, dir: &Path) -> Result<()> {
@@ -731,11 +779,13 @@ impl Namespace {
             FullProjection {
                 files: Arc::new(full.files),
                 conflicts: full.conflicts,
+                carried: full.carried,
             }
         } else {
             FullProjection {
                 files: Arc::new(shared_model::reduce(&self.events)?),
                 conflicts: Vec::new(),
+                carried: BTreeSet::new(),
             }
         };
         let projected = Arc::new(projected);
@@ -773,11 +823,13 @@ impl Namespace {
             .iter()
             .filter_map(|(path, r)| r.event.content.as_ref().map(|c| (path.as_str(), c.size)))
             .collect();
-        for intent in &self.pending {
+        let displayed = self.display_pending(&resolved)?;
+        for (path, index) in &displayed {
+            let intent = &self.pending[*index];
             if intent.spool.is_some() {
-                sizes.insert(&intent.path, intent.size);
+                sizes.insert(path, intent.size);
             } else {
-                sizes.remove(intent.path.as_str());
+                sizes.remove(path.as_str());
             }
         }
         sizes.values().try_fold(0u64, |sum, size| {
@@ -827,7 +879,11 @@ impl Namespace {
             }
             next.insert(id, event);
         }
-        shared_model::reduce(&next)?;
+        if self.version == 6 {
+            shared_model::validated_heads(&next)?;
+        } else {
+            shared_model::reduce(&next)?;
+        }
         if !Shared::ptr_eq(&self.events, &next) {
             self.projection = ProjectionCache::default();
         }
@@ -845,19 +901,24 @@ impl Namespace {
         let base = if let Some(r) = self.resolved_shared()?.get(path) {
             vec![r.event_id.clone()]
         } else {
-            let referenced: BTreeSet<_> = self
-                .events
-                .values()
-                .flat_map(|e| e.parents.iter())
-                .collect();
-            self.events
-                .iter()
-                .filter(|(id, e)| e.path == path && !referenced.contains(id))
-                .map(|(id, _)| id.clone())
-                .collect()
+            self.heads_at(path)?
         };
         self.bases.insert(path.into(), base.clone());
         Ok(base)
+    }
+    /// Latest causal ends at this path, including tombstones. Unlike a read
+    /// baseline this is suitable for a fresh create after a deletion.
+    pub(crate) fn heads_at(&self, path: &str) -> Result<Vec<String>> {
+        let events = super::move_lineage::effective(&self.events)?;
+        let projection = self.full_projection()?;
+        let referenced: BTreeSet<_> = events.values().flat_map(|e| e.parents.iter()).collect();
+        Ok(events
+            .iter()
+            .filter(|(id, e)| {
+                e.path == path && !referenced.contains(id) && !projection.carried.contains(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect())
     }
     /// Optimization baseline only: use the edit's captured ancestry, never the
     /// latest projected head (which may be a concurrent writer's revision).
@@ -906,22 +967,42 @@ impl Namespace {
         }
         Ok(None)
     }
-    /// Commits the leading pending deletions of `path` now: they upload
-    /// nothing, so they need not wait for sync. Stops at the first pending
-    /// write (it needs its upload) or unmet dependency.
-    pub(crate) fn settle_deletions(&mut self, path: &str) -> Result<()> {
-        while let Some(next) = self.pending.iter().find(|i| i.path == path).cloned() {
-            let waiting = next
-                .depends_on
-                .as_ref()
-                .is_some_and(|dep| !self.committed_intents.contains_key(dep));
-            if next.spool.is_some() || waiting {
+    /// Only the exact pending-deletion chain selected at the destination
+    /// may be settled inline. An earlier pending write still needs its upload.
+    pub(crate) fn move_deletions(&self, target: &Intent) -> Result<Option<Vec<Intent>>> {
+        let mut chain = Vec::new();
+        let mut dependency = target.depends_on.as_deref();
+        let mut end = self.pending.len();
+        while let Some(id) = dependency {
+            if self.committed_intents.contains_key(id) {
                 break;
             }
-            self.commit(&next, None)?;
+            let (index, previous) = self.pending[..end]
+                .iter()
+                .enumerate()
+                .rfind(|(_, intent)| intent.id == id)
+                .context("move destination dependency is no longer known")?;
+            if previous.spool.is_some() {
+                return Ok(None);
+            }
+            chain.push(previous.clone());
+            dependency = previous.depends_on.as_deref();
+            end = index;
         }
-        Ok(())
+        chain.reverse();
+        Ok(Some(chain))
     }
+
+    pub(crate) fn settle_move_destination(&mut self, target: &Intent) -> Result<bool> {
+        let Some(chain) = self.move_deletions(target)? else {
+            return Ok(false);
+        };
+        for deletion in chain {
+            self.commit(&deletion, None)?;
+        }
+        Ok(true)
+    }
+
     /// Starts a private cache branch before a production event-map insertion.
     /// Old snapshots retain their old cell, so even a late report or failed
     /// candidate save cannot evict the live namespace's cached projection.
@@ -962,8 +1043,22 @@ impl Namespace {
     /// deletion), removes it from `pending`, records the receipt and returns the
     /// event id. Called by sync after upload and by `settle_deletions`.
     pub(crate) fn commit(&mut self, intent: &Intent, content: Option<Content>) -> Result<String> {
+        self.commit_tagged(intent, content, None)
+    }
+
+    pub(in crate::mount) fn commit_tagged(
+        &mut self,
+        intent: &Intent,
+        content: Option<Content>,
+        moved: Option<shared_model::MoveTag>,
+    ) -> Result<String> {
         let event = Event {
-            version: content.as_ref().map_or(1, Content::event_version),
+            version: if moved.is_some() {
+                shared_model::MOVE_EVENT_VERSION
+            } else {
+                content.as_ref().map_or(1, Content::event_version)
+            },
+            moved,
             worker: self.worker.clone(),
             device: self.device.clone(),
             path: intent.event_path.clone(),
