@@ -250,14 +250,22 @@ impl VirtualDrive {
                 return Ok(skipped("already in the drive"));
             }
         }
-        // An empty base only records that the path was new when first written.
-        let has_base = self
-            .state
-            .lock()
-            .unwrap()
-            .bases
-            .get(&entry.rel)
-            .is_some_and(|b| !b.is_empty());
+        let (version, has_base) = {
+            let state = self.state.lock().unwrap();
+            let saved = state.bases.get(&entry.rel);
+            // On a peer drive a persisted display name may now show a
+            // different file. Only a compatible live read base is evidence.
+            let has_base = if state.version == 6 {
+                saved.zip(head).is_some_and(|(ids, head)| {
+                    matches!(ids.as_slice(), [id] if state.events.get(id).is_some_and(|event| event.content.is_some()))
+                        && Self::revision_continues_in(&state, head,
+                            &super::native_ancestry::Ancestry::Parents(ids.clone()))
+                })
+            } else {
+                saved.is_some_and(|ids| !ids.is_empty())
+            };
+            (state.version, has_base)
+        };
         // A WebDAV write descends from the revision last read (`bases`),
         // else from what is visible. Without a base, a peer may have written
         // the path meanwhile, so only a single-writer drive, or a path whose
@@ -280,7 +288,15 @@ impl VirtualDrive {
             }
             (target, None)
         };
-        let intent = match self.begin_observed(&target, visible.as_ref()) {
+        let begin = if version == 6 {
+            // An in-place recovery of our own pending version must link its
+            // exact intent, not become an unrelated sibling at another alias.
+            self.unread_ancestry(&target, visible.as_ref())
+                .and_then(|ancestry| self.begin_based(&target, visible.as_ref(), &ancestry))
+        } else {
+            self.begin_observed(&target, visible.as_ref())
+        };
+        let intent = match begin {
             Ok(intent) => intent,
             Err(e) => {
                 return Ok(Outcome::Kept {

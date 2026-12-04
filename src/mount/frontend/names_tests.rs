@@ -91,10 +91,28 @@ fn names_resolve_onto_existing_entries_ignoring_case() {
         assert_eq!(resolve(&core, &index, "TWIN"), "twin");
         assert_eq!(resolve(&core, &index, "/Docs//sub/"), "Docs/sub");
         assert_eq!(resolve(&core, &index, ""), "");
-        // The drive itself refuses names that differ only in case.
         let twin = core.open("Twin", TRUNC, true, false).unwrap();
         core.write_at(twin, 0, b"y").unwrap();
-        assert!(core.release(twin).is_err());
+        if peer {
+            // Pool-sync preserves both spellings as distinct, portable slots.
+            core.release(twin).unwrap();
+            let alias = core
+                .readdir("")
+                .unwrap()
+                .into_iter()
+                .find(|(name, attr)| name != "twin" && !attr.directory)
+                .expect("preserved case collision")
+                .0;
+            assert_ne!(alias.to_lowercase(), "twin");
+            for (path, bytes) in [("twin", b"x"), (alias.as_str(), b"y")] {
+                let file = core.open(path, Access::Read, false, false).unwrap();
+                assert_eq!(core.read_at(file, 0, 2).unwrap(), bytes);
+                core.release(file).unwrap();
+            }
+        } else {
+            // Legacy local workspace still rejects case-only duplicates.
+            assert!(core.release(twin).is_err());
+        }
         assert_eq!(find(&core, &index, "", "TWIN").as_deref(), Some("twin"));
         assert_eq!(
             split(&core, &index, "docs/NEW.txt"),

@@ -179,6 +179,7 @@ fn pool_sync_without_a_base_becomes_a_recovered_copy() {
     put(&drive, "doc.txt", b"synced version\n");
     commit(&drive, "doc.txt");
     put(&drive, "mine.txt", b"own unsynced edit\n");
+    let previous = drive.view().unwrap()["mine.txt"].id().to_owned();
     // Neither path was opened for reading in the WebDAV session.
     drive.state.lock().unwrap().bases.clear();
     dirty(root.path(), "doc.txt", b"my unsaved edit\n");
@@ -203,6 +204,29 @@ fn pool_sync_without_a_base_becomes_a_recovered_copy() {
     );
     assert_eq!(contents(&drive, to), b"my unsaved edit\n");
     assert_eq!(contents(&drive, "mine.txt"), b"second unsaved edit\n");
+    let new_id = drive.view().unwrap()["mine.txt"].id().to_owned();
+    let state = drive.state.lock().unwrap();
+    assert_eq!(
+        state
+            .pending
+            .iter()
+            .find(|i| i.id == new_id)
+            .unwrap()
+            .depends_on
+            .as_deref(),
+        Some(previous.as_str())
+    );
+    drop(state);
+    commit(&drive, "mine.txt");
+    commit(&drive, "mine.txt");
+    let state = drive.state.lock().unwrap();
+    let current = &state.committed_intents[&new_id];
+    assert_eq!(
+        state.events[current].parents,
+        [state.committed_intents[&previous].clone()]
+    );
+    assert_eq!(state.projected().unwrap()["mine.txt"].event_id, *current);
+    assert!(state.full_projection().unwrap().conflicts.is_empty());
 }
 
 #[test]
@@ -226,6 +250,52 @@ fn pool_sync_with_a_read_base_imports_in_place() {
         [head.id().to_string()],
         "descends from the read"
     );
+}
+
+#[test]
+fn pool_sync_recovers_reused_alias_with_stale_base_as_a_separate_copy() {
+    use crate::mount::shared_model::Event;
+    use crate::mount::virtual_tests::content;
+    let root = tempfile::tempdir().unwrap();
+    let mut drive = fixture(root.path());
+    drive.pool_sync_roots = vec!["crypt:pool".into()];
+    drive.state.lock().unwrap().version = 6;
+    let insert = |path: &str, bytes: &[u8]| {
+        let event = Event {
+            moved: None,
+            version: 1,
+            device: "peer".into(),
+            worker: "peer".into(),
+            path: path.into(),
+            parents: Vec::new(),
+            content: Some(content(bytes)),
+        };
+        let id = event.id().unwrap();
+        drive.state.lock().unwrap().events.insert(id.clone(), event);
+        id
+    };
+    let old = insert("doc.txt", b"old file");
+    insert("Doc.txt", b"case competitor");
+    let alias = drive
+        .view()
+        .unwrap()
+        .into_iter()
+        .find(|(path, revision)| path != "doc.txt" && revision.id() == old)
+        .unwrap()
+        .0;
+    drive.observe_read(&alias, &old).unwrap();
+    let current = insert(&alias, b"unrelated new file");
+    dirty(root.path(), &alias, b"bytes left in cache");
+    let reports = drive.recover_previous_cache(false).unwrap();
+    assert!(reports[0].imported.is_empty());
+    let [(source, target)] = reports[0].copied.as_slice() else {
+        panic!("one recovered copy expected");
+    };
+    assert_eq!(source, &alias);
+    assert_eq!(contents(&drive, target), b"bytes left in cache");
+    let view = drive.view().unwrap();
+    assert_eq!(view[&alias].id(), current);
+    assert!(view.values().any(|rev| rev.id() == old));
 }
 
 #[test]

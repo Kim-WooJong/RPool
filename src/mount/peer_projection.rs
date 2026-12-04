@@ -498,12 +498,23 @@ mod regression_tests {
         std::fs::write(drive.spool_path(&first), b"first").unwrap();
         drive.seal(first).unwrap();
         let obsolete = drive.view().unwrap()["file"].clone();
-        let second = drive.begin("file").unwrap();
+        // An actual successor replaces the visible slot. A blind write
+        // would instead preserve both intents, which is not this race.
+        let second = drive
+            .begin_based(
+                "file",
+                Some(&obsolete),
+                &crate::mount::native_ancestry::Ancestry::of(&obsolete),
+            )
+            .unwrap();
+        let latest_id = second.id.clone();
         std::fs::write(drive.spool_path(&second), b"second").unwrap();
         drive.seal(second).unwrap();
-        assert!(drive.pin_read("file", &obsolete).is_err());
         let current = drive.view().unwrap()["file"].clone();
+        assert_eq!(current.id(), latest_id);
+        assert!(drive.pin_read("file", &obsolete).is_err());
         drive.delete("file").unwrap();
+        assert!(!drive.view().unwrap().contains_key("file"));
         assert!(drive.pin_read("file", &current).is_err());
     }
     #[test]
