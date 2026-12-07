@@ -804,6 +804,13 @@ fn process_entry(
             _ => "reencode",
         }
     );
+    if entry.action == Action::RelocateMinimal
+        && crate::backup::is_backup_archive_name(&entry.original_name)
+    {
+        let reason = format!("{label}: PC folder backup archives require ordinary migration");
+        effects.say(&reason);
+        return Ok(Outcome::Unknown(reason));
+    }
     match state.get(&entry.archive_id) {
         Some(Progress::Switched(_)) => {
             effects.say(&format!("{label} already switched"));
@@ -1070,6 +1077,11 @@ impl Effects for LiveEffects<'_> {
     }
     fn build(&self, entry: &Entry, new_archive_id: &str) -> Result<Replacement> {
         let manifest = self.load_source(entry)?;
+        if entry.action == Action::RelocateMinimal
+            && crate::backup::is_backup_archive_name(&manifest.original_name)
+        {
+            bail!("PC folder backup archives require ordinary migration (without --minimal-transfer)");
+        }
         let prepared=super::exact::prepare(self.rclone,entry,&manifest,&self.plan.target)?;
         let entry=&prepared;
         if crate::manifest::manifest_fingerprint(&manifest)? != entry.fingerprint {

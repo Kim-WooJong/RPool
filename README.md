@@ -1,6 +1,6 @@
-# rpool v2.25.0-rc.2
+# rpool v2.25.0-rc.3
 
-**Test prerelease; v2.24.1 remains the stable release.** This candidate adds explicit canonical version selection for a shared-drive file conflict to the Explorer and CLI. It includes the File Explorer, no-overwrite moves, copies, and checkpoints from rc.1. Use a disposable test pool and the same candidate on all participating PCs. Save important conflict copies before resolving; unselected files are still subject to retention. See the [prerelease notes](CHANGELOG.md#2250-rc2--2026-12-07) and [mount guide](docs/MOUNT.md#conflicts).
+**Test prerelease; v2.24.1 remains the stable release.** This candidate adds manual incremental backups from a local PC folder into an encrypted RPool pool. Use a disposable pool; use the same RC on PCs sharing a test drive. The candidate includes rc.2's canonical conflict selection and the earlier File Explorer changes. See the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.0-rc.3) and [mount guide](docs/MOUNT.md#conflicts).
 
 Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
 
@@ -87,6 +87,10 @@ rpool get large.iso.rpool.json restored.iso   # restore it
 rpool mount --pool archive --workspace ~/rpool/ws --mountpoint ~/rpool/mnt   # online drive
 rpool                                          # GUI
 ```
+
+## Incremental PC folder backup
+
+Run `rpool backup --pool POOL --name NAME create ABSOLUTE_SOURCE`, then use `list` and `restore SNAPSHOT_ID --to ABSOLUTE_NEW_FOLDER` with the same pool and name. Unchanged file contents are reused; earlier snapshots retain deleted files independently of the shared drive's retention. Recovery needs the pool configuration and crypt keys. This is a manual CLI feature; nothing runs at install time. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0-rc.3/docs/PC_FOLDER_BACKUP.md).
 
 ## Online drive
 

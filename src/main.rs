@@ -47,6 +47,8 @@ macro_rules! eprint {
 
 /// Command-line parsing and dispatch to the subcommands.
 mod application;
+/// Versioned file-level backups of local folders into an encrypted archive pool.
+mod backup;
 /// clap definitions of all subcommands and options.
 mod cli;
 /// Implementations of the CLI subcommands (`put`, `get`, `verify`, …).

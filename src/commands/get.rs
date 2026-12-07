@@ -45,15 +45,25 @@ pub(crate) fn get_with_storage(
     workers: usize,
     retries: u32,
 ) -> Result<()> {
-    ensure_positive(workers, "workers")?;
     let manifest = load_manifest_with_storage(reader, manifest_src)?;
-    validate_manifest(&manifest)?;
+    get_manifest_with_storage(reader, &manifest, output, workers, retries)
+}
 
+/// Restore a manifest the caller has already loaded and scoped to its own pool.
+pub(crate) fn get_manifest_with_storage(
+    reader: &StorageReader,
+    manifest: &Manifest,
+    output: &Path,
+    workers: usize,
+    retries: u32,
+) -> Result<()> {
+    ensure_positive(workers, "workers")?;
+    validate_manifest(manifest)?;
     match &manifest.coding {
         Some(coding) if coding.parity_shards > 0 => {
-            get_erasure(reader, &manifest, coding, output, workers, retries)
+            get_erasure(reader, manifest, coding, output, workers, retries)
         }
-        _ => get_plain(reader, &manifest, output, workers, retries),
+        _ => get_plain(reader, manifest, output, workers, retries),
     }
 }
 

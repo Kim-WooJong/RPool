@@ -216,6 +216,9 @@ pub(crate) enum Commands {
     /// Create and inspect reusable storage pools.
     Pool(PoolArgs),
 
+    /// Back up a local PC folder to a pool and restore older snapshots.
+    Backup(crate::backup::BackupArgs),
+
     /// Trash, file versions and rollback of a pool's online drive.
     Drive(DriveArgs),
 

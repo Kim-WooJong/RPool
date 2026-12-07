@@ -54,6 +54,19 @@ jobs:
         run: cargo test --locked --bin rpool drive_history::rclone_tests::conflict_resolution_publishes_a_verified_choice_to_a_second_workspace -- --exact --ignored --test-threads=1
       - name: Native release binaries
         run: cargo build --release --locked --bin rpool --bin rpool-gui
+      - name: Local encrypted PC folder backup
+        shell: bash
+        run: |
+          bin=target/release/rpool
+          scratch="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            bin+=.exe
+            # Restoration stages on the Windows user-temp volume. The runner
+            # workspace can be on D:, and the source must not be inside Temp.
+            scratch="$LOCALAPPDATA"
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then scratch="$TMPDIR"; fi
+          python -u scripts/test-pc-folder-backup.py --rpool "$bin" --rclone "$RPOOL_TEST_RCLONE" --scratch "$scratch"
       - name: Windows native mounted I/O
         if: runner.os == 'Windows'
         shell: pwsh

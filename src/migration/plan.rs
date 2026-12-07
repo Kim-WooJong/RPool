@@ -444,7 +444,14 @@ pub(super) fn plan_entry(
         Action::Lost => notes.insert(0, "some group has fewer than K readable shards".into()),
         _ => {}
     }
-    if options.minimal_transfer && action == Action::Relocate { action = Action::RelocateMinimal; }
+    if options.minimal_transfer && action == Action::Relocate {
+        if crate::backup::is_backup_archive_name(&manifest.original_name) {
+            action = Action::Unknown;
+            notes.push("Blocked: PC folder backup archives require ordinary migration (without --minimal-transfer)".into());
+        } else {
+            action = Action::RelocateMinimal;
+        }
+    }
     let exact = if matches!(action, Action::RelocateMinimal | Action::Relocate) {
         let domain_freeze=if target.placement==Placement::Resilient {cloud.quotas(target).context("Resilient frozen layout quota bindings unavailable").and_then(|q|super::exact::freeze_resilient_destinations(manifest,target,&mut moves,&q))}else{Ok(())};
         match domain_freeze.and_then(|_|super::exact::freeze_loaded(loaded,target,&mut moves,options.minimal_transfer,&states.iter().enumerate().filter(|(_,s)|!s.is_ok()).map(|(i,_)|manifest.shards[i].index).collect())) {

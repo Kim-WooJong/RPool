@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.25.0-rc.3 — 2026-12-07
+
+**Test prerelease. Use a disposable pool; use the same RC on PCs sharing a test drive. The stable release remains v2.24.1.**
+
+- Add manual PC folder backups to an encrypted RPool pool: `rpool backup --pool POOL --name NAME create /absolute/source`, `list`, and `restore SNAPSHOT_ID --to /absolute/new-folder`. No drive mount is required.
+- The first snapshot saves the full tree. Later snapshots reuse verified identical file contents, including renamed files. Changed files are uploaded in full; this is file-level incremental backup, not a block-level delta. Old snapshots still include files since deleted from the PC and are separate from drive trash and version retention.
+- Restore verifies the bytes and uses a new destination without overwriting. Keep pool configuration and encryption keys for recovery. No GUI, scheduler, automatic pruning, or OS-consistent snapshots are provided. Use ordinary migration, not `--minimal-transfer`, for backup archives. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0-rc.3/docs/PC_FOLDER_BACKUP.md).
+
 ## 2.25.0-rc.2 — 2026-12-07
 
 **Test prerelease. Use a disposable pool with the same rc.2 on all participating PCs. The stable release remains v2.24.1.**

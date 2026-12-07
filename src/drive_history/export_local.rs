@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-pub(super) fn user_temp_dir() -> Result<PathBuf> {
+pub(crate) fn user_temp_dir() -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::null_mut;
@@ -35,7 +35,7 @@ pub(super) fn user_temp_dir() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn user_temp_dir() -> Result<PathBuf> {
+pub(crate) fn user_temp_dir() -> Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: confstr accepts null with length zero to return the required size.
     let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
@@ -62,17 +62,17 @@ pub(super) fn user_temp_dir() -> Result<PathBuf> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn user_temp_dir() -> Result<PathBuf> {
+pub(crate) fn user_temp_dir() -> Result<PathBuf> {
     Ok(std::env::temp_dir())
 }
 
-pub(super) struct LocalRoot {
+pub(crate) struct LocalRoot {
     path: PathBuf,
     guard: File,
 }
 
 impl LocalRoot {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
         let guard = open_directory(&path)?;
         check_volume(&guard, &path)?;
@@ -83,11 +83,11 @@ impl LocalRoot {
         Ok(local)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(super) fn check_path(&self) -> Result<()> {
+    pub(crate) fn check_path(&self) -> Result<()> {
         ensure!(
             identity(&self.guard)? == identity(&open_directory(&self.path)?)?,
             "local export directory changed"
@@ -95,8 +95,113 @@ impl LocalRoot {
         Ok(())
     }
 
+    /// The pinned directory handle; entries are resolved relative to it.
+    pub(crate) fn directory(&self) -> &File {
+        &self.guard
+    }
+
+    /// Creates and pins a new owner-only folder; an existing name of any
+    /// kind (including a link) is an error and is never replaced or followed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn install_new(
+    pub(crate) fn create_child(&self, name: &str) -> Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        crate::mount::namespace::valid_path(name)?;
+        ensure!(!name.contains('/'), "a folder name is one component");
+        let leaf = CString::new(name)?;
+        self.check_path()?;
+        // SAFETY: the pinned fd and terminated name live for the call.
+        if unsafe { libc::mkdirat(self.guard.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(anyhow::Error::new(error).context(
+                    "a file or folder with this name already exists; nothing was replaced",
+                ));
+            }
+            return Err(error.into());
+        }
+        // SAFETY: as above; O_NOFOLLOW refuses a link swapped in after mkdirat.
+        let fd = unsafe {
+            libc::openat(
+                self.guard.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: a successful openat returns an owned fd.
+        let guard = unsafe { File::from_raw_fd(fd) };
+        let (seen, parent) = (guard.metadata()?, self.guard.metadata()?);
+        // SAFETY: geteuid has no parameters and does not retain any memory.
+        let user = unsafe { libc::geteuid() };
+        ensure!(
+            seen.is_dir()
+                && seen.uid() == user
+                && seen.mode() & 0o077 == 0
+                && seen.dev() == parent.dev(),
+            "the new folder was replaced before it could be used"
+        );
+        #[cfg(target_os = "macos")]
+        remove_macos_acl(&guard)?;
+        let child = Self {
+            path: self.path.join(name),
+            guard,
+        };
+        child.check_path()?;
+        Ok(child)
+    }
+
+    /// Creates and pins a new owner-only folder; an existing name is never
+    /// replaced. The pinned parent cannot be renamed while the child is made.
+    #[cfg(windows)]
+    pub(crate) fn create_child(&self, name: &str) -> Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        crate::mount::namespace::valid_path(name)?;
+        ensure!(!name.contains('/'), "a folder name is one component");
+        self.check_path()?;
+        let path = self.path.join(name);
+        if let Err(error) = create_windows_private_dir_at(&path) {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+            {
+                return Err(error.context(
+                    "a file or folder with this name already exists; nothing was replaced",
+                ));
+            }
+            return Err(error);
+        }
+        let guard = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let seen = guard.metadata()?;
+        ensure!(
+            seen.is_dir()
+                && seen.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && identity(&guard)?.0 == identity(&self.guard)?.0,
+            "the new folder was replaced before it could be used"
+        );
+        let child = Self { path, guard };
+        child.check_path()?;
+        Ok(child)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub(crate) fn create_child(&self, _: &str) -> Result<Self> {
+        bail!("local folders are unsupported on this platform")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn install_new(
         &self,
         name: &str,
         write: impl FnOnce(&mut File) -> Result<()>,
@@ -174,7 +279,7 @@ impl LocalRoot {
     }
 
     #[cfg(windows)]
-    pub(super) fn install_new(
+    pub(crate) fn install_new(
         &self,
         name: &str,
         write: impl FnOnce(&mut File) -> Result<()>,
@@ -194,7 +299,7 @@ impl LocalRoot {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub(super) fn check_staging_volume(&self, user: &LocalRoot) -> Result<()> {
+    pub(crate) fn check_staging_volume(&self, user: &LocalRoot) -> Result<()> {
         ensure!(
             identity(&user.guard)?.0 == identity(&self.guard)?.0,
             "choose a local folder on the same volume as your private temporary folder"
@@ -212,7 +317,7 @@ impl LocalRoot {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub(super) fn install_new(
+    pub(crate) fn install_new(
         &self,
         _: &str,
         _: impl FnOnce(&mut File) -> Result<()>,
@@ -220,7 +325,7 @@ impl LocalRoot {
         bail!("local export unsupported on this platform")
     }
 
-    pub(super) fn private_dir(&self) -> Result<PrivateDir> {
+    pub(crate) fn private_dir(&self) -> Result<PrivateDir> {
         self.check_path()?;
         #[cfg(windows)]
         let path = create_windows_private_dir(&self.path)?;
@@ -246,17 +351,17 @@ impl LocalRoot {
     }
 }
 
-pub(super) struct PrivateDir {
+pub(crate) struct PrivateDir {
     path: Option<PathBuf>,
     guard: Option<File>,
 }
 
 impl PrivateDir {
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.path.as_deref().expect("owned output directory")
     }
 
-    pub(super) fn remove_generated(&self, name: &str) {
+    pub(crate) fn remove_generated(&self, name: &str) {
         let Some(guard) = &self.guard else { return };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Ok(name) = std::ffi::CString::new(name) {
@@ -276,7 +381,7 @@ impl PrivateDir {
     }
 
     #[cfg(test)]
-    pub(super) fn keep(mut self) -> PathBuf {
+    pub(crate) fn keep(mut self) -> PathBuf {
         self.path.take().expect("owned output directory")
     }
 }
@@ -350,7 +455,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn identity(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
@@ -376,7 +481,7 @@ fn check_ancestors(path: &Path) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn check_volume(file: &File, _: &Path) -> Result<()> {
+pub(crate) fn check_volume(file: &File, _: &Path) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fd is owned by file; stat points to storage for this exact OS struct.
@@ -472,19 +577,27 @@ fn private_acl<T>(
 
 #[cfg(windows)]
 fn create_windows_private_dir(root: &Path) -> Result<PathBuf> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     let path = root.join(format!(
         "rpool-version-{}",
         crate::monitor::registry::new_id()
     ));
+    create_windows_private_dir_at(&path)?;
+    Ok(path)
+}
+
+/// Creates exactly `path` (never an existing one) with an owner/SYSTEM-only,
+/// inheritable ACL.
+#[cfg(windows)]
+fn create_windows_private_dir_at(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     private_acl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", |security| {
         // SAFETY: wide and security descriptor are valid for this entire call.
         if unsafe { CreateDirectoryW(wide.as_ptr(), security) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        Ok(path)
+        Ok(())
     })
 }
 
@@ -527,7 +640,7 @@ fn create_windows_private_file(root: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 #[cfg(windows)]
-fn identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn identity(file: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -544,7 +657,7 @@ fn identity(file: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub(super) fn check_volume(file: &File, path: &Path) -> Result<()> {
+pub(crate) fn check_volume(file: &File, path: &Path) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::path::{Component, Prefix};
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationByHandleW};
@@ -598,7 +711,7 @@ fn open_directory(_: &Path) -> io::Result<File> {
     ))
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn identity(_: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn identity(_: &File) -> io::Result<(u64, u64)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

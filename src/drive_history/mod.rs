@@ -28,7 +28,7 @@ pub(crate) mod dispatch;
 pub(crate) mod drop_import;
 pub(crate) mod explorer_move;
 pub(crate) mod export;
-mod export_local;
+pub(crate) mod export_local;
 mod graph;
 mod load;
 mod local_input;

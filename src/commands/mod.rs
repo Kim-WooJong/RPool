@@ -33,7 +33,7 @@ mod usage;
 mod verify;
 
 pub(crate) use doctor::doctor;
-pub(crate) use get::{get, get_with_storage};
+pub(crate) use get::{get, get_manifest_with_storage, get_with_storage};
 pub(crate) use put::put;
 pub(crate) use repair::repair;
 pub(crate) use scrub::scrub;
