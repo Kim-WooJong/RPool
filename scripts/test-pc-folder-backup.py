@@ -185,6 +185,29 @@ def main():
         assert (final_output / "data").read_bytes() == b"GOOD"
         print("PASS: even a shard-valid wrong file is not reused across snapshots")
 
+        # Model the standard migration output, not a destructive retire: new
+        # locations and physical IDs, the original logical names and bytes.
+        # The recovery pool does not contain or list any original objects.
+        final_blob, = blob_ids() - known - {damaged, replacement}
+        staged = root / "relocation-input"
+        staged.mkdir()
+        run(prefix + ["pool", "set", "restore-only", "--remote", "cipher:relocated-only",
+                      "--shard-mib", "1", "--data-shards", "1", "--parity-shards", "0",
+                      "--workers", "1", "--retries", "1"], env)
+        for number, logical in enumerate((final_id, final_blob), 1):
+            payload = staged / logical
+            run(prefix + ["get", f"cipher:backup-root/{logical}/manifest.json", payload], env)
+            run(prefix + ["put", payload, "--pool", "restore-only",
+                          "--id", f"migrate-{number:024x}"], env)
+        moved = prefix + ["backup", "--pool", "restore-only", "--name", "integrity"]
+        assert run(moved + ["list"], env).splitlines() == [final_id]
+        relocated_output = root / "relocated-only-output"
+        run(moved + ["restore", final_id, "--to", relocated_output], env)
+        assert (relocated_output / "data").read_bytes() == b"GOOD"
+        result = run(moved + ["create", integrity], env)
+        assert re.search(r"^snapshot=\S+ uploaded_files=0 reused_files=1$", result, re.M), result
+        print("PASS: relocated-only archive discovery, restore, and verified reuse")
+
 
 if __name__ == "__main__":
     main()

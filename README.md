@@ -1,6 +1,6 @@
-# rpool v2.25.0-rc.3
+# rpool v2.25.0
 
-**Test prerelease; v2.24.1 remains the stable release.** This candidate adds manual incremental backups from a local PC folder into an encrypted RPool pool. Use a disposable pool; use the same RC on PCs sharing a test drive. The candidate includes rc.2's canonical conflict selection and the earlier File Explorer changes. See the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.0-rc.3) and [mount guide](docs/MOUNT.md#conflicts).
+**RPool v2.25.0** adds manual encrypted incremental PC folder backups, the File Explorer, and explicit shared-drive conflict resolution. Upgrade all PCs sharing a drive together before using the new drive features. Keep experimental move lineage off in production. See the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.0) and [mount guide](docs/MOUNT.md#upgrade-a-shared-pool-to-2250).
 
 Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
 
@@ -90,7 +90,7 @@ rpool                                          # GUI
 
 ## Incremental PC folder backup
 
-Run `rpool backup --pool POOL --name NAME create ABSOLUTE_SOURCE`, then use `list` and `restore SNAPSHOT_ID --to ABSOLUTE_NEW_FOLDER` with the same pool and name. Unchanged file contents are reused; earlier snapshots retain deleted files independently of the shared drive's retention. Recovery needs the pool configuration and crypt keys. This is a manual CLI feature; nothing runs at install time. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0-rc.3/docs/PC_FOLDER_BACKUP.md).
+Run `rpool backup --pool POOL --name NAME create ABSOLUTE_SOURCE`, then use `list` and `restore SNAPSHOT_ID --to ABSOLUTE_NEW_FOLDER` with the same pool and name. Unchanged file contents are reused; earlier snapshots retain deleted files independently of the shared drive's retention. Recovery needs the pool configuration and crypt keys. This is a manual CLI feature; nothing runs at install time. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0/docs/PC_FOLDER_BACKUP.md).
 
 ## Online drive
 
@@ -812,6 +812,7 @@ Storage operations run the same CLI code as a child process
 | `mount` | Online drive; also `mount monitor` |
 | `drive trash\|versions\|rollback\|retention` | Drive history |
 | `drive backups list\|remove` | Workspace backups left by switches |
+| `backup --pool POOL --name NAME create\|list\|restore` | Incremental PC folder snapshots and independent restore |
 | `put` / `get` | Upload / restore one archive |
 | `verify` / `status` / `usage` | Shard checks, recoverability, quotas |
 | `pool set\|list\|show\|remove\|capacity\|browse` | Pool definitions and capacity |

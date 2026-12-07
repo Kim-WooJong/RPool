@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.25.0 — 2026-12-08
+
+- **PC folder backup:** Manual `rpool backup --pool POOL --name NAME create|list|restore` writes encrypted file-level snapshots without a drive mount. It uploads new or changed contents, verifies unchanged contents by reading them back, and preserves deleted files in earlier snapshots. Restore verifies the bytes and creates a new folder without overwriting. Scheduling, GUI, and automatic pruning are not included. Keep pool settings and crypt keys for recovery. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0/docs/PC_FOLDER_BACKUP.md).
+- **File Explorer:** Browse published, pending and conflicting files, navigate exact paths, save verified local copies, import via confirmed drag-and-drop on writable native mounts, and drag a published file out on Windows. Native moves refuse replacements. Named checkpoints restore selected files on the same lineage, and do not replace backups.
+- **Shared-drive conflicts:** Choose a published same-file conflict revision in Explorer or with `rpool drive resolve` and a preview token. This produces a new revision, not a remote sync receipt. Save important unselected copies first: retention still applies. Structural conflicts use distinct display paths.
+- **Upgrade:** Bring all PCs sharing a drive to 2.25.0 before using new drive features. Older clients can stop synchronizing on structural path collisions. Experimental grouped moves remain off by default; do not enable them on an operating or mixed-version pool. Once emitted, tagged events are not made downgrade-compatible by turning the experiment off.
+- **Backup/migration:** Upgrade every PC that can migrate a pool before the first backup there. Do not use minimum-transfer migration for backup archives, including from older clients. Keep original backup archives during migration and verify restoration from the new pool before any retirement.
+
 ## 2.25.0-rc.3 — 2026-12-07
 
 **Test prerelease. Use a disposable pool; use the same RC on PCs sharing a test drive. The stable release remains v2.24.1.**

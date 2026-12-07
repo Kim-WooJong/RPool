@@ -125,6 +125,18 @@ configured pool destination:
   deleting covered records needs a one-time `--enable-deletion` opt-in and a
   grace period. See [METADATA_COMPACTION_DESIGN.md](METADATA_COMPACTION_DESIGN.md).
 
+### Upgrade a shared pool to 2.25.0
+
+Bring all PCs sharing the drive to 2.25.0 before using the new Explorer and
+conflict features. Older clients can stop syncing on case or file/directory
+collisions that the upgraded drive displays separately. Do not use a downgrade
+as recovery for a pool containing experimental move tags. Keep
+`RPOOL_MOVE_LINEAGE_POOL` unset on operating and mixed-version pools.
+
+Before the first PC folder backup to a pool, upgrade any PC that may run
+pool migration. Do not run `--minimal-transfer` on these backup archives,
+especially with older clients that do not have the backup guard.
+
 ### Conflicts
 
 Concurrent edits of the same base keep the common original at its path and
