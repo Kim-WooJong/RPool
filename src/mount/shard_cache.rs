@@ -818,7 +818,21 @@ mod tests {
                 .unwrap(),
             b"EFGH"
         );
-        fs::write(cache.path(&f.manifest.shards[1]), b"xxxx").unwrap();
+        let path = cache.path(&f.manifest.shards[1]);
+        let before = fs::metadata(&path).unwrap();
+        fs::write(&path, b"xxxx").unwrap();
+        // Same-size writes may share a filesystem clock tick. Make the
+        // changed fingerprint explicit so the test exercises full rehash.
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_ne!(after.modified().unwrap(), before.modified().unwrap());
         assert!(cache
             .read(&f.reader(vec![]), &f.manifest, 4, 4, 2, 0)
             .is_err());
