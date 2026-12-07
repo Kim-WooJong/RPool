@@ -31,18 +31,25 @@ pub(crate) fn summary(ui: &mut egui::Ui, file: &FileVersion) {
     }
 }
 
-pub(crate) fn panel(
+#[derive(Default)]
+pub(super) struct Actions {
+    pub(super) copy: Option<String>,
+    pub(super) resolve: Option<(String, String)>,
+}
+
+pub(super) fn panel(
     ui: &mut egui::Ui,
     file: Option<&FileVersion>,
     can_save: bool,
-) -> Option<String> {
+    resolve_ready: bool,
+) -> Actions {
     let Some(file) = file else {
         ui.weak(tr("No file is currently listed at this path."));
-        return None;
+        return Actions::default();
     };
     summary(ui, file);
     let Some(group) = &file.conflict else {
-        return file
+        let copy = file
             .visible
             .as_ref()
             .filter(|_| file.pending.is_none())
@@ -54,8 +61,18 @@ pub(crate) fn panel(
                 .clicked()
                 .then(|| v.id.clone())
             });
+        return Actions {
+            copy,
+            resolve: None,
+        };
     };
-    let mut chosen = None;
+    let mut actions = Actions::default();
+    let eligible = resolve_ready
+        && file.pending.is_none()
+        && !group.path_collision
+        && !group.original_unavailable
+        && group.branches.len() >= 2
+        && group.branches.iter().all(|branch| branch.file.is_some());
     egui::CollapsingHeader::new(tr("Concurrent changes"))
         .id_salt((&group.path, "live-conflict"))
         .default_open(true)
@@ -81,10 +98,25 @@ pub(crate) fn panel(
                             .add_enabled(can_save, egui::Button::new(tr("Save local copy…")))
                             .clicked()
                     {
-                        chosen = Some(branch.revision.clone());
+                        actions.copy = Some(branch.revision.clone());
+                    }
+                    if !group.path_collision
+                        && branch.file.is_some()
+                        && group.branches.len() >= 2
+                        && ui
+                            .add_enabled(
+                                eligible,
+                                egui::Button::new(tr("Use selected version as canonical…")),
+                            )
+                            .on_disabled_hover_text(tr(
+                                "Select a published edit of the same file to preview resolution.",
+                            ))
+                            .clicked()
+                    {
+                        actions.resolve = Some((group.path.clone(), branch.revision.clone()));
                     }
                 });
             }
         });
-    chosen
+    actions
 }

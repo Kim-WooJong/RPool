@@ -133,7 +133,30 @@ keeps two PCs with the same name apart. Concurrent creation has no original;
 mixed delete/edit groups show the delete request. The Drive page shows
 **Pool sync · N conflict groups** with original paths, candidates and **Copy
 path** buttons (after sync exits: the last snapshot, not a live view). There is
-no one-click merge; all variants are preserved.
+no automatic content merge; all variants are preserved.
+
+For one shared-drive conflict between published edits of the **same file**,
+choose the desired revision in the Explorer's **Versions** panel and use
+**Use selected version as canonical…**, or preview and explicitly confirm:
+
+```sh
+rpool drive resolve --pool <pool> "docs/report.txt" --take <full-revision-id>
+rpool drive resolve --pool <pool> "docs/report.txt" --take <full-revision-id> --confirm <preview-token>
+```
+
+A writable native mount on this PC must be running. Preview shows the exact
+selected revision and the edits that will leave the visible conflict list.
+Preview reads the mount's already observed metadata. Wait for pending writes
+and for all candidates to be acknowledged on the metadata replicas, and close
+the affected files before confirming. Apply refreshes and rechecks the exact
+conflict. A changed mount or conflict invalidates the preview. The chosen contents become a new
+revision. This command does not purge old versions, but the pool's retention
+limits can make unselected copies eligible for cleanup right away. Save any
+copy you need to keep before confirming. The receipt confirms local storage, not publication
+or synchronization to other PCs. An unseen late edit or another PC's
+concurrent resolution can appear as a new conflict. Delete-versus-edit,
+case/structural path collisions and cross-path move conflicts are not
+supported by this command. **Restore as a copy** does not resolve a conflict.
 
 File lists refresh on synchronization. After a path has been read through
 WebDAV, a newer revision fences further opens of that path until remount rather

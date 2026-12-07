@@ -48,6 +48,23 @@ pub(crate) enum DriveCommands {
         #[arg(long)]
         confirm: bool,
     },
+    /// Choose a published edit for one same-file conflict (preview by default).
+    Resolve {
+        /// Pool with a running, writable native mount on this PC.
+        #[arg(long)]
+        pool: String,
+        /// Original drive path (or one of its visible conflict aliases).
+        path: String,
+        /// Exact published revision ID, not a conflict filename.
+        #[arg(long)]
+        take: String,
+        /// Apply using the exact token printed by an earlier preview.
+        #[arg(long, value_name = "PREVIEW_TOKEN")]
+        confirm: Option<String>,
+        /// Print the preview or receipt as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Trash and version retention of a pool.
     Retention(RetentionArgs),
     /// Delete drive data no current file, trash entry or kept version needs

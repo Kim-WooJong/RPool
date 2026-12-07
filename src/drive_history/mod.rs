@@ -23,6 +23,7 @@ pub(crate) mod checkpoint;
 pub(crate) mod checkpoint_store;
 pub(crate) mod cleanup;
 pub(crate) mod command;
+pub(crate) mod conflict_resolution;
 pub(crate) mod dispatch;
 pub(crate) mod drop_import;
 pub(crate) mod explorer_move;

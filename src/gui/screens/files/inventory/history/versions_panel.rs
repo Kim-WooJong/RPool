@@ -43,8 +43,10 @@ pub(crate) fn show(
     narrow: bool,
     observed: Option<&FileVersion>,
     actions_ready: bool,
+    resolve_ready: bool,
 ) {
     let can_save = history.export.is_none();
+    let can_resolve = resolve_ready && !history.resolution.busy() && !task.is_running();
     let Some(panel) = history.versions.as_mut() else {
         return;
     };
@@ -52,6 +54,7 @@ pub(crate) fn show(
     let mut close = false;
     let mut restore = None;
     let mut save_local = None;
+    let mut resolution = None;
     theme::card(ui).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -77,7 +80,9 @@ pub(crate) fn show(
         });
         ui.add(egui::Label::new(egui::RichText::new(format!("📄 {name}")).strong()).truncate());
         ui.add(egui::Label::new(egui::RichText::new(&folder).weak()).truncate());
-        save_local = live_version::panel(ui, observed, can_save);
+        let actions = live_version::panel(ui, observed, can_save, can_resolve);
+        save_local = actions.copy;
+        resolution = actions.resolve;
         let updating = panel.fetch.is_loading() || panel.fetch.stale;
         if panel.outdated() {
             theme::hint(
@@ -209,6 +214,8 @@ pub(crate) fn show(
     let path = panel.path.clone();
     if close {
         history.versions = None;
+    } else if let Some((path, id)) = resolution {
+        history.resolution.start(ui.ctx(), pool, path, id);
     } else if let Some(id) = save_local {
         export::start(history, rclone, &pool, id.clone(), &copy_name(&name, &id));
     } else if let Some((id, as_copy)) = restore {

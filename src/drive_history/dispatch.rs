@@ -75,7 +75,11 @@ pub(crate) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, op: &Op) -
     anyhow::ensure!(
         !matches!(
             op,
-            Op::CopyLocal(_) | Op::FolderCheckpoint(_) | Op::ExplorerMkdir(_) | Op::ExplorerMove(_)
+            Op::CopyLocal(_)
+                | Op::FolderCheckpoint(_)
+                | Op::ExplorerMkdir(_)
+                | Op::ExplorerMove(_)
+                | Op::ResolveConflict(_)
         ),
         "local copy requires an exact native mount session"
     );
@@ -166,6 +170,18 @@ pub(crate) fn serve_mount_with_copy(
             );
             core.explorer_mkdir(&create.evidence, &create.parent, &create.name, stopped)?;
             return Ok((Value::Null, Vec::new()));
+        }
+        if let Op::ResolveConflict(resolve) = &request.op {
+            let (core, id) =
+                local_copy.context("a writable native mount is required to resolve conflicts")?;
+            anyhow::ensure!(
+                id == &resolve.mount_id,
+                "the mount session changed; preview again"
+            );
+            return Ok((
+                super::conflict_resolution::receive(core, drive, resolve, stopped)?,
+                Vec::new(),
+            ));
         }
         if let Op::FolderCheckpoint(checkpoint) = &request.op {
             let (core, id) =

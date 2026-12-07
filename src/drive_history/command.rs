@@ -39,6 +39,14 @@ pub(crate) fn describe(args: &DriveArgs) -> (String, Option<String>) {
             VersionsCommands::List { target, .. } => ("drive-versions-list", &target.pool),
             VersionsCommands::Restore { target, .. } => ("drive-versions-restore", &target.pool),
         },
+        DriveCommands::Resolve { pool, confirm, .. } => (
+            if confirm.is_some() {
+                "drive-resolve"
+            } else {
+                "drive-resolve-preview"
+            },
+            pool,
+        ),
         DriveCommands::Rollback {
             target, confirm, ..
         } => (
@@ -158,7 +166,9 @@ pub(crate) fn op(command: &DriveCommands, now: u64) -> Result<Option<(Op, DriveT
             }),
             target.clone(),
         ),
-        DriveCommands::Retention(_) | DriveCommands::Backups(_) => return Ok(None),
+        DriveCommands::Retention(_) | DriveCommands::Backups(_) | DriveCommands::Resolve { .. } => {
+            return Ok(None)
+        }
     }))
 }
 
@@ -171,6 +181,52 @@ pub(crate) fn run(rclone: &str, args: DriveArgs) -> Result<()> {
     }
     if let DriveCommands::Backups(BackupsArgs { command }) = &args.command {
         return backups(command);
+    }
+    if let DriveCommands::Resolve {
+        pool,
+        path,
+        take,
+        confirm,
+        json,
+    } = &args.command
+    {
+        if let Some(token) = confirm {
+            let receipt = super::conflict_resolution::resolve(pool, path, take, token)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                println!(
+                    "Saved {} as revision {} on this PC. Publication has not been confirmed.",
+                    receipt.path, receipt.revision
+                );
+            }
+        } else {
+            let preview = super::conflict_resolution::preview(pool, path, take)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+            } else {
+                println!("Conflict at /{} (preview only)", preview.plan.path);
+                for c in &preview.plan.candidates {
+                    println!(
+                        "{}  {}  {}  {}",
+                        if c.id == preview.plan.selected {
+                            "take"
+                        } else {
+                            "history"
+                        },
+                        c.id,
+                        crate::presentation::format_bytes(c.size),
+                        c.display_path
+                    );
+                }
+                println!("Previous versions remain subject to the pool retention policy. Unselected copies can become eligible for cleanup as soon as the resolution is recorded. Save important copies first.");
+                println!(
+                    "To apply, repeat the same command with --confirm {}",
+                    preview.confirm
+                );
+            }
+        }
+        return Ok(());
     }
     let (op, target) = op(&args.command, crate::utils::now_unix())?.context("drive command")?;
     let (value, notes) =
@@ -381,7 +437,11 @@ fn print_text(op: &Op, value: Value) -> Result<()> {
             }
         }
         Op::Cleanup(_) => print_cleanup(&serde_json::from_value(value)?),
-        Op::CopyLocal(_) | Op::FolderCheckpoint(_) | Op::ExplorerMkdir(_) | Op::ExplorerMove(_) => {
+        Op::CopyLocal(_)
+        | Op::FolderCheckpoint(_)
+        | Op::ExplorerMkdir(_)
+        | Op::ExplorerMove(_)
+        | Op::ResolveConflict(_) => {
             bail!("operation is handled by the file explorer")
         }
         Op::TrashRestore { .. } | Op::VersionsRestore { .. } => {

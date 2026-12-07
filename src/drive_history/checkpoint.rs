@@ -219,7 +219,10 @@ pub(crate) fn ensure_running(stopped: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn remote_check(drive: &VirtualDrive, payloads: &BTreeMap<String, Content>) -> Result<()> {
+pub(super) fn remote_check(
+    drive: &VirtualDrive,
+    payloads: &BTreeMap<String, Content>,
+) -> Result<()> {
     let policy = super::load::pool_definition(&drive.pool)?;
     let generations = crate::pool::browse_generations::discover_strict(
         &drive.rclone,

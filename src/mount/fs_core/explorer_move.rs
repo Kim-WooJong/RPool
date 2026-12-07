@@ -23,7 +23,7 @@ fn overlaps(a: &str, b: &str) -> bool {
     within(&a, &b) || below(&b, &a)
 }
 
-fn visible_files(state: &Namespace) -> Result<BTreeMap<String, String>> {
+pub(super) fn visible_files(state: &Namespace) -> Result<BTreeMap<String, String>> {
     let projected = state.projected()?;
     let mut files: BTreeMap<_, _> = projected
         .iter()

@@ -65,6 +65,7 @@ pub(crate) enum Op {
     FolderCheckpoint(super::checkpoint::Request),
     ExplorerMkdir(super::drop_import::MkdirRequest),
     ExplorerMove(super::explorer_move::MoveRequest),
+    ResolveConflict(super::conflict_resolution::Request),
 }
 impl Op {
     /// Changes the drive (needs an open drive, never a read-only listing).
@@ -151,7 +152,8 @@ pub(crate) fn read(
         | Op::CopyLocal(_)
         | Op::FolderCheckpoint(_)
         | Op::ExplorerMkdir(_)
-        | Op::ExplorerMove(_) => {
+        | Op::ExplorerMove(_)
+        | Op::ResolveConflict(_) => {
             bail!("operation requires its dedicated dispatcher")
         }
     })

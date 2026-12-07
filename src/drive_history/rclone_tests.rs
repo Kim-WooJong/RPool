@@ -385,6 +385,65 @@ fn v6_trash_versions_rollback_and_mount_requests_end_to_end() {
     assert!(trash.is_empty(), "{trash:?}");
 }
 
+#[test]
+#[ignore = "requires rclone; sets process environment"]
+fn conflict_resolution_publishes_a_verified_choice_to_a_second_workspace() {
+    use super::conflict_resolution::{self, Preview, Receipt, Request};
+    use crate::mount::fs_core::FsCore;
+    use std::sync::atomic::AtomicBool;
+
+    let rclone = rclone();
+    let temp = tempfile::tempdir().unwrap();
+    let pool = "resolve-local";
+    setup(temp.path(), &rclone, &[pool]);
+    let a = Arc::new(open(&rclone, pool, &temp.path().join("a"), "PC-A"));
+    let b = open(&rclone, pool, &temp.path().join("b"), "PC-B");
+    let path = "notes.txt";
+    write(&a, path, b"base");
+    b.pull().unwrap();
+    write(&a, path, b"keep this alpha");
+    let chosen_id = a.view().unwrap()[path].id().to_owned();
+    write(&b, path, b"keep beta in history");
+    a.pull().unwrap();
+    // Match the mount's ordinary background publisher. A received tail
+    // event isn't acknowledged on this workspace until readback on all replicas.
+    a.publish_committed().unwrap();
+    let core = FsCore::new(a.clone()).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut request = Request {
+        mount_id: "fixture-a".into(),
+        path: path.into(),
+        take: chosen_id.clone(),
+        confirm: None,
+    };
+    let generation_before_preview = a.state.lock().unwrap().generation;
+    let preview: Preview =
+        serde_json::from_value(conflict_resolution::receive(&core, &a, &request, &stop).unwrap())
+            .unwrap();
+    assert_eq!(
+        a.state.lock().unwrap().generation,
+        generation_before_preview
+    );
+    assert_eq!(preview.plan.candidates.len(), 2);
+    assert_eq!(preview.plan.selected, chosen_id);
+    request.confirm = Some(preview.confirm);
+    let receipt: Receipt =
+        serde_json::from_value(conflict_resolution::receive(&core, &a, &request, &stop).unwrap())
+            .unwrap();
+    assert!(receipt.publication_pending);
+    assert!(conflict_resolution::receive(&core, &a, &request, &stop).is_err());
+    a.sync().unwrap();
+    assert_eq!(read(&b, path), b"keep this alpha");
+    let state = b.state.lock().unwrap();
+    assert_eq!(state.heads_at(path).unwrap(), [receipt.revision]);
+    assert!(state.full_projection().unwrap().conflicts.is_empty());
+    assert!(preview
+        .plan
+        .candidates
+        .iter()
+        .all(|candidate| state.events.contains_key(&candidate.id)));
+}
+
 /// Top-level `virtual-*` folders stored on the pool's accounts.
 fn drive_folders(rclone: &str) -> BTreeSet<String> {
     let roots: BTreeSet<String> = ["c1:".to_string(), "c2:".to_string()].into();

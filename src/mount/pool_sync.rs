@@ -281,35 +281,55 @@ pub(crate) fn read_folders_parallel(
     let wanted: Vec<_> = unseen.entries.iter().collect();
     let mut records = Records::new();
     let started = std::time::Instant::now();
-    eprintln!("[plan] reading folder metadata ({} record(s))", wanted.len());
+    eprintln!(
+        "[plan] reading folder metadata ({} record(s))",
+        wanted.len()
+    );
     let mut reported = started;
     for batch in wanted.chunks(PARALLEL) {
         // Eight bounded objects fit within the existing metadata page budget.
         // Reject oversized listings before allocating or starting any reads.
-        if batch.iter().any(|(_, (_, size))| *size > super::metadata_limits::RECORD_BYTES_MAX as u64) {
+        if batch
+            .iter()
+            .any(|(_, (_, size))| *size > super::metadata_limits::RECORD_BYTES_MAX as u64)
+        {
             bail!("folder metadata object exceeds record size bound");
         }
         let fetched: Vec<_> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = batch.iter().map(|(id, (index, size))| {
-                scope.spawn(move || {
-                    let bytes = stores[*index].read(id, *size)?;
-                    super::folders::parse(id, &bytes)
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|(id, (index, size))| {
+                    scope.spawn(move || {
+                        let bytes = stores[*index].read(id, *size)?;
+                        super::folders::parse(id, &bytes)
+                    })
                 })
-            }).collect();
-            jobs.into_iter().map(|job| {
-                job.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            }).collect()
+                .collect();
+            jobs.into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
         });
         for ((id, _), record) in batch.iter().zip(fetched) {
             records.insert((*id).clone(), record?);
         }
         if reported.elapsed() >= std::time::Duration::from_secs(2) {
-            eprintln!("[plan] folder metadata: {} / {} verified", records.len(), wanted.len());
+            eprintln!(
+                "[plan] folder metadata: {} / {} verified",
+                records.len(),
+                wanted.len()
+            );
             reported = std::time::Instant::now();
         }
     }
-    eprintln!("[plan] folder metadata: {} / {} verified ({:.1} s)",
-        records.len(), wanted.len(), started.elapsed().as_secs_f64());
+    eprintln!(
+        "[plan] folder metadata: {} / {} verified ({:.1} s)",
+        records.len(),
+        wanted.len(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(records)
 }
 
@@ -367,6 +387,20 @@ impl super::virtual_drive::VirtualDrive {
     /// the namespace and saves it; checkpointed events are marked published.
     /// Called by `virtual_drive::sync` at the start of each sync round.
     pub(crate) fn pull_pool(&self) -> Result<()> {
+        self.pull_pool_mode(false)
+    }
+
+    /// A destructive-by-projection decision requires every listed folder record
+    /// too, not just the file events sufficient for ordinary background sync.
+    pub(crate) fn pull_for_conflict_resolution(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.pool_sync_roots.is_empty(),
+            "conflict resolution requires a shared drive"
+        );
+        self.pull_pool_mode(true)
+    }
+
+    fn pull_pool_mode(&self, strict_folders: bool) -> Result<()> {
         let transports = self.pool_transports()?;
         let folders = folder_transports(
             &self.rclone,
@@ -386,7 +420,11 @@ impl super::virtual_drive::VirtualDrive {
         };
         let unseen = list_unseen(&stores, &known)?;
         let unseen_folders = list_unseen(&folder_stores, &known_folders)?;
-        let incoming_folders = read_folders_best_effort(&folder_stores, &unseen_folders);
+        let incoming_folders = if strict_folders {
+            read_folders(&folder_stores, &unseen_folders)?
+        } else {
+            read_folders_best_effort(&folder_stores, &unseen_folders)
+        };
         let family = super::metadata_checkpoint_model::Family::v6();
         let dirs = super::metadata_pool::replica_dirs(
             &self.rclone,

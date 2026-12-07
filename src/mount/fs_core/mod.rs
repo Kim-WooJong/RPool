@@ -19,6 +19,7 @@
 )]
 mod checkpoint;
 mod clone;
+mod conflict_resolution;
 mod core;
 #[cfg(test)]
 mod crash_tests;

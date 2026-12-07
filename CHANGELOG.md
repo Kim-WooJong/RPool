@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.25.0-rc.2 — 2026-12-07
+
+**Test prerelease. Use a disposable pool with the same rc.2 on all participating PCs. The stable release remains v2.24.1.**
+
+- In **File Explorer → Versions**, use **Use selected version as canonical…** next to the desired conflict copy. On a writable native shared-drive mount, the CLI equivalent is `rpool drive resolve --pool POOL PATH --take FULL_REVISION_ID`, then repeat with `--confirm PREVIEW_TOKEN`. Preview alone does not resolve a conflict.
+- Confirm only one file whose published edits share the same logical path. A changed mount or candidate set, pending/open file, delete-versus-edit, structural conflict, or cross-path move conflict is refused. The selected bytes are verified and recorded as one new version; the receipt is local, not confirmation of synchronization. A late or concurrent edit can surface as a new conflict.
+- Earlier revisions are not purged by this command, but unselected copies can become cleanup-eligible under the existing retention limits. Save important copies before confirming. **Restore as a copy** is unchanged. The experimental move grouping from rc.1 remains off by default.
+
 ## 2.25.0-rc.1 — 2026-12-04
 
 **Test prerelease. Use a disposable pool and the same prerelease on all participating PCs. The stable release remains v2.24.1.**

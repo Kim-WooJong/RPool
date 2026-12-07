@@ -15,6 +15,7 @@ pub(crate) mod live_version;
 pub(crate) mod parse;
 pub(crate) mod paths;
 pub(crate) mod query;
+mod resolution;
 pub(crate) mod retention;
 mod rollback_dialog;
 mod rollback_summary;
@@ -123,4 +124,11 @@ pub(crate) fn dialogs(
 ) {
     trash_dialogs::show(ctx, form, pool, tree, task, rclone);
     rollback_dialog::show(ctx, form, task, rclone);
+    if let Some((changed, success, message)) = form.resolution.show(ctx, pool) {
+        form.pool(&changed).notice = Some((success, message));
+        form.refresh_drive.insert(changed.clone());
+        if let Some(panel) = form.versions.as_mut().filter(|panel| panel.pool == changed) {
+            panel.fetch.stale = true;
+        }
+    }
 }

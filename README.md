@@ -1,6 +1,6 @@
-# rpool v2.25.0-rc.1
+# rpool v2.25.0-rc.2
 
-**Test prerelease; v2.24.1 remains the stable release.** This candidate adds the File Explorer, no-overwrite moves, local copies, named checkpoints, and shared-drive conflict preservation. Start with a disposable test pool and the same candidate on all participating PCs. See the [prerelease notes](CHANGELOG.md#2250-rc1--2026-12-04) and [mount guide](docs/MOUNT.md#file-explorer-navigation-and-file-work).
+**Test prerelease; v2.24.1 remains the stable release.** This candidate adds explicit canonical version selection for a shared-drive file conflict to the Explorer and CLI. It includes the File Explorer, no-overwrite moves, copies, and checkpoints from rc.1. Use a disposable test pool and the same candidate on all participating PCs. Save important conflict copies before resolving; unselected files are still subject to retention. See the [prerelease notes](CHANGELOG.md#2250-rc2--2026-12-07) and [mount guide](docs/MOUNT.md#conflicts).
 
 Choose **Drive → Mount at login** to connect selected pools automatically after desktop login. It is off by default and applies only to this PC. RPool keeps the saved mount location and access mode, and does not replace existing mounts. See [mount setup](docs/MOUNT.md#mount-selected-pools-at-login) and the [v2.24.0 release notes](CHANGELOG.md#2240--2026-12-01).
 

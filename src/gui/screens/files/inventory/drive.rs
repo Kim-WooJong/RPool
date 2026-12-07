@@ -144,6 +144,10 @@ pub(crate) fn body(ui: &mut egui::Ui, form: &mut DriveForm, task: &mut TaskRunne
     let loading = form.is_loading();
     let freshness = form.freshness();
     let actions_ready = form.history_actions_ready();
+    let resolve_ready = actions_ready
+        && form
+            .mounted_stamp()
+            .is_some_and(|stamp| stamp.writable_native);
     let parts = form.parts();
     let tree = match parts.load {
         Some(DriveLoad::Ready(tree)) => Some(tree),
@@ -170,6 +174,7 @@ pub(crate) fn body(ui: &mut egui::Ui, form: &mut DriveForm, task: &mut TaskRunne
                 tree,
                 freshness.as_deref(),
                 actions_ready,
+                resolve_ready,
                 parts.explorer,
                 parts.query,
                 parts.history,
@@ -199,6 +204,7 @@ fn drive_view(
     tree: &DriveTree,
     freshness: Option<&str>,
     actions_ready: bool,
+    resolve_ready: bool,
     explorer: &mut ExplorerState,
     query: &mut String,
     history: &mut HistoryForm,
@@ -268,7 +274,16 @@ fn drive_view(
     let request = if history.versions.is_none() {
         explorer::show(ui, pool, tree, explorer, query)
     } else if width < VERSIONS_BESIDE_MIN {
-        history::versions(ui, history, task, rclone, true, observed, actions_ready);
+        history::versions(
+            ui,
+            history,
+            task,
+            rclone,
+            true,
+            observed,
+            actions_ready,
+            resolve_ready,
+        );
         None
     } else {
         let height = ui.available_height();
@@ -289,7 +304,16 @@ fn drive_view(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(side);
-                    history::versions(ui, history, task, rclone, false, observed, actions_ready);
+                    history::versions(
+                        ui,
+                        history,
+                        task,
+                        rclone,
+                        false,
+                        observed,
+                        actions_ready,
+                        resolve_ready,
+                    );
                 },
             );
         });

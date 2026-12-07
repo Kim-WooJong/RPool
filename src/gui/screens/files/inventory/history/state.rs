@@ -196,6 +196,7 @@ pub(crate) struct HistoryForm {
     pub(crate) running: Option<(String, Change)>,
     pub(crate) export: Option<super::export::Running>,
     pub(crate) batch: super::batch_export::Batch,
+    pub(super) resolution: super::resolution::Resolution,
     #[cfg(windows)]
     pub(crate) windows_drag: super::windows_drag::WindowsDrag,
     /// The drive listing should be read again (after a change).
