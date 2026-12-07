@@ -50,6 +50,8 @@ jobs:
         run: cargo test --locked --bin rpool crypt::oracle -- --ignored --test-threads=1
       - name: Local encrypted core sync
         run: cargo test --locked --bin rpool mount::native_sync_tests -- --ignored --test-threads=1
+      - name: Local encrypted conflict resolution
+        run: cargo test --locked --bin rpool drive_history::rclone_tests::conflict_resolution_publishes_a_verified_choice_to_a_second_workspace -- --exact --ignored --test-threads=1
       - name: Native release binaries
         run: cargo build --release --locked --bin rpool --bin rpool-gui
       - name: Windows native mounted I/O
