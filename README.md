@@ -1,4 +1,6 @@
-# rpool v2.25.0
+# RPool v2.25.1
+
+This patch avoids false WebDAV read conflicts when the exact local bytes already read are published under a new ID. It distinguishes genuinely changed revisions from storage failures and does not automatically reopen a changed file through rclone/NFS. See [WebDAV revision reads](docs/MOUNT.md#webdav-revision-reads) and the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.1).
 
 **RPool v2.25.0** adds manual encrypted incremental PC folder backups, the File Explorer, and explicit shared-drive conflict resolution. Upgrade all PCs sharing a drive together before using the new drive features. Keep experimental move lineage off in production. See the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.0) and [mount guide](docs/MOUNT.md#upgrade-a-shared-pool-to-2250).
 

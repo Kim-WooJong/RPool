@@ -168,7 +168,7 @@ impl ShardCache {
         })
     }
     #[cfg(test)]
-    fn path(&self, s: &Shard) -> PathBuf {
+    pub(in crate::mount) fn path(&self, s: &Shard) -> PathBuf {
         self.inner.path(s)
     }
     /// Seeks into missing shards read only the needed chunks, without the

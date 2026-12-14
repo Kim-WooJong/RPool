@@ -224,7 +224,7 @@ impl VirtualDrive {
             }))
     }
     /// Commits an uploaded (or deletion) intent, saves the namespace, and
-    /// repoints an open pin of the local image to the new cloud revision.
+    /// repoints read pins of the verified local image to its new cloud revision.
     /// Called by `upload_round` after each successful upload.
     pub(crate) fn commit_uploaded(&self, intent: &Intent, content: Option<Content>) -> Result<()> {
         // Foreground writers never take this gate. Competing uploader commits
@@ -266,6 +266,18 @@ impl VirtualDrive {
             s.set_projection(projection);
             self.cached_visible(&mut s)?;
             if let Some(content) = content {
+                // This is the exact sealed image we validated and committed,
+                // not a different write (even if it has the same size). Keep
+                // the DAV range fence attached to those bytes across the ID
+                // change. A pin on any other revision or path is untouched.
+                if !self.pool_sync_roots.is_empty() {
+                    let mut reads = self.peer_read_pins.lock().unwrap();
+                    if let Some(pin) = reads.get_mut(&intent.path) {
+                        if *pin == intent.id {
+                            pin.clone_from(&id);
+                        }
+                    }
+                }
                 let mut pins = self.pins.lock().unwrap();
                 if pins.get(&intent.path).is_some_and(|r| r.id() == intent.id) {
                     pins.insert(intent.path.clone(), Revision::Cloud { id, content });

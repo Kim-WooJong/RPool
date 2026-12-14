@@ -170,9 +170,35 @@ concurrent resolution can appear as a new conflict. Delete-versus-edit,
 case/structural path collisions and cross-path move conflicts are not
 supported by this command. **Restore as a copy** does not resolve a conflict.
 
-File lists refresh on synchronization. After a path has been read through
-WebDAV, a newer revision fences further opens of that path until remount rather
-than mixing range bytes of two versions; open handles keep their revision.
+File lists refresh on synchronization. Open handles keep their revision.
+
+#### WebDAV revision reads
+
+Once a DAV read without an exact revision pins a file, a subsequent
+unconditional GET that reaches the server for a different revision at that
+path returns HTTP 409. This protects independently requested ranges from
+mixing revisions. Publishing the exact local image already pinned for that
+path keeps the pin on those verified bytes as its ID changes. A different
+write cannot replace that pin. rclone/NFS may surface an I/O error on a cache
+miss, or serve already-cached bytes from the old revision without contacting
+the server.
+Closing and reopening the file alone does not reset the RPool session pin.
+Close readers and finish pending writes, then cleanly remount the **same
+workspace** before opening the changed file again. Do not clear spool or cache
+data to bypass the fence. The app's existing **Copy to this PC** of a published
+revision can obtain a separate verified local copy without reading through the
+mount.
+
+An authenticated, revision-aware DAV client can use HEAD to learn the current
+strong ETag, then use exactly that single ETag in `If-Match` on GET (including
+each Range request). If the selected revision changed, GET returns 412 without
+body file bytes. Wildcards, lists, weak ETags and If-Range alone do not release
+the unqualified fence. This path does not change any other read pin or the
+edit base. It does not resurrect removed versions.
+
+An upstream shard or local spool read failure is distinct from a 409/412: it
+may abort a response whose headers were already sent. Verify the completed
+length and integrity before using the file.
 
 ### Incremental uploads
 

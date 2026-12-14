@@ -1,5 +1,6 @@
 //! Loopback DAV server lifecycle and its stable authenticated endpoint.
 
+use super::read_guard::ReadGuard;
 use super::*;
 
 /// Requests served at once, each until its response body is sent. Further
@@ -77,12 +78,14 @@ impl Server {
                     Ok(l) => l,
                     Err(_) => return,
                 };
+                let filesystem = VirtualFs {
+                    drive,
+                    quota_unavailable: Arc::new(AtomicBool::new(false)),
+                    write_stats: thread_stats.clone(),
+                    read_guard: None,
+                };
                 let handler = DavHandler::builder()
-                    .filesystem(Box::new(VirtualFs {
-                        drive,
-                        quota_unavailable: Arc::new(AtomicBool::new(false)),
-                        write_stats: thread_stats.clone(),
-                    }))
+                    .filesystem(Box::new(filesystem.clone()))
                     .locksystem(dav_server::memls::MemLs::new())
                     .build_handler();
                 let requests = Arc::new(tokio::sync::Semaphore::new(REQUEST_LIMIT));
@@ -100,6 +103,7 @@ impl Server {
                         continue;
                     };
                     let handler = handler.clone();
+                    let filesystem = filesystem.clone();
                     let auth = auth.clone();
                     let stats = thread_stats.clone();
                     let requests = requests.clone();
@@ -108,6 +112,7 @@ impl Server {
                         let service = hyper::service::service_fn(
                             move |req: hyper::Request<hyper::body::Incoming>| {
                                 let handler = handler.clone();
+                                let mut filesystem = filesystem.clone();
                                 let stats = stats.clone();
                                 let requests = requests.clone();
                                 let allowed = req
@@ -133,7 +138,17 @@ impl Server {
                                     } else {
                                         // The semaphore is never closed.
                                         let permit = requests.acquire_owned().await.ok();
-                                        (handler.handle(req).await, permit)
+                                        let response = if let Some(guard) =
+                                            ReadGuard::for_request(&req)
+                                        {
+                                            filesystem.read_guard = Some(guard.clone());
+                                            let config = dav_server::DavConfig::new()
+                                                .filesystem(Box::new(filesystem));
+                                            guard.response(handler.handle_with(config, req).await)
+                                        } else {
+                                            handler.handle(req).await
+                                        };
+                                        (response, permit)
                                     };
                                     if is_put && response.status().is_success() {
                                         stats.put_successes.fetch_add(1, Ordering::Relaxed);

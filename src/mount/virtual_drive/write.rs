@@ -130,14 +130,17 @@ impl VirtualDrive {
             .context("DAV write target is no longer known")?;
             intent.event_path = expected.into();
             if let Revision::Local { id, .. } = revision {
+                // The visible snapshot can still name the local image after
+                // its verified commit moved the same path's pin to the event.
+                let committed = state.committed_intents.get(id);
                 let observed = self
                     .peer_read_pins
                     .lock()
                     .unwrap()
                     .get(path)
-                    .is_some_and(|seen| seen == id);
+                    .is_some_and(|seen| seen == id || committed == Some(seen));
                 if observed {
-                    if let Some(committed) = state.committed_intents.get(id) {
+                    if let Some(committed) = committed {
                         intent.parents = vec![committed.clone()];
                     } else {
                         intent.depends_on = Some(id.clone());

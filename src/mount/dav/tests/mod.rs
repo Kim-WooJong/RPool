@@ -75,6 +75,7 @@ fn fragmented_write_is_one_seal_and_short_body_is_not_sealed() {
         drive: drive.clone(),
         quota_unavailable: Arc::new(AtomicBool::new(false)),
         write_stats: stats.clone(),
+        read_guard: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -300,6 +301,66 @@ fn real_http_auth_put_range_listing_and_quota() {
     assert!(!bad.starts_with("HTTP/1.1 201"));
 }
 #[test]
+fn pool_sync_verified_publication_preserves_only_the_read_image() {
+    use crate::mount::virtual_tests::content;
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = super::super::virtual_drive::fixture(root.path());
+    fixture.pool_sync_roots = vec!["synthetic:metadata".into()];
+    fixture.state.lock().unwrap().version = 6;
+    let drive = Arc::new(fixture);
+    let server = Server::start(drive.clone(), false).unwrap();
+    let old = b"abcdef";
+    let new = b"UVWXYZ";
+    assert!(request(&server, "PUT", "/file", "", old, true).starts_with("HTTP/1.1 201"));
+    let prefix = request(&server, "GET", "/file", "Range: bytes=0-2\r\n", b"", true);
+    assert!(prefix.starts_with("HTTP/1.1 206") && prefix.ends_with("abc"));
+    let pending = drive.state.lock().unwrap().pending[0].clone();
+    assert_eq!(drive.peer_read_pins.lock().unwrap()["file"], pending.id);
+    assert!(drive.commit_uploaded(&pending, Some(content(new))).is_err());
+    assert_eq!(drive.peer_read_pins.lock().unwrap()["file"], pending.id);
+
+    let uploaded = content(old);
+    // Read the committed synthetic shard through the normal verified cache,
+    // without a remote or any ambient provider configuration.
+    fs::write(drive.cache.path(&uploaded.manifest.shards[0]), old).unwrap();
+    // DAV resolves the visible revision before begin_dav takes the state lock.
+    // Keep that pre-commit snapshot to exercise the race deterministically.
+    let before_publication = drive.visible_revision("file").unwrap().unwrap();
+    let bases_before = drive.state.lock().unwrap().bases.clone();
+    drive.commit_uploaded(&pending, Some(uploaded)).unwrap();
+    assert_eq!(drive.state.lock().unwrap().bases, bases_before);
+    let published = drive.visible_revision("file").unwrap().unwrap();
+    assert_eq!(before_publication.id(), pending.id);
+    assert_ne!(published.id(), pending.id);
+    let concurrent_put = drive.begin_dav("file", Some(&before_publication)).unwrap();
+    assert_eq!(concurrent_put.parents, [published.id()]);
+    assert!(concurrent_put.depends_on.is_none());
+    drive.discard_unsealed(&concurrent_put).unwrap();
+    let suffix = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
+    assert!(
+        suffix.starts_with("HTTP/1.1 206") && suffix.ends_with("def"),
+        "{suffix}"
+    );
+    assert_eq!(drive.peer_read_pins.lock().unwrap()["file"], published.id());
+
+    assert!(request(&server, "PUT", "/file", "", new, true).starts_with("HTTP/1.1 204"));
+    let replacement = drive.state.lock().unwrap().pending[0].clone();
+    let unread_replacement = drive.visible_revision("file").unwrap().unwrap();
+    assert_eq!(unread_replacement.id(), replacement.id);
+    drive.commit_uploaded(&replacement, Some(content(new))).unwrap();
+    let refused = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
+    assert!(
+        refused.starts_with("HTTP/1.1 409") && !refused.contains("XYZ"),
+        "{refused}"
+    );
+    assert_eq!(drive.peer_read_pins.lock().unwrap()["file"], published.id());
+    // Having a receipt is not enough: this different image was never read,
+    // so a stale open still follows its previously observed edit base.
+    let concurrent_put = drive.begin_dav("file", Some(&unread_replacement)).unwrap();
+    assert_eq!(concurrent_put.parents, [published.id()]);
+    drive.discard_unsealed(&concurrent_put).unwrap();
+}
+#[test]
 fn pool_sync_http_range_requests_never_mix_replaced_revisions() {
     let temp = tempfile::tempdir().unwrap();
     let mut fixture = super::super::virtual_drive::fixture(temp.path());
@@ -320,12 +381,148 @@ fn pool_sync_http_range_requests_never_mix_replaced_revisions() {
     assert_ne!(current.id(), original.id());
     assert_eq!(drive.read(&current, 3, 3).unwrap(), b"XYZ");
     let second = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
+    assert!(second.starts_with("HTTP/1.1 409"), "{second}");
+    assert!(second.contains("x-rpool-read-error: revision-conflicts-with-legacy-pin"));
+    assert!(!second.contains("content-range:") && !second.contains("XYZ"));
+
+    // Metadata can discover the new revision, but doesn't silently release the old
+    // rclone/NFS pin. Matching exact reads are separate from that editor session.
+    let head = request(&server, "HEAD", "/file", "", b"", true);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(
-        !second.starts_with("HTTP/1.1 206") && !second.starts_with("HTTP/1.1 200"),
-        "{second}"
+        head.contains(&format!("etag: \"{}\"", current.id())),
+        "{head}"
     );
+    let stale = format!("If-Match: \"{}\"\r\nRange: bytes=3-5\r\n", original.id());
+    let rejected = request(&server, "GET", "/file", &stale, b"", true);
+    assert!(rejected.starts_with("HTTP/1.1 412"), "{rejected}");
+    assert!(!rejected.contains("content-range:") && !rejected.contains("XYZ"));
+    let exact = format!("If-Match: \"{}\"\r\nRange: bytes=3-5\r\n", current.id());
+    let accepted = request(&server, "GET", "/file", &exact, b"", true);
+    assert!(
+        accepted.starts_with("HTTP/1.1 206") && accepted.ends_with("XYZ"),
+        "{accepted}"
+    );
+    let whole = format!("If-Match: \"{}\"\r\n", current.id());
+    let accepted = request(&server, "GET", "/file", &whole, b"", true);
+    assert!(
+        accepted.starts_with("HTTP/1.1 200") && accepted.ends_with("UVWXYZ"),
+        "{accepted}"
+    );
+    // Conditions that do not select one immutable revision can't bypass the fence.
+    for header in [
+        "If-Match: *\r\n".into(),
+        format!("If-Match: W/\"{}\"\r\n", current.id()),
+        format!("If-Match: \"{}\", \"{}\"\r\n", current.id(), original.id()),
+        format!("If-Range: \"{}\"\r\n", current.id()),
+        format!(
+            "If-Match: \"{}\"\r\nIf-Match: \"{}\"\r\n",
+            current.id(),
+            current.id()
+        ),
+    ] {
+        let response = request(
+            &server,
+            "GET",
+            "/file",
+            &(header + "Range: bytes=3-5\r\n"),
+            b"",
+            true,
+        );
+        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+        assert!(!response.contains("XYZ"));
+    }
+    let unauthorized = request(&server, "GET", "/file", &exact, b"", false);
+    assert!(unauthorized.starts_with("HTTP/1.1 401"));
+    let still_fenced = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
+    assert!(still_fenced.starts_with("HTTP/1.1 409"), "{still_fenced}");
     assert_eq!(drive.read(&original, 3, 3).unwrap(), b"def");
 }
+#[test]
+fn head_and_exact_handle_do_not_change_legacy_pins_or_mix_a_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut fixture = super::super::virtual_drive::fixture(temp.path());
+    fixture.pool_sync_roots = vec!["crypt:pool".into()];
+    fixture.state.lock().unwrap().version = 6;
+    let drive = Arc::new(fixture);
+    let server = Server::start(drive.clone(), false).unwrap();
+    assert!(request(&server, "PUT", "/file", "", b"abcdef", true).starts_with("HTTP/1.1 201"));
+    let original = drive.view().unwrap()["file"].clone();
+    let legacy = drive.peer_read_pins.lock().unwrap().clone();
+    let bases = drive.state.lock().unwrap().bases.clone();
+    let pins = || {
+        drive
+            .pins
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, r)| (p.clone(), r.id().to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = pins();
+    assert!(request(&server, "HEAD", "/file", "", b"", true).starts_with("HTTP/1.1 200"));
+    let meta = hyper::Request::builder()
+        .method("GET")
+        .header("if-match", format!("\"{}\"", original.id()))
+        .body(())
+        .unwrap();
+    let fs = VirtualFs {
+        drive: drive.clone(),
+        quota_unavailable: Arc::new(AtomicBool::new(false)),
+        write_stats: server.write_stats.clone(),
+        read_guard: super::read_guard::ReadGuard::for_request(&meta),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut file = DavFileSystem::open(
+            &fs,
+            &DavPath::new("/file").unwrap(),
+            dav_server::fs::OpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(file.read_bytes(3).await.unwrap().as_ref(), b"abc");
+        assert_eq!(*drive.peer_read_pins.lock().unwrap(), legacy);
+        assert_eq!(drive.state.lock().unwrap().bases, bases);
+        assert_eq!(pins(), before);
+        assert!(request(&server, "PUT", "/file", "", b"UVWXYZ", true).starts_with("HTTP/1.1 204"));
+        assert_eq!(
+            file.metadata().await.unwrap().etag().as_deref(),
+            Some(original.id())
+        );
+        assert_eq!(file.read_bytes(3).await.unwrap().as_ref(), b"def");
+    });
+}
+
+#[test]
+fn lost_spool_body_is_not_a_revision_conflict_or_zero_filled_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let drive = Arc::new(super::super::virtual_drive::fixture(temp.path()));
+    let server = Server::start(drive.clone(), false).unwrap();
+    assert!(request(&server, "PUT", "/file", "", b"abcdef", true).starts_with("HTTP/1.1 201"));
+    let revision = drive.view().unwrap()["file"].clone();
+    let Revision::Local { path, .. } = revision else {
+        panic!("fixture must use a local spool image")
+    };
+    // Fault only this disposable source. Its pinned metadata still advertises
+    // the original length; losing the payload must fail the HTTP stream.
+    fs::remove_file(path).unwrap();
+    let out = request(&server, "GET", "/file", "", b"", true);
+    assert!(
+        !out.starts_with("HTTP/1.1 409") && !out.starts_with("HTTP/1.1 412"),
+        "{out:?}"
+    );
+    assert!(!out.contains('\0') && !out.ends_with("abcdef"), "{out:?}");
+    let body = out.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    assert!(body.len() < 6, "unexpected synthesized body: {out:?}");
+}
+
 #[test]
 fn endpoint_identity_is_stable_and_occupied_port_never_changes_it() {
     let temp = tempfile::tempdir().unwrap();

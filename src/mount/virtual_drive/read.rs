@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// An expected namespace race, not a storage or disk error.
+#[derive(Debug)]
+pub(in crate::mount) enum ReadPinError {
+    ChangedDuringOpen,
+    PriorRevision,
+}
+impl std::fmt::Display for ReadPinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ChangedDuringOpen => "pool file changed during open; refresh and retry",
+            Self::PriorRevision => {
+                "pool file changed after a prior read; remount to avoid mixing revisions"
+            }
+        })
+    }
+}
+impl std::error::Error for ReadPinError {}
+
 impl VirtualDrive {
     /// A newer same-lineage cloud write may share an existing native handle
     /// base. A reused display alias is not proof of identity or ancestry.
@@ -164,11 +182,11 @@ impl VirtualDrive {
                 }
             };
             if !current {
-                bail!("pool file changed during open; refresh and retry");
+                return Err(ReadPinError::ChangedDuringOpen.into());
             }
             let mut reads = self.peer_read_pins.lock().unwrap();
             if reads.get(path).is_some_and(|id| id != revision.id()) {
-                bail!("pool file changed after a prior read; remount to avoid mixing revisions");
+                return Err(ReadPinError::PriorRevision.into());
             }
             reads.insert(path.into(), revision.id().into());
             if let Revision::Cloud { id, .. } = revision {

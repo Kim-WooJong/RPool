@@ -46,6 +46,8 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Unit and regression tests
         run: cargo test --locked --all-targets
+      - name: Local rclone DAV revision fence and reopen
+        run: cargo test --locked --bin rpool mount::dav::tests::rclone_vfs::rclone_webdav_conflict_requires_a_fresh_drive_for_unconditioned_reads -- --exact --ignored --test-threads=1
       - name: Local crypt compatibility
         run: cargo test --locked --bin rpool crypt::oracle -- --ignored --test-threads=1
       - name: Local encrypted core sync

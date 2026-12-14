@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod filesystem;
 /// Open file handles.
 mod handle;
+/// Per-request read checks and HTTP failure mapping.
+mod read_guard;
 /// Server lifecycle and persistent endpoint.
 mod server;
 #[cfg(test)]

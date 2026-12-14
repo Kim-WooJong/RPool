@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 2.25.1 — 2026-12-15
+
+- **Fixed WebDAV false read conflicts:** Publishing the exact verified local image already pinned for a path no longer blocks the next range just because its ID changed. A concurrent DAV write still preserves its observed edit parent. Different bytes remain fenced so readers cannot silently assemble a mix of revisions.
+- **Clearer DAV read errors:** A guarded unqualified read returns `409` instead of a retryable `500`. An authenticated client can read the current revision using one exact strong `If-Match`; a stale match returns `412`. HEAD no longer changes read pins, and a failed body read is not returned as a zero-filled success.
+- **rclone/NFS limit:** A genuine change may still require a clean remount of the same workspace after closing readers and finishing pending writes. This patch does not change rclone cache identity, pool formats or mount settings.
+
 ## 2.25.0 — 2026-12-08
 
 - **PC folder backup:** Manual `rpool backup --pool POOL --name NAME create|list|restore` writes encrypted file-level snapshots without a drive mount. It uploads new or changed contents, verifies unchanged contents by reading them back, and preserves deleted files in earlier snapshots. Restore verifies the bytes and creates a new folder without overwriting. Scheduling, GUI, and automatic pruning are not included. Keep pool settings and crypt keys for recovery. See the [backup guide](https://github.com/Kim-WooJong/RPool/blob/v2.25.0/docs/PC_FOLDER_BACKUP.md).

@@ -28,6 +28,7 @@ mod projection_compare_bench_tests;
 #[cfg(test)]
 mod projection_tests;
 mod read;
+pub(in crate::mount) use read::ReadPinError;
 mod recovery;
 mod rename;
 mod run;

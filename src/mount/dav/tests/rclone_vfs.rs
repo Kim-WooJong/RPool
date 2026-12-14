@@ -328,3 +328,93 @@ fn rclone_about_reports_mount_capacity_for_default_64_mib_pool() {
     assert_eq!(stale["used"], 5, "{stale}");
     assert_eq!(stale["free"], 0, "{stale}");
 }
+
+#[test]
+#[ignore = "requires the installed rclone, local loopback only"]
+fn rclone_webdav_conflict_requires_a_fresh_drive_for_unconditioned_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("empty-rclone.conf");
+    fs::write(&config, "").unwrap();
+    let mut fixture = super::super::super::virtual_drive::fixture(temp.path());
+    fixture.pool_sync_roots = vec!["crypt:pool".into()];
+    fixture.state.lock().unwrap().version = 6;
+    let drive = Arc::new(fixture);
+    let server = Server::start(drive, false).unwrap();
+    let rclone = std::env::var_os("RPOOL_TEST_RCLONE").unwrap_or_else(|| "rclone".into());
+    let read = |server: &Server, offset: &str, count: &str| {
+        let mut child = std::process::Command::new(&rclone);
+        // Override caller remotes, endpoint and credentials; this cannot connect
+        // outside the synthetic loopback server or write to any remote.
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("RCLONE_")
+                || matches!(name.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+            {
+                child.env_remove(key);
+            }
+        }
+        child
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "--contimeout",
+                "2s",
+                "--timeout",
+                "3s",
+                "--retries",
+                "1",
+                "--low-level-retries",
+                "1",
+                "cat",
+                ":webdav:/file",
+                "--offset",
+                offset,
+                "--count",
+                count,
+            ])
+            .env("RCLONE_WEBDAV_URL", format!("http://{}/", server.address))
+            .env("RCLONE_WEBDAV_BEARER_TOKEN", &server.token)
+            .env("RCLONE_WEBDAV_VENDOR", "other")
+            .output()
+            .unwrap()
+    };
+    assert!(request(&server, "PUT", "/file", "", b"abcdef", true).starts_with("HTTP/1.1 201"));
+    let first = read(&server, "0", "3");
+    assert!(
+        first.status.success(),
+        "synthetic initial rclone read failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"abc");
+    assert!(request(&server, "PUT", "/file", "", b"UVWXYZ", true).starts_with("HTTP/1.1 204"));
+    let refused = request(&server, "GET", "/file", "Range: bytes=3-5\r\n", b"", true);
+    assert!(refused.starts_with("HTTP/1.1 409 Conflict"), "{refused}");
+    assert!(refused.contains("x-rpool-read-error: revision-conflicts-with-legacy-pin"));
+    // A second rclone process is already a fresh client, but the original
+    // drive still has its path-wide fence. It must not deliver the new suffix.
+    let second = read(&server, "3", "3");
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        diagnostic.contains("409 Conflict") && !diagnostic.contains("500 Internal Server Error"),
+        "{diagnostic}"
+    );
+    drop(server);
+
+    // Reopen the same persisted workspace rather than constructing fresh data
+    // or clearing a live drive's pin. A new rclone can now read the entire new
+    // revision, with no old prefix. This deliberately does not mount NFS.
+    let mut reopened = super::super::super::virtual_drive::fixture_reopen(temp.path());
+    reopened.pool_sync_roots = vec!["crypt:pool".into()];
+    assert_eq!(reopened.state.lock().unwrap().version, 6);
+    let fresh = Server::start(Arc::new(reopened), false).unwrap();
+    let recovered = read(&fresh, "0", "6");
+    assert!(
+        recovered.status.success(),
+        "synthetic rclone read after reopen failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(recovered.stdout, b"UVWXYZ");
+    eprintln!("RPOOL_DAV_RCLONE: new_client_conflict=409 blocked_bytes=0 reopened_workspace_exact=true");
+}

@@ -107,10 +107,20 @@ impl DavFile for Handle {
             let drive = self.drive.clone();
             let revision = self.revision.clone().ok_or(FsError::Forbidden)?;
             let offset = self.offset;
+            let expected = revision.size().saturating_sub(offset).min(count as u64);
             let bytes = tokio::task::spawn_blocking(move || drive.read(&revision, offset, count))
                 .await
                 .map_err(failure)?
-                .map_err(failure)?;
+                .map_err(|error| {
+                    super::read_guard::trace_read_error("body", "revision-storage");
+                    failure(error)
+                })?;
+            if expected > 0 && bytes.is_empty() || bytes.len() as u64 > expected {
+                // dav-server replaces an empty in-range read with zero bytes.
+                // Refuse the stream rather than let it synthesize file content.
+                super::read_guard::trace_read_error("body", "invalid-length");
+                return Err(FsError::GeneralFailure);
+            }
             self.offset += bytes.len() as u64;
             Ok(Bytes::from(bytes))
         })

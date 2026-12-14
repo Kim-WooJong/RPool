@@ -1,6 +1,8 @@
 //! `DavFileSystem` view of the virtual drive namespace.
 
+use super::read_guard::{Mode, ReadGuard, Refusal};
 use super::*;
+use crate::mount::virtual_drive::ReadPinError;
 
 #[derive(Clone)]
 /// `DavFileSystem` handed to dav-server by `Server::start`; one per server.
@@ -11,6 +13,7 @@ pub(super) struct VirtualFs {
     pub(super) quota_unavailable: Arc<AtomicBool>,
     /// Write counters shared with the server.
     pub(super) write_stats: Arc<WriteStats>,
+    pub(super) read_guard: Option<ReadGuard>,
 }
 
 impl VirtualFs {
@@ -125,6 +128,7 @@ impl DavFileSystem for VirtualFs {
             }
             let drive = self.drive.clone();
             let stats = self.write_stats.clone();
+            let guard = self.read_guard.clone();
             tokio::task::spawn_blocking(move || {
                 let revision = drive.visible_revision(&p).map_err(failure)?;
                 if options.create_new && revision.is_some() {
@@ -179,8 +183,26 @@ impl DavFileSystem for VirtualFs {
                     }) as Box<dyn DavFile>)
                 } else {
                     let revision = revision.ok_or(FsError::NotFound)?;
-                    // Persist ancestry when opening, never on a metadata listing.
-                    drive.pin_read(&p, &revision).map_err(failure)?;
+                    match guard.as_ref().map(|g| &g.mode) {
+                        Some(Mode::MetadataOnly) => {} // HEAD can't join reads or set an edit base.
+                        Some(Mode::Exact(expected)) => {
+                            if revision.id() != expected {
+                                return Err(guard.as_ref().unwrap().refuse(Refusal::Precondition));
+                            }
+                            // This handle retains the exact Revision selected above. Do
+                            // not clear or rebase other readers' pins or editing ancestry.
+                        }
+                        _ => drive.pin_read(&p, &revision).map_err(|err| {
+                            let reason = match err.downcast_ref::<ReadPinError>() {
+                                Some(ReadPinError::ChangedDuringOpen) => Refusal::ChangedDuringOpen,
+                                Some(ReadPinError::PriorRevision) => Refusal::PriorRevision,
+                                None => return failure(err),
+                            };
+                            guard
+                                .as_ref()
+                                .map_or_else(|| failure(err), |g| g.refuse(reason))
+                        })?,
+                    }
                     Ok(Box::new(Handle {
                         _write_lease: None,
                         drive,
