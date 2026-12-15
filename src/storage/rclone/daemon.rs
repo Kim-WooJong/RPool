@@ -1025,6 +1025,8 @@ mod tests {
             "c:./a",
             "c:a\\b",
             "c:a:b",
+            r"base:C:\fixture\data1",
+            "base:C:/fixture/data1",
             "c]:x",
             "C:/windows",
             "nocolon",

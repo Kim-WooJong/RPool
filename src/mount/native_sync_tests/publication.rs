@@ -191,6 +191,15 @@ fn native_publication_batch_refuses_corrupt_replica_before_children() {
     use crate::storage::{reader::StorageReader, writer::StorageWriter};
 
     let rclone = rclone();
+    // Native crypt passes the base path to rcd. A Windows drive prefix or a
+    // backslash deliberately forces CLI fallback. Both children inherit this
+    // cwd, so bind a unique child via an unambiguous relative remote path.
+    #[cfg(windows)]
+    let temp = tempfile::Builder::new()
+        .prefix("rpool-publication-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
+    #[cfg(not(windows))]
     let temp = tempfile::tempdir().unwrap();
     let conf = temp.path().join("rclone.conf");
     let config_dir = temp.path().join("config");
@@ -203,9 +212,17 @@ fn native_publication_batch_refuses_corrupt_replica_before_children() {
     for i in 1..=2 {
         let dir = temp.path().join(format!("data{i}"));
         fs::create_dir(&dir).unwrap();
+        #[cfg(windows)]
+        let base = {
+            let name = temp.path().file_name().unwrap().to_str().unwrap();
+            let relative = format!("{name}/data{i}");
+            assert_eq!(fs::canonicalize(&relative).unwrap(), fs::canonicalize(&dir).unwrap());
+            relative
+        };
+        #[cfg(not(windows))]
+        let base = dir.display().to_string();
         settings.push_str(&format!(
-            "[b{i}]\ntype = local\n\n[c{i}]\ntype = crypt\nremote = b{i}:{}\npassword = {}\n\n",
-            dir.display(),
+            "[b{i}]\ntype = local\n\n[c{i}]\ntype = crypt\nremote = b{i}:{base}\npassword = {}\n\n",
             password.trim(),
         ));
     }
