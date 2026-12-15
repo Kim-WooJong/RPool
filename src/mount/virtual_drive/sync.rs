@@ -1,6 +1,7 @@
 //! Pulling remote history and synchronizing pending intents.
 
 use super::*;
+use crate::monitor::phase::{self, Kind};
 
 impl VirtualDrive {
     /// Metadata refresh never uploads dirty spool. Without pool-sync roots
@@ -87,6 +88,13 @@ impl VirtualDrive {
     }
     /// Serializes remote metadata publication, not local disk reclamation.
     pub(crate) fn publish_committed(&self) -> Result<()> {
+        if self.pool_sync_roots.is_empty() {
+            return self.publish_committed_inner();
+        }
+        phase::time(&self.reception, Kind::PublishPass, || self.publish_committed_inner())
+    }
+
+    fn publish_committed_inner(&self) -> Result<()> {
         let _publishing = self
             .publish_gate
             .lock()
@@ -156,33 +164,65 @@ impl VirtualDrive {
                     )
                 })?
             };
-            let base = if self.pool_sync_roots.is_empty() || already_full {
-                None
+            use crate::mount::version_reuse::{self as reuse, Route};
+            let spool_dir = source.parent().context("missing intent directory")?;
+            let recorded = spool_dir.join(reuse::ROUTE_FILE).try_exists()?;
+            let route = if self.pool_sync_roots.is_empty() || already_full {
+                Route::Full
+            } else if self.reuse_versions {
+                let state = self.state.lock().unwrap().clone();
+                reuse::plan(&reuse::Inputs {
+                    rclone: &self.rclone, policy: &self.policy, roots: &self.pool_sync_roots,
+                    spool_dir, staged: &staged, archive_id: &archive_id, state: &state, intent,
+                })?
             } else {
-                self.state.lock().unwrap().upload_base(intent)?
+                anyhow::ensure!(!recorded, "resume this workspace with --reuse-versions; the previous route must not change");
+                self.state.lock().unwrap().upload_base(intent)?.map_or(Route::Full, Route::Parent)
             };
-            let incremental = match base {
-                Some(base) => crate::mount::incremental::upload(
-                    &self.rclone,
-                    &self.policy,
-                    &self.pool,
-                    &staged,
-                    &archive_id,
-                    &base.manifest,
-                )?,
-                None => None,
-            };
-            let manifest = match incremental {
-                Some(manifest) => manifest,
-                None => {
-                    crate::mount::namespace::durable_json(&full_route, &archive_id)?;
-                    let (manifest, _) = crate::mount::upload::upload_eligible_tracked(
+            let incremental = match route {
+                Route::Parent(base) => phase::time(&self.reception, Kind::IncrementalUpload, || {
+                    crate::mount::incremental::upload(
                         &self.rclone,
                         &self.policy,
                         &self.pool,
                         &staged,
                         &archive_id,
+                        &base.manifest,
+                    )
+                })?,
+                Route::Past { base, fence } => phase::time(&self.reception, Kind::IncrementalUpload, || {
+                    let manifest = crate::mount::incremental::upload_guarded(
+                        &self.rclone, &self.policy, &self.pool, &staged, &archive_id, &base.manifest,
+                        &|| {
+                            fence.check()?;
+                            crate::mount::adoption_fence::check_publish(self)?;
+                            let records = reuse::read_journal(&self.rclone, &self.pool_sync_roots, self.policy.native_crypt)?;
+                            let folders = crate::drive_history::cleanup::select::folders(&base.manifest);
+                            anyhow::ensure!(matches!(reuse::fence(&records, &folders, crate::utils::now_unix(), false), reuse::Verdict::Open(_)), "historical source is now marked for cleanup; retain local data");
+                            fence.check()
+                        },
                     )?;
+                    if manifest.is_none() {
+                        let root = crate::mount::incremental::staging_root(&staged, &archive_id)?;
+                        anyhow::ensure!(!root.try_exists()?, "historical upload already staged; do not change route");
+                    }
+                    Ok::<_, anyhow::Error>(manifest)
+                })?,
+                Route::Full => None,
+            };
+            let manifest = match incremental {
+                Some(manifest) => manifest,
+                None => {
+                    crate::mount::namespace::durable_json(&full_route, &archive_id)?;
+                    let (manifest, _) = phase::time(&self.reception, Kind::FullUpload, || {
+                        crate::mount::upload::upload_eligible_tracked(
+                            &self.rclone,
+                            &self.policy,
+                            &self.pool,
+                            &staged,
+                            &archive_id,
+                        )
+                    })?;
                     manifest
                 }
             };
@@ -208,6 +248,8 @@ impl VirtualDrive {
                     .spool_path(intent)
                     .with_file_name("full-upload.json")
                     .try_exists()?)
+            || (intent.spool.is_some() && self.spool_path(intent)
+                .with_file_name(crate::mount::version_reuse::ROUTE_FILE).try_exists()?)
         {
             return Ok(None);
         }
@@ -227,6 +269,12 @@ impl VirtualDrive {
     /// repoints read pins of the verified local image to its new cloud revision.
     /// Called by `upload_round` after each successful upload.
     pub(crate) fn commit_uploaded(&self, intent: &Intent, content: Option<Content>) -> Result<()> {
+        phase::time(&self.reception, Kind::LocalCommit, || {
+            self.commit_uploaded_inner(intent, content)
+        })
+    }
+
+    fn commit_uploaded_inner(&self, intent: &Intent, content: Option<Content>) -> Result<()> {
         // Foreground writers never take this gate. Competing uploader commits
         // serialize preparation, avoiding repeated whole projections of one base.
         let _commit = self

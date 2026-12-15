@@ -7,6 +7,7 @@ mod identity;
 mod meter;
 mod reclaim;
 pub(crate) use meter::SpoolMeter;
+pub(super) use reclaim::only_verified_published_images;
 
 /// Local write spool budget refusal. Existing writes are retained.
 #[derive(Debug)]

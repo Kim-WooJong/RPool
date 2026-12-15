@@ -1,109 +1,170 @@
-//! Left navigation: full labels on wide windows, icons with hover text on
-//! narrow ones. The selected page gets an accent bar.
+//! A task rail shared by wide and compact windows. Navigation never launches a job.
+mod marks;
 use crate::gui::i18n::tr;
-use crate::gui::state::Page;
+use crate::gui::state::{GuiState, MaintenanceSection, Page, StorageSection};
 use crate::gui::theme;
 use eframe::egui;
 
-/// Navigation entries: page, icon and English label (translated when drawn).
-/// A separator is drawn before Activity.
+/// Two destinations share Storage. The selected sub-section disambiguates them.
 const ITEMS: &[(Page, &str, &str)] = &[
-    (Page::Dashboard, "🏠", "Overview"),
-    (Page::Drive, "💾", "Drive"),
-    (Page::Explorer, "📂", "File Explorer"),
-    (Page::Files, "📦", "Files"),
-    (Page::Storage, "☁", "Storage"),
-    (Page::Monitoring, "📈", "Monitoring"),
-    (Page::Maintenance, "✔", "Health"),
-    (Page::Jobs, "📋", "Activity"),
-    (Page::Settings, "⚙", "Settings"),
+    (Page::Dashboard, "home", "Overview"),
+    (Page::Drive, "drive", "Drive"),
+    (Page::Explorer, "explore", "File Explorer"),
+    (Page::Files, "archive", "Stored archives"),
+    (Page::Storage, "stores", "Storage"),
+    (Page::Storage, "movement", "Disk changes"),
+    (Page::Maintenance, "protect", "Protection center"),
+    (Page::Monitoring, "speed", "Performance"),
+    (Page::Jobs, "jobs", "Activity"),
+    (Page::Settings, "settings", "Settings"),
 ];
 
-/// Draw the left navigation into `ui` and switch `page` on click; `compact`
-/// shows icons only. Called by `app` for the side panel.
-pub(crate) fn show(ui: &mut egui::Ui, page: &mut Page, compact: bool) {
-    let p = theme::pal(ui);
-    ui.add_space(14.0);
-    if compact {
-        ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("R").size(22.0).strong().color(p.accent));
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("RPool")
-                    .size(22.0)
-                    .strong()
-                    .color(p.text),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            theme::hint(ui, tr("Sharded cloud storage"));
-        });
+fn selected(state: &GuiState, page: Page, key: &str) -> bool {
+    page == state.page
+        && (page != Page::Storage
+            || (key == "movement") == (state.storage_section == StorageSection::Changes))
+}
+
+pub(crate) fn title(state: &GuiState) -> &'static str {
+    ITEMS
+        .iter()
+        .find(|(page, key, _)| selected(state, *page, key))
+        .map_or("RPool", |t| tr(t.2))
+}
+
+fn go(state: &mut GuiState, page: Page, key: &str) {
+    match key {
+        "movement" => state.storage_section = StorageSection::Changes,
+        "stores" if state.storage_section == StorageSection::Changes => {
+            state.storage_section = StorageSection::Pools
+        }
+        "protect" => state.maintenance_section = MaintenanceSection::Protection,
+        _ => (),
     }
-    ui.add_space(18.0);
+    state.page = page;
+}
+
+pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, compact: bool) {
+    let p = theme::pal(ui);
+    let (brand, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.), egui::Sense::hover());
+    let center = if compact {
+        brand.center()
+    } else {
+        brand.left_center() + egui::vec2(23., 0.)
+    };
+    marks::brand(ui, center);
+    if !compact {
+        ui.painter().text(
+            center + egui::vec2(27., -7.),
+            egui::Align2::LEFT_CENTER,
+            "RPool",
+            egui::FontId::proportional(21.),
+            p.text,
+        );
+        ui.painter().text(
+            center + egui::vec2(27., 11.),
+            egui::Align2::LEFT_CENTER,
+            tr("Storage console"),
+            egui::FontId::proportional(11.5),
+            p.muted,
+        );
+    }
+    ui.spacing_mut().item_spacing.y = 4.;
     egui::ScrollArea::vertical()
         .id_salt("primary-nav-pages")
         .show(ui, |ui| {
-            for &(target, icon, label) in ITEMS {
-                if target == Page::Jobs {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+            for &(page, code, label) in ITEMS {
+                let group = match code {
+                    "home" => Some(tr("Workspace views")),
+                    "stores" => Some(tr("Manage storage")),
+                    "speed" => Some(tr("Activity and tools")),
+                    _ => None,
+                };
+                if let Some(group) = group {
+                    ui.add_space(8.);
+                    if compact {
+                        ui.separator();
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.);
+                            ui.label(
+                                egui::RichText::new(group)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.muted),
+                            );
+                        });
+                    }
                 }
-                nav_button(ui, page, target, icon, tr(label), compact);
+                if item(ui, code, tr(label), selected(state, page, code), compact) {
+                    go(state, page, code);
+                }
             }
         });
 }
 
-/// One navigation button with selection accent; icon-only with hover text when `compact`.
-fn nav_button(
-    ui: &mut egui::Ui,
-    page: &mut Page,
-    target: Page,
-    icon: &str,
-    label: &str,
-    compact: bool,
-) {
+fn item(ui: &mut egui::Ui, key: &str, label: &str, active: bool, compact: bool) -> bool {
     let p = theme::pal(ui);
-    let selected = *page == target;
-    let text = if compact {
-        egui::RichText::new(icon).size(18.0)
-    } else {
-        egui::RichText::new(format!("{icon}   {label}")).size(14.5)
-    };
-    let text = text.color(if selected { p.text } else { p.muted });
-    let button = egui::Button::new(text)
-        .fill(if selected {
-            p.accent_soft
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS));
-    let width = ui.available_width();
-    let response = ui.add_sized([width, 38.0], button);
-    let response = if compact {
-        response.on_hover_text(label)
-    } else {
-        response
-    };
-    if selected {
-        let rect = response.rect;
+    let (r, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 39.), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    let hot = response.hovered() || response.has_focus();
+    if active || hot {
+        ui.painter()
+            .rect_filled(r, 8, if active { p.accent_soft } else { p.surface_alt });
+    }
+    if active {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(0.0, 8.0),
-                egui::vec2(3.0, rect.height() - 16.0),
+                r.left_top() + egui::vec2(0., 8.),
+                egui::vec2(3., r.height() - 16.),
             ),
-            egui::CornerRadius::same(2),
+            2,
             p.accent,
         );
     }
-    if response.clicked() {
-        *page = target;
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            r,
+            8,
+            egui::Stroke::new(1., p.accent),
+            egui::StrokeKind::Inside,
+        );
     }
+    let icon = if compact {
+        r.center()
+    } else {
+        r.left_center() + egui::vec2(22., 0.)
+    };
+    marks::paint(
+        ui,
+        key,
+        icon,
+        if active {
+            p.accent
+        } else if hot {
+            p.text
+        } else {
+            p.muted
+        },
+    );
+    if !compact {
+        let text = r.left_center() + egui::vec2(44., 0.);
+        let clip = egui::Rect::from_min_max(egui::pos2(text.x, r.top()), r.right_bottom());
+        ui.painter().with_clip_rect(clip).text(
+            text,
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.),
+            if active { p.accent } else { p.text },
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
 }
 
 #[cfg(test)]
@@ -111,8 +172,7 @@ mod tests {
     use super::ITEMS;
     use crate::gui::i18n::{tr_in, Language};
 
-    /// Checked with `tr_in` so the process-wide language (shared with tests
-    /// that render in English) is never changed.
+    /// Checked with `tr_in` so the process-wide language is never changed.
     #[test]
     fn navigation_labels_have_korean_japanese_and_chinese_text() {
         for &(_, _, label) in ITEMS {

@@ -1,40 +1,35 @@
-//! Overview page: summary, warnings, providers, pools and recent jobs in
-//! fixed-size panes. `show` is drawn by `app` for `Page::Dashboard`.
-/// Overview data loaded from local files.
+//! Home: start with workspaces and unresolved activity, then storage details.
+mod connections;
 mod data;
-/// Pool readiness classification.
 mod health;
-/// Pools pane.
 mod pools;
-/// Providers (capacity) pane.
 mod providers;
-/// Recent jobs pane.
 mod recent_jobs;
-/// Summary metrics pane.
 mod summary;
-/// Warnings pane.
 mod warnings;
 
-pub(crate) use data::{DashboardData, DashboardPool};
-
 use crate::gui::i18n::tr;
-use crate::gui::state::GuiState;
+use crate::gui::state::{GuiState, MaintenanceSection, Page, StorageSection};
 use crate::gui::theme;
 use crate::gui::usage_refresh::UsageRefresh;
-use crate::gui::widgets::{section_header, toolbar};
+use crate::gui::widgets::toolbar;
+pub(crate) use data::{DashboardData, DashboardPool};
 use eframe::egui;
 
-/// Draw the overview page with a Refresh toolbar; two columns on wide windows.
-pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, usage: &mut UsageRefresh) {
-    section_header(
-        ui,
-        tr("Dashboard"),
-        Some(tr(
-            "Storage capacity, configured pools, and recent activity.",
-        )),
-    );
-
+/// Quick actions only change pages. No default pool, remote job or write is inferred.
+fn actions(ui: &mut egui::Ui, state: &mut GuiState, usage: &mut UsageRefresh) {
     toolbar(ui, |ui| {
+        if theme::primary_button(ui, true, tr("File Explorer")).clicked() {
+            state.page = Page::Explorer;
+        }
+        if ui.button(tr("Protection center")).clicked() {
+            state.page = Page::Maintenance;
+            state.maintenance_section = MaintenanceSection::Protection;
+        }
+        if ui.button(tr("Disk changes")).clicked() {
+            state.page = Page::Storage;
+            state.storage_section = StorageSection::Changes;
+        }
         if ui
             .add_enabled(!usage.is_running(), egui::Button::new(tr("Refresh")))
             .clicked()
@@ -48,55 +43,50 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, usage: &mut UsageRef
             ui.label(tr("Refreshing"));
         }
     });
+}
 
-    ui.add_space(theme::SUBSECTION_GAP);
-    // Fixed viewport cells: growing one section cannot push another off-screen.
-    let gap = ui.spacing().item_spacing;
-    let available = ui.available_size();
-    let wide = theme::wide(ui);
-    let cell = if wide {
-        egui::vec2(
-            ((available.x - gap.x) / 2.0).max(1.0),
-            ((available.y - gap.y) / 2.0).max(220.0),
-        )
-    } else {
-        egui::vec2(available.x, 300.0)
-    };
-    let row = if wide {
-        egui::Layout::left_to_right(egui::Align::Min)
-    } else {
-        egui::Layout::top_down(egui::Align::Min)
-    };
-    theme::page_body(ui, "overview", |ui| {
-        ui.with_layout(row, |ui| {
-            crate::gui::theme::fixed_pane(ui, "dashboard-overview-scroll", cell, |ui| {
-                summary::show(
-                    ui,
-                    &state.dashboard,
-                    &state.usage_reports,
-                    state.usage_error.as_deref(),
-                    &state.crypt_remotes,
-                    usage.is_running(),
-                );
-                warnings::show(
-                    ui,
-                    &state.dashboard,
-                    &state.usage_reports,
-                    state.usage_error.as_deref(),
-                    &state.crypt_remotes,
-                );
-            });
-            theme::fixed_pane_wide(ui, "dashboard-providers-scroll", cell, |ui| {
-                providers::show(ui, state)
-            });
+/// The page owns vertical scroll; tables scroll independently only across columns.
+fn table(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
         });
-        ui.with_layout(row, |ui| {
-            theme::fixed_pane_wide(ui, "dashboard-pools-scroll", cell, |ui| {
-                pools::show(ui, state)
-            });
-            theme::fixed_pane_wide(ui, "dashboard-jobs-scroll", cell, |ui| {
-                recent_jobs::show(ui, state)
-            });
+}
+
+pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, usage: &mut UsageRefresh) {
+    theme::page_body(ui, "overview", |ui| {
+        actions(ui, state, usage);
+        ui.add_space(4.);
+        connections::show(ui, state);
+        ui.add_space(6.);
+        warnings::show(
+            ui,
+            &state.dashboard,
+            &state.usage_reports,
+            state.usage_error.as_deref(),
+            &state.crypt_remotes,
+        );
+        summary::show(
+            ui,
+            &state.dashboard,
+            &state.usage_reports,
+            state.usage_error.as_deref(),
+            &state.crypt_remotes,
+            usage.is_running(),
+        );
+        theme::split_cards(ui, |ui, side| {
+            if side == 0 {
+                table(ui, "overview-pools", |ui| pools::show(ui, state));
+            } else {
+                table(ui, "overview-providers", |ui| providers::show(ui, state));
+            }
+        });
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            table(ui, "overview-jobs", |ui| recent_jobs::show(ui, state));
         });
     });
 }

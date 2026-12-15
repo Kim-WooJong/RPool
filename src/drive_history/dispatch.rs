@@ -25,6 +25,8 @@ pub(crate) enum Route {
     Workspace(PathBuf),
     /// No workspace: read the cloud, or use a scratch workspace for writes.
     Cloud,
+    /// Multiple sessions match. Do not choose the first by display order.
+    Ambiguous,
 }
 
 /// Same directory, comparing canonical paths when both resolve.
@@ -43,20 +45,16 @@ pub(crate) fn route(
     mounts: &[crate::monitor::model::MountEntry],
     is_drive: &dyn Fn(&Path) -> bool,
 ) -> Route {
-    let mounted = |m: &&crate::monitor::model::MountEntry| is_drive(Path::new(&m.workspace));
-    match workspace {
-        Some(ws) => match mounts
-            .iter()
-            .filter(mounted)
-            .find(|m| same_dir(Path::new(&m.workspace), ws))
-        {
-            Some(m) => Route::Mount(PathBuf::from(&m.workspace)),
-            None => Route::Workspace(ws.to_path_buf()),
-        },
-        None => match mounts.iter().filter(mounted).find(|m| m.pool == pool) {
-            Some(m) => Route::Mount(PathBuf::from(&m.workspace)),
-            None => Route::Cloud,
-        },
+    let mut matches = mounts.iter().filter(|m| match workspace {
+        Some(ws) => same_dir(Path::new(&m.workspace), ws),
+        None => m.pool == pool,
+    });
+    match (matches.next(), matches.next()) {
+        (Some(_), Some(_)) => Route::Ambiguous,
+        (Some(m), None) if is_drive(Path::new(&m.workspace)) => {
+            Route::Mount(PathBuf::from(&m.workspace))
+        }
+        _ => workspace.map_or(Route::Cloud, |ws| Route::Workspace(ws.to_path_buf())),
     }
 }
 
@@ -96,6 +94,9 @@ pub(crate) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, op: &Op) -
             on_drive(&drive, rclone, pool, op)
         }
         Route::Cloud => cloud(rclone, pool, op),
+        Route::Ambiguous => {
+            bail!("Mount target is ambiguous; pass --workspace for the exact pool workspace")
+        }
     }
 }
 
@@ -307,6 +308,7 @@ mod tests {
             frontend: "dav".into(),
             pid: 1,
             started_unix: 1,
+            process_identity: None,
         }
     }
 
@@ -333,6 +335,16 @@ mod tests {
         // A mount that is not an online drive never answers: not used.
         assert_eq!(route("replica", None, &mounts, &drive), Route::Cloud);
         assert_eq!(route("p", None, &[], &drive), Route::Cloud);
+    }
+
+    #[test]
+    fn same_pool_multiple_mounts_require_an_explicit_workspace() {
+        let mounts = [mount("p", "/one"), mount("p", "/two")];
+        assert_eq!(route("p", None, &mounts, &|_| true), Route::Ambiguous);
+        assert_eq!(
+            route("p", Some(Path::new("/two")), &mounts, &|_| true),
+            Route::Mount("/two".into())
+        );
     }
 
     #[test]

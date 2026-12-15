@@ -98,6 +98,8 @@ impl EventSender {
 
 /// Messages from the worker thread to the GUI.
 enum TaskEvent {
+    /// PID captured from this runner's own child handle, not a registry PID.
+    ChildStarted(u32),
     /// One stdout/stderr/system line for the log.
     Log(LogLine),
     /// A parsed progress line from stderr.
@@ -132,6 +134,7 @@ pub(crate) struct TaskRunner {
     cancel_flag: Option<Arc<AtomicBool>>,
     /// A task is in progress (cleared by `poll` on a terminal event).
     running: bool,
+    child_pid: Option<u32>,
     /// The running task.
     current_task: Option<TaskInfo>,
     /// The most recently finished task, kept for display.
@@ -246,6 +249,7 @@ impl TaskRunner {
     ) {
         self.logs.clear();
         self.last_outcome = None;
+        self.child_pid = None;
         self.current_task = Some(task);
         self.progress.reset();
         let (sender, receiver, backlog) = EventSender::channel();
@@ -309,6 +313,7 @@ impl TaskRunner {
             };
 
             match event {
+                TaskEvent::ChildStarted(pid) => self.child_pid = Some(pid),
                 TaskEvent::Log(line) => {
                     self.push_log(line);
                 }
@@ -400,6 +405,10 @@ impl TaskRunner {
     /// Whether a task is currently running.
     pub(crate) fn is_running(&self) -> bool {
         self.running
+    }
+
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.child_pid.filter(|_| self.running)
     }
 
     /// Name of the running task, if any.
@@ -516,6 +525,7 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to start rpool child process: {error}"))?;
+    let _ = sender.send(TaskEvent::ChildStarted(child.id()));
 
     let stdout_thread = child.stdout.take().map(|stdout| {
         let sender = sender.clone();
@@ -711,6 +721,17 @@ impl TaskRunner {
             },
         ));
         self.running = true;
+    }
+
+    /// Injects the same non-droppable child event a real spawn sends.
+    pub(crate) fn fake_child_started(&mut self, pid: u32) {
+        let (sender, receiver, backlog) = EventSender::channel();
+        sender.send(TaskEvent::ChildStarted(pid)).unwrap();
+        self.receiver = Some(receiver);
+        self.backlog = Some(backlog);
+        assert!(self.poll().is_none());
+        self.receiver = None;
+        self.backlog = None;
     }
 
     /// Delivers a finished event to a [`Self::fake_running`] runner; the next

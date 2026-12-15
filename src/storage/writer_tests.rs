@@ -146,6 +146,96 @@ fn error(kind: StorageErrorKind) -> StorageError {
 }
 
 #[test]
+fn disappearing_fence_body_never_authorizes_a_write_or_delete() {
+    let mut f = Fixture::new(false);
+    let dst = f.plan.shards[0].object.clone();
+    let marker = crate::manifest::object_fence::probe_addresses(&dst)[0].clone();
+    f.bind(&marker);
+    f.seed(&marker, b"sticky");
+    let writer = || f.writer(vec![Rule {
+        operation: Operation::ReadAll,
+        call: 1,
+        fault: Fault::Error(StorageError::not_found("lost marker body")),
+    }]);
+    assert!(writer().write_shared_record(&dst, b"new").is_err());
+    assert!(writer().write_bytes(&dst, b"new", 1).is_err());
+    assert!(f.writer(vec![]).reader().read_optional_metadata(&dst).unwrap().is_none());
+    f.seed(&dst, b"kept");
+    assert!(writer().delete(&dst).is_err());
+    assert_eq!(f.bytes(&dst), b"kept");
+    assert!(f.writer(vec![]).delete(&marker).is_err());
+    assert_eq!(f.bytes(&marker), b"sticky");
+    assert!(crate::manifest::object_fence::is_marker(&marker.to_ascii_uppercase()));
+    assert!(!crate::manifest::object_fence::is_marker(&dst));
+}
+
+#[test]
+fn immutable_shared_record_rechecks_racing_publishers_without_repair() {
+    let f = Fixture::new(false);
+    let dst = &f.plan.shards[0].object;
+    let writer = f.writer(vec![]);
+    assert!(!writer.reader().shared_record_exists(dst, b"same").unwrap());
+    f.seed(dst, b"late");
+    assert!(writer
+        .write_shared_record(dst, b"same")
+        .unwrap_err()
+        .to_string()
+        .contains("refusing overwrite"));
+    assert_eq!(f.bytes(dst), b"late");
+    let safe = f.writer(vec![Rule {
+        operation: Operation::Write,
+        call: 1,
+        fault: Fault::Error(error(StorageErrorKind::Authentication)),
+    }]);
+    safe.write_shared_record(dst, b"late").unwrap();
+    assert!(safe.write_shared_record(dst, b"short").is_err());
+    assert_eq!(f.bytes(dst), b"late");
+}
+
+#[test]
+fn immutable_shared_record_propagates_stat_body_and_unknown_write_errors() {
+    let f = Fixture::new(false);
+    let dst = &f.plan.shards[0].object;
+    let time_out = |op| Rule {
+        operation: op,
+        call: 1,
+        fault: Fault::Error(error(StorageErrorKind::Timeout)),
+    };
+    assert!(f
+        .writer(vec![time_out(Operation::Stat)])
+        .write_shared_record(dst, b"body")
+        .is_err());
+    assert!(!f
+        .writer(vec![])
+        .reader()
+        .shared_record_exists(dst, b"body")
+        .unwrap());
+    let writer = f.writer(vec![
+        Rule {
+            operation: Operation::Write,
+            call: 1,
+            fault: Fault::LoseResponse(None),
+        },
+        Rule {
+            operation: Operation::Write,
+            call: 2,
+            fault: Fault::Error(error(StorageErrorKind::Authentication)),
+        },
+    ]);
+    let first = writer.write_shared_record(dst, b"body").unwrap_err();
+    assert_eq!(
+        first.downcast_ref::<StorageError>().unwrap().kind(),
+        StorageErrorKind::UnknownOutcome
+    );
+    assert!(f
+        .writer(vec![time_out(Operation::ReadAll)])
+        .write_shared_record(dst, b"body")
+        .is_err());
+    writer.write_shared_record(dst, b"body").unwrap();
+    assert_eq!(f.bytes(dst), b"body");
+}
+
+#[test]
 fn data_and_parity_replace_same_size_corruption_and_reuse_only_hash_match() {
     let f = Fixture::new(true);
     for p in &f.plan.shards {
@@ -194,7 +284,10 @@ fn fixture_fence_routes_are_typed_absence_not_a_guard_bypass() {
         )
         .unwrap();
     let error = crate::storage::upload_one_data_shard(&writer, &f.source, p, 1).unwrap_err();
-    assert!(format!("{error:#}").contains("immutable shared-source namespace"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("immutable shared-source namespace"),
+        "{error:#}"
+    );
     assert!(f
         .memory
         .read_all(&OperationContext::none(), f.bindings[&p.object].key(), None)
@@ -799,4 +892,148 @@ fn scheduler_never_retries_acknowledged_upload_after_readback_timeout() {
         StorageErrorKind::Timeout
     );
     assert!(super::writer::upload_retry(&error, 1).is_none());
+}
+
+#[test]
+fn backup_claim_refuses_absent_after_uncertain_write_but_adopts_late_exact_bytes() {
+    let f = Fixture::new(false);
+    let shard = &f.plan.shards[0];
+    let claims = Arc::new(Mutex::new(BTreeSet::new()));
+    let setup = |rules| {
+        let claims = Arc::clone(&claims);
+        f.writer(rules)
+            .with_write_reservations(Arc::new(move |address, _, _| {
+                Ok(claims.lock().unwrap().insert(address.to_owned()))
+            }))
+    };
+    let first = setup(vec![Rule {
+        operation: Operation::Write,
+        call: 1,
+        fault: Fault::Error(error(StorageErrorKind::Timeout)),
+    }]);
+    let failure = crate::storage::upload_one_data_shard(&first, &f.source, shard, 3).unwrap_err();
+    assert!(super::writer::upload_retry(&failure, 1).is_none());
+    // The first request had no visible effect yet. With no positive observation
+    // the second call must not send a write, even after a successful stat call.
+    let retry = setup(vec![]);
+    assert!(crate::storage::upload_one_data_shard(&retry, &f.source, shard, 3).is_err());
+    assert!(retry.reader().stat(&shard.object).is_err());
+    f.seed(&shard.object, b"ABCD");
+    crate::storage::upload_one_data_shard(&retry, &f.source, shard, 3).unwrap();
+    assert_eq!(claims.lock().unwrap().len(), 1);
+    assert_eq!(f.bytes(&shard.object), b"ABCD");
+}
+
+#[test]
+fn backup_manifest_replication_reconciles_matching_partial_ack_without_replacement() {
+    let f = Fixture::new(false);
+    let manifest = f.manifest(&f.writer(vec![]));
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let a = "a:archive/manifest.json";
+    let b = "b:archive/manifest.json";
+    let targets = vec!["a:".to_owned(), "b:".to_owned()];
+    let claims = Arc::new(Mutex::new(BTreeSet::from([a.to_owned()])));
+    f.seed(a, &bytes);
+    let setup = |rules| {
+        let claims = Arc::clone(&claims);
+        f.writer(rules)
+            .with_write_reservations(Arc::new(move |address, _, _| {
+                Ok(claims.lock().unwrap().insert(address.to_owned()))
+            }))
+    };
+    let first = setup(vec![Rule {
+        operation: Operation::Write,
+        call: 1,
+        fault: Fault::LoseResponse(None),
+    }]);
+    assert!(
+        crate::manifest::replicate_manifest_bytes_with_storage(&first, &bytes, &targets, 2)
+            .is_err()
+    );
+    assert_eq!(f.bytes(a), bytes);
+    assert_eq!(f.bytes(b), bytes);
+    let retry = setup(vec![Rule {
+        operation: Operation::Write,
+        call: 1,
+        fault: Fault::Error(error(StorageErrorKind::Authentication)),
+    }]);
+    crate::manifest::replicate_manifest_bytes_with_storage(&retry, &bytes, &targets, 2).unwrap();
+    assert_eq!(claims.lock().unwrap().len(), 2);
+    let mut different = manifest;
+    different.created_unix += 1;
+    assert!(
+        crate::manifest::replicate_manifest_with_storage(&retry, &different, &targets, 1).is_err()
+    );
+    assert_eq!(f.bytes(a), bytes);
+    assert_eq!(f.bytes(b), bytes);
+}
+
+#[test]
+fn strict_backup_uses_fixed_routes_and_refuses_blind_replacement() {
+    assert!(StorageWriter::strict_backup(
+        StorageReader::rclone("no-rclone"),
+        Arc::new(|_, _, _| Ok(true))
+    )
+    .is_err());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let object = "test:archive/blob";
+    let id = BackendId::new("strict-backup-test").unwrap();
+    let memory = Arc::new(MemoryBackend::new(id));
+    let backend: Arc<dyn StorageBackend> = memory.clone();
+    let reader =
+        StorageReader::with_fixed_routes([(String::from("test"), backend)].into()).unwrap();
+    let issued = Arc::new(AtomicUsize::new(0));
+    let count = issued.clone();
+    let writer = StorageWriter::strict_backup(
+        reader,
+        Arc::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }),
+    )
+    .unwrap();
+    assert!(writer.ensure_destination("other:").is_err());
+    assert!(writer
+        .write_bytes("other:archive/blob", b"other", 4)
+        .is_err());
+    writer.write_bytes(object, b"original", 3).unwrap();
+    writer.write_bytes(object, b"original", 3).unwrap();
+    assert!(writer.write_bytes(object, b"tampered", 3).is_err());
+    assert!(writer.delete(object).is_err());
+    assert_eq!(issued.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.reader().read_metadata(object).unwrap(), b"original");
+    // The ordinary metadata optimization cannot bypass the backup journal.
+    let record = "test:archive/events/one.json";
+    writer.write_shared_record(record, b"record").unwrap();
+    writer.write_shared_record(record, b"record").unwrap();
+    assert!(writer.write_shared_record(record, b"change").is_err());
+    assert_eq!(issued.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.reader().read_metadata(record).unwrap(), b"record");
+
+    let marked = writer.with_dispatch_journal(
+        Arc::new(|_, _, _| bail!("invalid dispatch marker")),
+        Arc::new(|_, _, _| panic!("must not dispatch")),
+    );
+    assert!(marked.write_shared_record(record, b"record").unwrap_err().to_string().contains("invalid dispatch marker"));
+
+    let backend: Arc<dyn StorageBackend> = memory;
+    let reader =
+        StorageReader::with_fixed_routes([(String::from("test"), backend)].into()).unwrap();
+    let pending = StorageWriter::fixed_backup(reader)
+        .unwrap()
+        .with_dispatch_journal(
+            Arc::new(|_, _, _| Ok(true)),
+            Arc::new(|_, _, _| panic!("marked absent object must never be restaged or dispatched")),
+        );
+    let missing = "test:archive/absent-marked";
+    assert!(pending.write_shared_record(missing, b"cannot replay").is_err());
+    let error = pending
+        .write_bytes(missing, b"cannot replay", 4)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("no rewrite sent"));
+    assert!(pending
+        .reader()
+        .read_optional_metadata(missing)
+        .unwrap()
+        .is_none());
 }

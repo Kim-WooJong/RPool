@@ -110,6 +110,10 @@ pub(crate) struct Attr {
     pub(crate) directory: bool,
     /// Revision or intent id; changes whenever content changes.
     pub(crate) tag: String,
+    /// Modification time of this version when stored evidence gives one
+    /// (see `mount::file_times`); `None` for directories and unknown times,
+    /// which frontends report as the mount start time.
+    pub(crate) modified: Option<SystemTime>,
 }
 
 type MoveObserver = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
@@ -141,6 +145,8 @@ pub(crate) struct FsCore {
     path_moves: Mutex<Option<MoveObserver>>,
     native_opens_busy: Mutex<Option<MoveBusy>>,
     native_identity: Mutex<()>,
+    /// In-memory version times of this core (a leaf lock, see `times`).
+    pub(super) times: crate::mount::file_times::Book,
 }
 
 /// Locks `mutex`, mapping poisoning to an I/O error.
@@ -171,6 +177,7 @@ impl FsCore {
             path_moves: Mutex::new(None),
             native_opens_busy: Mutex::new(None),
             native_identity: Mutex::new(()),
+            times: Default::default(),
         })
     }
     /// Installed by the native frontend before requests are served. The
@@ -386,7 +393,11 @@ impl FsCore {
             let slot = self.slot(file)?;
             let mut generation = slot.lock()?;
             match generation.as_mut() {
-                Some(g) => g.truncate(&self.drive, 0)?,
+                Some(g) => {
+                    let truncated = g.truncate(&self.drive, 0);
+                    self.note_generation(g);
+                    truncated?
+                }
                 None => {
                     let ancestry = if self.peer {
                         let ancestry = match (split, &visible) {
@@ -491,18 +502,20 @@ impl FsCore {
             View::Snapshot(_) => None,
             View::Attached { .. } => self.unsealed_size(handle.file)?,
         };
+        let path = lock(&self.ids)?.path(handle.file);
         if let Some((size, tag)) = unsealed {
             return Ok(Attr {
                 id: Some(handle.file),
                 size,
                 directory: false,
+                modified: self.unsealed_time(path.as_deref(), &tag),
                 tag,
             });
         }
         let revision = match handle.view {
             View::Snapshot(revision) => Some(revision),
-            View::Attached { base } => match (self.peer, lock(&self.ids)?.path(handle.file)) {
-                (false, Some(path)) => self.visible(&path)?,
+            View::Attached { base } => match (self.peer, path.as_deref()) {
+                (false, Some(path)) => self.visible(path)?,
                 _ => base,
             },
         };
@@ -510,6 +523,9 @@ impl FsCore {
             id: Some(handle.file),
             size: revision.as_ref().map_or(0, |r| r.size()),
             directory: false,
+            modified: revision
+                .as_ref()
+                .and_then(|r| self.revision_time(path.as_deref(), r)),
             tag: revision.map(|r| r.id().to_string()).unwrap_or_default(),
         })
     }
@@ -637,7 +653,9 @@ impl FsCore {
             offset
                 .checked_add(bytes.len() as u64)
                 .context("write range overflow")?;
-            generation.write_at(drive, offset, bytes)
+            let written = generation.write_at(drive, offset, bytes);
+            self.note_generation(generation);
+            written
         })?;
         Ok(bytes.len())
     }
@@ -645,7 +663,9 @@ impl FsCore {
     /// Truncates or extends the file to `len` bytes through a write handle (starts a generation if needed).
     pub(crate) fn truncate(&self, handle: HandleId, len: u64) -> FsResult<()> {
         self.mutate(handle, len, |generation, drive| {
-            generation.truncate(drive, len)
+            let truncated = generation.truncate(drive, len);
+            self.note_generation(generation);
+            truncated
         })
     }
 

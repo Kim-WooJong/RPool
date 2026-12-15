@@ -97,9 +97,12 @@ fn block_text(reason: &str) -> &'static str {
 pub(super) fn show(ui: &mut egui::Ui, form: &mut MountForm) {
     let workspace = form.workspace.trim().to_owned();
     let running = form.session.is_running()
+        || form
+            .other_running()
+            .any(|s| super::sessions::workspaces_overlap(&s.workspace, &workspace))
         || crate::monitor::active_mounts()
             .iter()
-            .any(|entry| entry.workspace == workspace);
+            .any(|entry| super::sessions::workspaces_overlap(&entry.workspace, &workspace));
     let view = &mut form.pending_queue;
     view.poll();
     if view.pending.is_some() {
@@ -153,7 +156,7 @@ pub(super) fn show(ui: &mut egui::Ui, form: &mut MountForm) {
                 Some(Ok(found)) => found.clone(),
             };
             if found.rows.is_empty() {
-                theme::hint(ui, tr("No pending drive changes."));
+                theme::hint(ui, tr("No changes in the transfer queue. This does not check remote publication."));
                 return;
             }
             let eligible = found.rows.iter().filter(|row| row.blocked.is_none()).count();

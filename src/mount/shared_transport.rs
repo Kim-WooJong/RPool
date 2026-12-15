@@ -6,6 +6,7 @@
 //! `ObjectDir`).
 use crate::storage::{
     error::{StorageError, StorageErrorKind},
+    native_crypt::route::RecordCipher,
     rclone::RcloneContext,
     reader::StorageReader,
     traits::OperationContext,
@@ -15,6 +16,7 @@ use crate::utils::remote_join;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Time limit of one metadata listing or read. An account that does not
 /// answer (e.g. a broken route) fails the sync round with its name instead of
@@ -28,6 +30,7 @@ use super::metadata_limits::{
 };
 
 /// One remote metadata object directory (`<root>/<dir>/<id>.json`).
+#[derive(Clone)]
 pub(crate) struct SharedTransport {
     /// rclone binary.
     rclone: String,
@@ -35,6 +38,8 @@ pub(crate) struct SharedTransport {
     root: String,
     /// Pool destinations with `native_crypt`: RPool encrypts metadata itself.
     native_crypt: bool,
+    /// Set only on a per-chunk copy used for file event publication.
+    record_cipher: Option<Arc<RecordCipher>>,
     /// Object directory below `root` (`events` for every record family).
     dir: &'static str,
     /// Time limit of each listing or read ([`READ_TIMEOUT`]; shorter in tests).
@@ -103,6 +108,7 @@ impl SharedTransport {
             rclone: rclone.into(),
             root: root.trim_end_matches('/').into(),
             native_crypt: false,
+            record_cipher: None,
             dir: "events",
             read_timeout: READ_TIMEOUT,
         })
@@ -122,6 +128,14 @@ impl SharedTransport {
     pub(crate) fn with_native_crypt(mut self, native_crypt: bool) -> Self {
         self.native_crypt = native_crypt;
         self
+    }
+
+    /// A new key slot for this replica, dropped after at most one wave chunk.
+    pub(super) fn publication_chunk(&self) -> Self {
+        Self {
+            record_cipher: self.native_crypt.then(Arc::default),
+            ..self.clone()
+        }
     }
 
     /// Lists and reads every unseen object within the legacy bootstrap budget
@@ -175,10 +189,10 @@ impl SharedTransport {
             .root
             .split_once(':')
             .map_or(self.root.as_str(), |(r, _)| r);
-        anyhow::anyhow!(
+        error.context(format!(
             "{account}: drive metadata did not answer within {} s (slow or unreachable account)",
             self.read_timeout.as_secs()
-        )
+        ))
     }
 
     /// Body of [`Self::entries`]; every listing call gets its own deadline.
@@ -281,27 +295,34 @@ impl SharedTransport {
     /// with identical bytes is a no-op, different bytes are refused.
     pub(crate) fn publish(&self, id: &str, bytes: &[u8]) -> Result<()> {
         validate_event(id, bytes)?;
-        let storage = StorageWriter::for_pool(&self.rclone, self.native_crypt);
+        let storage = match &self.record_cipher {
+            Some(cipher) => StorageWriter::native_record(&self.rclone, cipher.clone()),
+            None => StorageWriter::for_pool(&self.rclone, self.native_crypt),
+        };
         storage.ensure_destination(&self.root)?;
+        self.publish_verified(&storage, id, bytes)?;
+        if self.record_cipher.is_some() {
+            // An observed binding change cannot count as an acknowledgement,
+            // even when an identical record already existed at the destination.
+            storage.ensure_destination(&self.root)?;
+        }
+        Ok(())
+    }
+
+    fn publish_verified(&self, storage: &StorageWriter, id: &str, bytes: &[u8]) -> Result<()> {
         let address = remote_join(&self.root, &format!("{}/{id}.json", self.dir));
-        match storage.reader().stat(&address) {
-            Ok(metadata) => {
-                if metadata.size != bytes.len() as u64 {
-                    bail!("existing shared event differs; refusing overwrite");
-                }
-                if storage.reader().read_metadata(&address)? != bytes {
-                    bail!("existing shared event differs; refusing overwrite");
-                }
-                return Ok(());
-            }
-            Err(error) if missing(&error) => {}
-            Err(error) => return Err(error),
+        if storage.reader().shared_record_exists(&address, bytes)? {
+            return Ok(());
         }
         // Cooperating concurrent writers can only publish identical bytes at this ID.
         // rclone offers no atomic create-if-absent; this is not protection against hostile writers.
-        // `write_bytes` already read the object back in full and checked its
-        // BLAKE3 against these bytes, so no second readback is needed.
-        storage.write_bytes(&address, bytes, 1)
+        // Both paths verify the upload by provider proof or full readback.
+        // Keep non-event metadata (including checkpoint pages) unchanged.
+        if self.dir == "events" {
+            storage.write_shared_record(&address, bytes)
+        } else {
+            storage.write_bytes(&address, bytes, 1)
+        }
     }
 }
 

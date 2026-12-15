@@ -22,6 +22,16 @@ pub(crate) fn duration(seconds: u64) -> String {
     }
 }
 
+/// An absolute clock with an explicit zone, shared by CLI and GUI. No system
+/// timezone subprocess or locale-dependent formatting on the UI thread.
+pub(crate) fn retry_time(unix: u64) -> String {
+    let (year, month, day) = super::history::civil_from_days((unix / 86_400) as i64);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        unix / 3600 % 24, unix / 60 % 60, unix % 60
+    )
+}
+
 /// `<duration> ago`, or `never` for `None`.
 fn ago(at: Option<u64>, now: u64) -> String {
     match at {
@@ -69,14 +79,14 @@ pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) ->
     );
     let Some(status) = status else {
         out.push_str(&format!(
-            "  started {}; no live status (mount starting, hung or from an older RPool)\n",
+            "  started {}; no live status (starting, stale, unreadable or mismatched sample)\n",
             ago(Some(entry.started_unix), now)
         ));
         return out;
     };
     let queue = &status.queue;
     out.push_str(&format!(
-        "  uptime {}  queue {} file(s) / {}{}  last sync {}\n",
+        "  uptime {}  queue {} change(s) / {}{}  last uploader pass {}\n",
         duration(status.uptime_seconds),
         queue.pending_files,
         format_bytes(queue.pending_bytes),
@@ -86,8 +96,50 @@ pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) ->
             .unwrap_or_default(),
         ago(status.last_sync_unix, now),
     ));
+    match &status.publication {
+        Some(p) => out.push_str(&format!(
+            "  local changes awaiting remote publication: {} file change(s), {} folder change(s); other PCs not checked\n",
+            p.unpublished.file_changes, p.unpublished.folder_changes
+        )),
+        None => out.push_str("  remote publication status unavailable; other PCs not checked\n"),
+    }
+    match &status.reception {
+        None => out.push_str("  incoming metadata: unavailable\n"),
+        Some(pull) => {
+            let age = ago(pull.last_success_unix.filter(|t| *t <= now), now);
+            out.push_str(&format!("  incoming metadata: last complete refresh {age}; interval {}s", pull.interval_seconds));
+            if let Some(start) = pull.in_progress_since_unix {
+                out.push_str(&format!("; checking since {}", ago(Some(start), now)));
+            }
+            if pull.stale(now) {
+                out.push_str("; WARNING: file list may be out of date");
+            }
+            out.push('\n');
+            if let Some(failure) = &pull.failure {
+                let latest = if failure.partial { "partial" } else { "failed" };
+                out.push_str(&format!("  {} incomplete refresh(es) since {}; latest {latest}\n", failure.consecutive, ago(Some(failure.since_unix), now)));
+                for issue in &failure.issues {
+                    if !pull.read_waits.iter().any(|w| w.issue == *issue && w.not_before_unix > now) {
+                        let location = issue.location(&status.remotes).unwrap_or_else(|| "unassigned".into());
+                        out.push_str(&format!("    {location}: {}\n", issue.cause.description()));
+                    }
+                }
+            }
+            for wait in pull.read_waits.iter().filter(|w| w.not_before_unix > now) {
+                let location = wait.issue.location(&status.remotes).unwrap_or_else(|| "unassigned".into());
+                out.push_str(&format!("    {location}: {}; automatic read paused until {}\n",
+                    wait.issue.cause.description(), retry_time(wait.not_before_unix)));
+            }
+            if let Some(t) = pull.next_retry_unix.filter(|&t| t > now) {
+                out.push_str(&format!("  earliest automatic refresh retry: {} (in {})\n",
+                    retry_time(t), duration(t - now)));
+            }
+        }
+    }
+    out.push_str(&super::phase::cli_text(status.phase_timing.as_ref()));
+    out.push_str("  open writes and OS/WebDAV caches not checked\n");
     if status.alerts.is_empty() {
-        out.push_str("  alerts: none\n");
+        out.push_str("  other alerts: none\n");
     } else {
         for alert in &status.alerts {
             out.push_str(&alert_line(alert, now));
@@ -177,6 +229,7 @@ mod tests {
             frontend: "dav".into(),
             pid: 42,
             started_unix: 900,
+            process_identity: None,
         };
         assert!(mount(&entry, None, 1000).contains("no live status"));
         let status = NetStatus {
@@ -214,6 +267,9 @@ mod tests {
                 oldest_pending_unix: Some(700),
                 items: None,
             },
+            publication: None,
+            reception: None,
+            phase_timing: None,
             last_sync_unix: Some(940),
             alerts: vec![Alert {
                 kind: AlertKind::Errors,
@@ -225,7 +281,9 @@ mod tests {
         let text = mount(&entry, Some(&status), 1000);
         let expected = [
             "Pool main  at /mnt/main  (dav, pid 42)",
-            "uptime 1h02m  queue 3 file(s) / 2.00 KiB (oldest 5m00s ago)  last sync 1m00s ago",
+            "uptime 1h02m  queue 3 change(s) / 2.00 KiB (oldest 5m00s ago)  last uploader pass 1m00s ago",
+            "remote publication status unavailable; other PCs not checked",
+            "open writes and OS/WebDAV caches not checked",
             "[ERRORS] dropbox_1_crypt: operations failed recently (since 30s ago)",
             "REMOTE",
             "dropbox_1_crypt:  dropbox  2.00 KiB/s  0 B/s     2.00 MiB  1.00 MiB  1.00 MiB  10 B",
@@ -234,5 +292,18 @@ mod tests {
         for part in expected {
             assert!(text.contains(part), "missing {part:?} in\n{text}");
         }
+        let mut modern = status;
+        modern.queue = QueueStatus::default();
+        modern.publication = Some(crate::monitor::model::Publication {
+            mount_id: entry.id.clone(),
+            control_key: None,
+            unpublished: crate::monitor::model::Backlog {
+                file_changes: 1,
+                folder_changes: 2,
+            },
+        });
+        let text = mount(&entry, Some(&modern), 1000);
+        assert!(text.contains("queue 0 change(s) / 0 B"));
+        assert!(text.contains("awaiting remote publication: 1 file change(s), 2 folder change(s); other PCs not checked"));
     }
 }

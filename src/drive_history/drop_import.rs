@@ -39,7 +39,7 @@ pub(crate) struct Target {
 
 pub(super) fn mounted(pool: &str) -> Result<MountEntry> {
     let dir = registry::registry_dir()?;
-    let mut entries = registry::list_read_only(&dir, registry::pid_alive)
+    let mut entries = registry::list_read_only(&dir, registry::presence)
         .into_iter()
         .filter(|mount| mount.pool == pool);
     let mount = entries

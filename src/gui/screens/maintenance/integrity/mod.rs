@@ -34,6 +34,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         Some(tr("Scrub stored shards, review degradation, and reconstruct recoverable Reed-Solomon groups.")),
     );
 
+        state.routines.show(ui, &state.settings.rclone);
         let card = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
             theme::card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());

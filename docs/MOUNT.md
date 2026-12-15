@@ -290,9 +290,81 @@ corrupt primary namespace fails closed instead of silently reverting.
   pending spool and uncertain uploads are kept and reported, never shown as
   uploaded. Use `--sync-only` to finish replication without mounting.
 
-A pool, a workspace (also nested) or a mountpoint is used by one mount at a
-time; the GUI and CLI refuse a second one and the GUI offers a free drive
-letter. `rpool mount monitor` lists running mounts and their traffic.
+A workspace (including overlapping parent or child paths) and a mountpoint can
+only be used by one mount at a time. To mount the same pool again in the GUI,
+choose **Add mount** on a running manual connection, then choose a different
+workspace and an unused drive letter or mount folder. Use a separate workspace,
+not a copy of a live workspace. An additional connection does not replace the
+saved connection or create another login approval. Show or unmount an individual
+run from **Mount sessions**; external mounts cannot be stopped from this list.
+A graceful unmount requests a stop; it does not mean all writes reached the cloud.
+
+### Reading the status before unmounting
+
+Save and close files first. **Drive**, **Monitoring** and `rpool mount monitor`
+distinguish two outgoing stages and one independent incoming check for each mount:
+
+- **Transfer queue** counts pending local writes and deletions, not unique
+  paths. A deletion may have no upload bytes.
+- **Awaiting remote publication** counts local file and folder changes whose
+  metadata publication has not yet been confirmed for all required replicas.
+  This can remain nonzero after the transfer queue empties. The last successful
+  uploader pass (`last_sync_unix` in JSON) is not a publication receipt.
+- **Incoming metadata** is this workspace's last complete remote file-list
+  refresh. It does not check the bytes of every file or any other PC. A real
+  scan with no changes counts; reading a cached list, waking the uploader,
+  finishing a transfer or publishing a change does not.
+
+These are snapshots, not a check of open writes, the OS/WebDAV cache, remote
+health or what another PC has received. An unavailable or stale sample is not
+zero. Older monitors can report queue data without `publication`. In JSON,
+`publication.unpublished.file_changes` and `folder_changes` refer to the same
+sample as `queue`; `publication.mount_id` identifies the registry run.
+If either outgoing stage is pending or unknown, keep the same workspace and its cache.
+Restart that connection or run **Sync now** with that workspace to retry, then
+check the destination PC separately. Unmount does not wait for publication.
+
+#### A list that might be out of date
+
+An incomplete pull warns immediately. A missing complete pull, a clock that
+went backwards past that pull, or no complete pull for three configured
+intervals (at least 60 seconds; normally 90 seconds) also warns. A slow scan
+can trigger this warning even without an error. This is different from a
+monitor sample older than 10 seconds: that sample is **unavailable**.
+The last complete refresh stays visible through failures and retries. A later
+complete pull clears the warning. A pull that started earlier cannot clear a
+newer result. All of this is per open drive, not durable history.
+
+`rpool mount monitor --json` adds optional `status.reception` on registered
+mounts. It contains `interval_seconds`, `last_success_unix`,
+`in_progress_since_unix` and optional `failure` (`since_unix`, `consecutive`,
+`partial`, `issues`). Partial means the ordinary reader could continue with
+usable data but could not process all listed records. The failure series counts
+accepted incomplete rounds, not individual network calls. `issues` describes
+the latest incomplete round, not every provider's health. A required listing
+still stops at the first failure. `replica` is one-based in the workspace's
+bound metadata roots, and `remote_row` is a one-based reference to `remotes`
+only when the alias matches uniquely. A missing field in an older client is
+not evidence of success. A new mount starts with a new observation.
+
+If the initial required scan fails, the mount does not open. The GUI can
+show the failed store number and reason using a private, run-specific startup
+notice. HTTP 403 alone does not identify a permissions error or prove a rate
+limit. Check access and provider notices; do not remove a destination or
+reset the workspace to silence the warning. No new automatic retry is implied.
+
+When the same pool has multiple workspaces mounted, pool-only history requests
+require an explicit workspace and the GUI Explorer does not guess a local
+workspace. Use CLI and GUI binaries from the same release on this PC: an older
+tool may silently select the first mount in a pool. Physical drive cleanup and pool changes are deferred while an
+additional GUI mount runs or an unsettled tracked workspace still has local
+writes, unreconciled cache data, or cannot be verified. Reopen and sync the same
+workspace, then unmount it cleanly before retiring its folder. A proved-clean
+closed workspace no longer blocks maintenance; a clean read cache is not a write.
+Login mounts still exclude another local mount of
+their pool. `rpool mount monitor` lists registered mounts and their traffic; on
+Windows a reused PID no longer proves that the old mount is active. An uncertain
+legacy registration can still reserve its resources.
 
 ## Changing the pool
 

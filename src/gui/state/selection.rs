@@ -52,8 +52,10 @@ pub(crate) enum StorageSection {
 /// Sub-sections of [`Page::Maintenance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MaintenanceSection {
-    /// Verify and status of single archives.
+    /// Protection overview, file exposure and recovery evidence.
     #[default]
+    Protection,
+    /// Verify and status of single archives.
     Archive,
     /// Shard integrity checks across the pool.
     Integrity,

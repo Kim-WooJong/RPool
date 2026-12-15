@@ -160,7 +160,13 @@ fn unmounting_one_pool_leaves_the_other_running() {
     let (stop_a, stop_b) = (a.path().join("stop"), b.path().join("stop"));
     mount(&mut form, &mut settings, "A", "/ws/A", "/mnt/A", Some(a));
     mount(&mut form, &mut settings, "B", "/ws/B", "/mnt/B", Some(b));
-    form.stop_pool("A").unwrap();
+    let a_id = form
+        .mounted_sessions()
+        .iter()
+        .find(|s| s.pool == "A")
+        .unwrap()
+        .id;
+    form.stop_session(a_id).unwrap();
     assert!(stop_a.exists() && !stop_b.exists());
     let stopping: Vec<_> = form
         .mounted_sessions()
@@ -171,13 +177,14 @@ fn unmounting_one_pool_leaves_the_other_running() {
 
     // A's process exits in the background; B keeps running and stays shown.
     form.background
-        .get_mut("A")
+        .get_mut(&a_id)
         .unwrap()
         .runner
         .fake_finish(true);
     form.poll();
     assert_eq!(running_pools(&form), ["B"]);
-    assert_eq!(form.finished_background(), ["A"]);
+    assert_eq!(form.finished_background()[0].0, a_id);
+    assert_eq!(form.finished_background()[0].1.pool, "A");
     assert!(form.is_running());
     // Showing A again presents its result; its stopped session is then dropped.
     form.select_pool("A".into(), &mut settings);
@@ -186,6 +193,275 @@ fn unmounting_one_pool_leaves_the_other_running() {
     form.select_pool("B".into(), &mut settings);
     assert!(form.finished_background().is_empty());
     assert_eq!(running_pools(&form), ["B"]);
+}
+
+#[test]
+fn additional_same_pool_sessions_stop_by_run_and_keep_default_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let a = tempfile::tempdir_in(root.path()).unwrap();
+    let b = tempfile::tempdir_in(root.path()).unwrap();
+    let (stop_a, stop_b) = (a.path().join("stop"), b.path().join("stop"));
+    let wa = root.path().join("workspace-a").display().to_string();
+    let wb = root.path().join("workspace-b").display().to_string();
+    let mut settings = GuiSettings::default();
+    let mut form = MountForm::from_settings(&settings);
+    mount(&mut form, &mut settings, "A", &wa, "R:", Some(a));
+    let a_id = form.session.id;
+    form.session.notice = Some("primary notice".into());
+    form.add_mount_draft(&mut settings);
+    assert!(form.additional && form.workspace.is_empty() && !form.is_running());
+    assert_eq!(settings.mount_profiles["A"].workspace, wa);
+    form.workspace = wa.clone();
+    form.mountpoint = "S:".into();
+    assert_eq!(form.conflict(0), Some(Conflict::Workspace("A".into())));
+    form.workspace = wb.clone();
+    form.mountpoint = "r:/".into();
+    assert!(matches!(form.conflict(0), Some(Conflict::Mountpoint(_, _))));
+    form.mountpoint = "S:".into();
+    assert_eq!(form.conflict(0), None);
+    assert_eq!(form.conflict(6), Some(Conflict::Pool("A".into())));
+    assert_eq!(form.conflict_for(0, true), Some(Conflict::Pool("A".into())));
+    form.save_mount_settings(&mut settings).unwrap();
+    assert_eq!(settings.mount_profiles["A"].workspace, wa);
+    form.session = MountSession::fake_running(spec("A", &wb, "S:"), Some(b));
+    let b_id = form.session.id;
+    assert_ne!(a_id, b_id);
+    assert_eq!(form.mounted_sessions().len(), 2);
+    form.select_session(a_id, &mut settings);
+    assert_eq!(form.workspace, wa);
+    assert_eq!(form.session.notice.as_deref(), Some("primary notice"));
+    form.stop_session(b_id).unwrap();
+    assert!(stop_b.exists() && !stop_a.exists());
+    assert_eq!(form.session.id, a_id);
+    form.background
+        .get_mut(&b_id)
+        .unwrap()
+        .runner
+        .fake_finish(true);
+    form.poll();
+    form.select_session(b_id, &mut settings);
+    assert_eq!(form.workspace, wb);
+    assert!(form.additional);
+    form.select_session(a_id, &mut settings);
+    form.add_mount_draft(&mut settings);
+    let restarted = tempfile::tempdir_in(root.path()).unwrap();
+    let restarted_stop = restarted.path().join("stop");
+    form.session = MountSession::fake_running(spec("A", &wb, "S:"), Some(restarted));
+    assert!(form.stop_session(b_id).is_err());
+    assert!(!restarted_stop.exists() && !stop_a.exists());
+    assert_eq!(settings.mount_profiles["A"].workspace, wa);
+}
+
+#[test]
+fn auto_dav_fallback_uses_the_observed_frontend_but_never_an_unrelated_child() {
+    use crate::cli::Frontend;
+    use crate::gui::screens::monitoring::{sample, MonitoringState};
+    let now = 1_750_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let control = tempfile::tempdir_in(root.path()).unwrap();
+    let key = crate::monitor::model::control_key(&control.path().join("stop"));
+    let workspace = root.path().join("a").join("..").join("b");
+    let mut form = MountForm::default();
+    let mut launch = spec("family", workspace.to_str().unwrap(), "R:");
+    launch.frontend = Some(Frontend::Fuse);
+    form.session = MountSession::fake_running(launch, Some(control));
+    form.session.runner.fake_child_started(4242);
+    let id = form.session.id;
+    let mut entry = sample::entry("a1", "family", "R:", "dav");
+    entry.workspace = std::path::absolute(&workspace)
+        .unwrap()
+        .display()
+        .to_string();
+    let mut monitoring = MonitoringState::default();
+    monitoring.reconcile(vec![entry]);
+    let mut status = sample::family_status(now);
+    status.publication.as_mut().unwrap().control_key = Some(key);
+    monitoring.mounts[0].record(Some(status));
+    form.session.profile = Some(crate::gui::settings::MountProfile {
+        frontend: Frontend::Auto,
+        native_read_only: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        form.delivery(id, &monitoring, now).unwrap().frontend,
+        "WebDAV"
+    );
+    form.session.profile.as_mut().unwrap().native_read_only = true;
+    assert!(form.delivery(id, &monitoring, now).is_none());
+    form.session.profile.as_mut().unwrap().native_read_only = false;
+    form.session.profile.as_mut().unwrap().frontend = Frontend::Fuse;
+    assert!(form.delivery(id, &monitoring, now).is_none());
+    form.session.profile.as_mut().unwrap().frontend = Frontend::Auto;
+    monitoring.mounts[0].entry.mountpoint = "S:".into();
+    assert!(form.delivery(id, &monitoring, now).is_none());
+    monitoring.mounts[0].entry.mountpoint = "R:".into();
+    monitoring.mounts[0].entry.workspace.push_str("-other");
+    assert!(form.delivery(id, &monitoring, now).is_none());
+}
+
+#[test]
+fn delivery_is_bound_to_the_exact_run_and_cannot_redirect_a_stop() {
+    use super::status_bar::unmount_hint;
+    use crate::gui::screens::monitoring::{sample, MonitoringState};
+    use crate::monitor::model::control_key;
+    let now = 1_750_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let a = tempfile::tempdir_in(root.path()).unwrap();
+    let b = tempfile::tempdir_in(root.path()).unwrap();
+    let stop_a = a.path().join("stop");
+    let stop_b = b.path().join("stop");
+    let wa = root.path().join("one").display().to_string();
+    let wb = root.path().join("two").display().to_string();
+    let mut form = MountForm::default();
+    form.session = MountSession::fake_running(spec("family", &wa, "R:"), Some(a));
+    let a_id = form.session.id;
+    let mut other = MountSession::fake_running(spec("family", &wb, "S:"), Some(b));
+    other.runner.fake_child_started(4243);
+    let b_id = other.id;
+    form.background.insert(b_id, other);
+    let mut one = sample::entry("a1", "family", "r:/", "dav");
+    one.workspace = wa;
+    let mut two = sample::entry("b2", "family", "S:", "dav");
+    two.workspace = wb;
+    two.pid = 4243;
+    let mut monitoring = MonitoringState::default();
+    monitoring.reconcile(vec![two.clone(), one.clone()]);
+    let mut first = sample::family_status(now);
+    first.queue = Default::default();
+    first.publication.as_mut().unwrap().control_key = Some(control_key(&stop_a));
+    let mut second = sample::family_status(now);
+    let p = second.publication.as_mut().unwrap();
+    p.mount_id = two.id.clone();
+    p.control_key = Some(control_key(&stop_b));
+    p.unpublished = Default::default();
+    monitoring.mounts[0].record(Some(second.clone()));
+    monitoring.mounts[1].record(Some(first.clone()));
+    assert!(form.delivery(a_id, &monitoring, now).is_none()); // not started
+    form.session.runner.fake_child_started(4242);
+    let view_a = form.delivery(a_id, &monitoring, now).unwrap();
+    let view_b = form.delivery(b_id, &monitoring, now).unwrap();
+    assert_eq!(view_a.queue, "Transfer queue: 0 (0 B)");
+    assert!(view_a.publication.contains("file changes 3"));
+    assert!(view_b.queue.contains("37 "));
+    assert!(view_b.publication.contains("file changes 0"));
+    assert_eq!((view_a.waiting, view_b.waiting), (Some(true), Some(true)));
+    assert!(unmount_hint(Some(&view_a)).contains("Keep this workspace"));
+    assert!(unmount_hint(None).contains("Keep this workspace"));
+    second.queue = Default::default();
+    monitoring.mounts[0].record(Some(second.clone()));
+    let zero = form.delivery(b_id, &monitoring, now).unwrap();
+    assert_eq!(zero.waiting, Some(false));
+    assert!(unmount_hint(Some(&zero)).contains("does not wait"));
+    assert!(form.delivery(a_id, &monitoring, now + 11).is_none());
+    assert!(form.delivery(a_id, &monitoring, now - 1).is_none());
+    monitoring.mounts[1].record(Some(second)); // different registry run
+    assert!(form.delivery(a_id, &monitoring, now).is_none());
+    let mut reused = first.clone();
+    reused.publication.as_mut().unwrap().control_key = Some(control_key(&stop_b));
+    monitoring.mounts[1].record(Some(reused)); // reused PID, even the same target
+    assert!(form.delivery(a_id, &monitoring, now).is_none());
+    let mut legacy = first.clone();
+    legacy.publication = None;
+    monitoring.mounts[1].record(Some(legacy));
+    assert!(form.delivery(a_id, &monitoring, now).is_none());
+    monitoring.mounts[1].record(Some(first));
+    monitoring.mounts[1].entry.pid += 1;
+    assert!(form.delivery(a_id, &monitoring, now).is_none());
+    monitoring.mounts[1].entry = one.clone();
+    let mut duplicate = one.clone();
+    duplicate.id = "ambiguous".into();
+    monitoring.reconcile(vec![two, one, duplicate]);
+    assert!(form.delivery(a_id, &monitoring, now).is_none());
+    assert!(!stop_a.exists() && !stop_b.exists());
+    form.stop_session(b_id).unwrap();
+    assert!(stop_b.exists() && !stop_a.exists());
+    assert!(!form.session.stopping);
+}
+
+#[test]
+fn starting_again_replaces_the_run_id_and_only_manual_extra_mounts_use_the_guard() {
+    use clap::Parser;
+    let work = tempfile::tempdir().unwrap();
+    let workspace = work.path().display().to_string();
+    let mut form = MountForm::default();
+    form.pool = "A".into();
+    form.workspace = workspace.clone();
+    form.mountpoint = "S:".into();
+    let extra_flag = "--additional-gui-mount";
+    assert!(!form
+        .action_args(0, work.path())
+        .unwrap()
+        .iter()
+        .any(|arg| arg == extra_flag));
+    form.additional = true;
+    assert!(form
+        .action_args(0, work.path())
+        .unwrap()
+        .iter()
+        .any(|arg| arg == extra_flag));
+    for action in [1, 2, 6] {
+        assert!(!form
+            .action_args(action, work.path())
+            .unwrap()
+            .iter()
+            .any(|arg| arg == extra_flag));
+    }
+    assert!(crate::cli::Cli::try_parse_from([
+        "rpool",
+        "mount",
+        "--pool=A",
+        "--workspace",
+        &workspace,
+        "--mountpoint=S:",
+        "--additional-gui-mount",
+        "--login-mount",
+    ])
+    .is_err());
+
+    let snapshot = spec("A", &workspace, "S:");
+    form.session.runner.fake_running("first");
+    form.session
+        .started(tempfile::tempdir().unwrap(), snapshot.clone(), 0);
+    let old = form.session.id;
+    form.session.runner.fake_finish(true);
+    form.poll();
+    let next = tempfile::tempdir().unwrap();
+    let next_stop = next.path().join("stop");
+    form.session.runner.fake_running("second");
+    form.session.started(next, snapshot, 0);
+    assert_ne!(old, form.session.id);
+    assert!(form.stop_session(old).is_err());
+    assert!(!next_stop.exists());
+    form.stop_session(form.session.id).unwrap();
+    assert!(next_stop.exists());
+}
+
+#[test]
+fn monitor_workspace_does_not_inherit_another_connections_worker_or_imports() {
+    let root = tempfile::tempdir().unwrap();
+    let primary = root.path().join("primary").display().to_string();
+    let extra = root.path().join("extra").display().to_string();
+    let mut settings = GuiSettings::default();
+    settings.mount_profiles.insert(
+        "P".into(),
+        crate::gui::settings::MountProfile {
+            workspace: primary.clone(),
+            pc_name: "primary-worker".into(),
+            manifests: vec!["primary-only.json".into()],
+            mountpoint: "R:".into(),
+            ..Default::default()
+        },
+    );
+    let mut form = MountForm::from_settings(&settings);
+    form.manage_pending_workspace("P".into(), extra.clone(), &mut settings);
+    assert_eq!(form.workspace, extra);
+    assert!(form.additional && form.pc_name.is_empty() && form.manifests.is_empty());
+    assert_eq!(settings.mount_profiles["P"].pc_name, "primary-worker");
+    form.manage_pending_workspace("P".into(), primary.clone(), &mut settings);
+    assert_eq!(form.workspace, primary);
+    assert!(!form.additional);
+    assert_eq!(form.pc_name, "primary-worker");
+    assert_eq!(form.manifests, ["primary-only.json"]);
 }
 
 #[test]

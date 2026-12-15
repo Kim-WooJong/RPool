@@ -3,11 +3,15 @@
 //! finds running (also ones started from the CLI); nothing for unmounted
 //! pools.
 mod chart;
+pub(crate) mod delivery;
 mod format;
 mod history;
 mod history_view;
 mod live_view;
+mod phase_view;
+mod routes;
 mod queue_view;
+pub(crate) mod reception;
 mod ring;
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod sample;
@@ -21,11 +25,11 @@ mod tests;
 pub(crate) use format::rate as format_rate;
 pub(crate) use state::{CardTab, MonitoringState};
 
-use crate::gui::i18n::tr;
+use crate::gui::i18n::{tr, trf};
 use crate::gui::state::{GuiState, Page};
 use crate::gui::task::TaskRunner;
 use crate::gui::theme;
-use crate::gui::widgets::{status_badge, StatusTone};
+use crate::gui::widgets::{StatusTone, status_badge};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -40,9 +44,9 @@ pub(crate) fn state_poll_interval() -> Duration {
 /// an Open Drive button when none). Called by the app for the Monitoring page.
 pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &TaskRunner) {
     let now = Instant::now();
-    let now_unix = crate::utils::now_unix();
     let monitoring = &mut state.monitoring;
     monitoring.poll(now);
+    let now_unix = crate::utils::now_unix();
     // Statuses change every second; the "Uploading" dot pulses.
     ui.ctx().request_repaint_after(if monitoring.busy() {
         Duration::from_millis(100)
@@ -56,11 +60,11 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &TaskRunner) {
             ui,
             tr("Monitoring"),
             Some(tr(
-                "Live and past network traffic of every mounted pool, per cloud account.",
+                "Check pending changes, phase timings, and account traffic for mounted pools.",
             )),
         );
-        let has_task_traffic = task_traffic(ui, task);
         if monitoring.mounts.is_empty() {
+            let has_task_traffic = task_traffic(ui, task);
             if has_task_traffic {
                 return;
             }
@@ -82,12 +86,20 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &TaskRunner) {
             );
             return;
         }
+        let selected = select_mount(ui, monitoring);
         for index in 0..monitoring.mounts.len() {
+            if selected
+                .as_ref()
+                .is_some_and(|id| id != &monitoring.mounts[index].entry.id)
+            {
+                continue;
+            }
             if mount_card(ui, monitoring, index, now, now_unix) {
                 let entry = &monitoring.mounts[index].entry;
                 manage_pending = Some((entry.pool.clone(), entry.workspace.clone()));
             }
         }
+        task_traffic(ui, task);
     });
     if open_drive {
         state.page = Page::Drive;
@@ -115,7 +127,7 @@ fn task_traffic(ui: &mut egui::Ui, runner: &TaskRunner) -> bool {
         |ui| {
             for remote in &task.progress.storage_traffic {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(&remote.remote);
+                    wrapped(ui, egui::RichText::new(&remote.remote).strong());
                     if remote.last_upload_storage_full {
                         status_badge(ui, tr("Storage full"), StatusTone::Error);
                     } else if remote.capacity_no_space {
@@ -126,7 +138,8 @@ fn task_traffic(ui: &mut egui::Ui, runner: &TaskRunner) -> bool {
                     }
                 });
                 if let Some(error) = &remote.last_upload_error {
-                    ui.label(
+                    wrapped(
+                        ui,
                         egui::RichText::new(error)
                             .small()
                             .color(theme::pal(ui).danger),
@@ -145,9 +158,62 @@ fn task_traffic(ui: &mut egui::Ui, runner: &TaskRunner) -> bool {
     true
 }
 
-/// One mount card: header badges, live summary, Live / History tabs, and the
-/// tab's content; stores the chosen tab and range and starts a history load
-/// when the History tab is shown.
+/// The selection belongs to the page session, not a workspace setting.
+fn select_mount(ui: &mut egui::Ui, monitoring: &MonitoringState) -> Option<String> {
+    let key = egui::Id::new("performance-mount-filter");
+    let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(key));
+    if monitoring.mounts.len() < 2
+        || selected
+            .as_ref()
+            .is_some_and(|id| !monitoring.mounts.iter().any(|mount| &mount.entry.id == id))
+    {
+        selected = None;
+    }
+    if monitoring.mounts.len() >= 2 {
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            wrapped(ui, egui::RichText::new(tr("Show mounts")).strong());
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(selected.is_none(), tr("All mounts"))
+                    .clicked()
+                {
+                    selected = None;
+                }
+                for mount in &monitoring.mounts {
+                    let label = trf(
+                        "{pool} · {mount}",
+                        &[
+                            ("pool", &mount.entry.pool),
+                            ("mount", &mount.entry.mountpoint),
+                        ],
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(label)
+                                .selected(selected.as_ref() == Some(&mount.entry.id))
+                                .wrap(),
+                        )
+                        .clicked()
+                    {
+                        selected = Some(mount.entry.id.clone());
+                    }
+                }
+            });
+        });
+        ui.add_space(theme::SUBSECTION_GAP);
+    }
+    ui.ctx().data_mut(|data| {
+        if let Some(id) = &selected {
+            data.insert_temp(key, id.clone());
+        } else {
+            data.remove::<String>(key);
+        }
+    });
+    selected
+}
+
+/// The live snapshot gates live, queue and phase data; history is independent.
 fn mount_card(
     ui: &mut egui::Ui,
     monitoring: &mut MonitoringState,
@@ -157,49 +223,63 @@ fn mount_card(
 ) -> bool {
     let mount = &monitoring.mounts[index];
     let view = view_model::mount_view(&mount.entry, mount.status.as_ref(), now_unix);
-    let subtitle = view.mountpoint.clone();
     let mut tab = mount.tab;
     let mut range = mount.range;
     let mut manage_pending = false;
     ui.push_id(("monitoring-card", &mount.entry.id), |ui| {
-        theme::card_section(
-            ui,
-            &view.pool,
-            Some(&subtitle),
-            |ui| {
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            wrapped(
+                ui,
+                egui::RichText::new(&view.pool)
+                    .size(theme::CARD_TITLE_SIZE)
+                    .strong(),
+            );
+            caption(ui, &view.mountpoint);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, &view.frontend);
                 if let Some(live) = &view.live {
                     live_view::activity_badge(ui, live.activity);
+                    caption(ui, &live.delivery.sampled);
                 }
-                status_badge(ui, &view.frontend, StatusTone::Neutral);
-            },
-            |ui| {
-                let Some(live) = &view.live else {
-                    theme::hint(ui, tr("Waiting for live status from the mount…"));
-                    return;
-                };
-                live_view::summary(ui, live);
-                ui.add_space(theme::SUBSECTION_GAP);
-                theme::tabs(
-                    ui,
-                    &mut tab,
-                    &[
-                        (CardTab::Live, tr("Live")),
-                        (CardTab::Queue, tr("Queue")),
-                        (CardTab::History, tr("History")),
-                    ],
-                );
-                let mount = &monitoring.mounts[index];
-                match tab {
-                    CardTab::Live => live_view::remotes(ui, live, &mount.rings, now_unix),
-                    CardTab::Queue => {
-                        manage_pending =
-                            queue_view::show(ui, &mount.status.as_ref().unwrap().queue, now_unix)
-                    }
-                    CardTab::History => range = history_view::show(ui, range, &mount.history),
+            });
+            ui.add_space(theme::SUBSECTION_GAP);
+            let fresh = view.live.as_ref().zip(mount.status.as_ref());
+            if let Some((live, status)) = fresh {
+                if live_view::overview(ui, live, status, now_unix) {
+                    tab = CardTab::Queue;
                 }
-            },
-        );
+            } else {
+                wrapped(ui, tr("Waiting for live status from the mount…"));
+                caption(ui, tr("Transfer and publication status unavailable"));
+            }
+            ui.add_space(theme::SUBSECTION_GAP);
+            theme::tabs(
+                ui,
+                &mut tab,
+                &[
+                    (CardTab::Live, tr("Live")),
+                    (CardTab::Queue, tr("Queue")),
+                    (CardTab::Phases, tr("Phase timings")),
+                    (CardTab::History, tr("History")),
+                ],
+            );
+            match (tab, fresh) {
+                (CardTab::History, _) => range = history_view::show(ui, range, &mount.history),
+                (CardTab::Live, Some((live, status))) => {
+                    live_view::remotes(ui, live, status, &mount.rings, now_unix)
+                }
+                (CardTab::Queue, Some((_, status))) => {
+                    manage_pending = queue_view::show(ui, &status.queue, now_unix)
+                }
+                (CardTab::Phases, Some((live, _))) => {
+                    phase_view::show(ui, live.phase_timing.as_ref())
+                }
+                _ => caption(ui, tr("This view needs a current mount sample.")),
+            }
+        });
     });
+    ui.add_space(theme::SUBSECTION_GAP + 4.0);
     let mount = &mut monitoring.mounts[index];
     mount.tab = tab;
     mount.range = range;
@@ -207,4 +287,13 @@ fn mount_card(
         monitoring.ensure_history(index, now, now_unix);
     }
     manage_pending
+}
+
+fn wrapped(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
+    ui.add(egui::Label::new(text).wrap());
+}
+
+fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
+    let color = theme::pal(ui).muted;
+    wrapped(ui, egui::RichText::new(text).small().color(color));
 }

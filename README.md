@@ -1,6 +1,8 @@
-# RPool v2.25.1
+# RPool v2.26.0-rc.1
 
-This patch avoids false WebDAV read conflicts when the exact local bytes already read are published under a new ID. It distinguishes genuinely changed revisions from storage failures and does not automatically reopen a changed file through rclone/NFS. See [WebDAV revision reads](docs/MOUNT.md#webdav-revision-reads) and the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.1).
+**Development prerelease.** Use a disposable pool and the same RC on every test PC. [v2.25.1](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.1) remains the stable release. This RC adds a [task-oriented GUI](docs/GUI_WORKFLOWS.md), independent manual mount sessions, reception and publication diagnostics, shared collections, offline copies and disk-change planning. Offline copies are plaintext. [Resumable backup](docs/PC_FOLDER_BACKUP.md) is opt-in for qualified pinned SFTP destinations on macOS and Linux only; it is not a qualification of any particular provider. See the [RC release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.26.0-rc.1).
+
+**RPool v2.25.1** avoids false WebDAV read conflicts when the exact local bytes already read are published under a new ID. It distinguishes genuinely changed revisions from storage failures and does not automatically reopen a changed file through rclone/NFS. See [WebDAV revision reads](docs/MOUNT.md#webdav-revision-reads).
 
 **RPool v2.25.0** adds manual encrypted incremental PC folder backups, the File Explorer, and explicit shared-drive conflict resolution. Upgrade all PCs sharing a drive together before using the new drive features. Keep experimental move lineage off in production. See the [release notes](https://github.com/Kim-WooJong/RPool/releases/tag/v2.25.0) and [mount guide](docs/MOUNT.md#upgrade-a-shared-pool-to-2250).
 
@@ -852,8 +854,10 @@ preserved formats are listed in
   coherence. Empty folders sync between PCs running 2.18.0 or later; older
   versions keep syncing files but do not see or publish them. Drive payload
   history accumulates until it is reclaimed.
-- Several pools can be mounted at once, but a pool, workspace (also nested) or
-  mountpoint is used by one mount at a time.
+- The development GUI can manually mount one pool more than once using
+  independent workspaces and mountpoints. Overlap is still refused. Login
+  mounts do not opt in. See [mount status and limits](docs/MOUNT.md#reading-the-status-before-unmounting)
+  before mixing versions or interpreting an empty upload queue.
 - The WinFsp frontend, the Windows seal/flush fix and the Windows rclone daemon
   path are compiled for Windows but not yet run on Windows. On macOS the
   macFUSE kernel backend is tested with local test remotes; its FSKit backend
@@ -869,6 +873,17 @@ preserved formats are listed in
 - `rclone about` support varies by backend; unsupported values show `n/a`.
 - Reed-Solomon protects shards inside each coding group. It does not replace
   backups, account recovery or independent copies of the manifest.
+
+## Current development work (not a release)
+
+The [console guide](docs/GUI_WORKFLOWS.md) explains the home, session controls,
+offline copies, protection reports, disk-change comparison and latency views.
+
+Read the [status and next steps](ROADMAP.md#development-checkout-implemented-not-a-release-declaration)
+before deploying. The [offline viewer](docs/OFFLINE.md) uses explicit plaintext
+pins, [session schedules](docs/SESSION_MAINTENANCE.md) require opt-in, and
+[disk-change plans](docs/DISK_CHANGE.md) never authorize deleting originals.
+Streaming, capacity and receipt indicators are evidence, not a backup guarantee.
 
 ## Development
 

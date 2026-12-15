@@ -4,7 +4,8 @@
 //! acknowledged write never waits for a metadata pull or the interval: the
 //! uploader (`upload_worker`) is woken by the write itself. Each periodic
 //! worker runs at most once at a time.
-//! An idle mount therefore downloads only metadata each interval: the event
+//! A read-only native mount polls only the metadata pull. An idle writable
+//! mount therefore downloads only metadata each interval: the event
 //! listings of the pull (records other PCs added are fetched once) and the
 //! capacity `about` call. Uploaded shards are read back once; later re-checks in
 //! the same process only stat them (`storage::verified`).
@@ -90,10 +91,18 @@ impl Periodic {
     }
     /// Reaps a finished job, then starts `start()` when due and nothing is running.
     fn poll(&mut self, start: impl FnOnce() -> JoinHandle<()>) -> Result<()> {
+        self.poll_if(|| true, start)
+    }
+    /// Reap before admission so a just-finished failure cannot race the check.
+    fn poll_if(
+        &mut self,
+        ready: impl FnOnce() -> bool,
+        start: impl FnOnce() -> JoinHandle<()>,
+    ) -> Result<()> {
         if self.job.as_ref().is_some_and(|j| j.is_finished()) {
             self.join()?;
         }
-        if self.job.is_none() && self.due() {
+        if self.job.is_none() && self.due() && ready() {
             self.job = Some(start());
             self.last = Some(Instant::now());
         }
@@ -171,6 +180,38 @@ impl Maintenance {
     }
     pub(super) fn enable_local_copy(&mut self, core: Arc<super::fs_core::FsCore>, id: String) {
         self.local_copy = Some((core, id));
+    }
+
+    /// The only periodic work for a read-only native mount. Refresh the local
+    /// namespace without syncing pending writes or running any other upkeep.
+    pub(super) fn poll_pull(
+        &mut self,
+        drive: &Arc<VirtualDrive>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        // Never turn a held required replica into a successful empty list.
+        // No new worker, attempt, error count or cadence advance while held;
+        // the mount loop can still cancel or run unrelated upkeep immediately.
+        let ready = || !cancelled.load(Ordering::Acquire) && drive.reception.periodic_ready();
+        self.pull.poll_if(ready, || {
+            let (drive, cancelled) = (drive.clone(), cancelled.clone());
+            let last = self.pull_error.clone();
+            std::thread::spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let error = drive.pull().err().map(|e| format!("{e:#}"));
+                let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(text) = &error {
+                    if last.as_ref() != Some(text) {
+                        eprintln!("Cloud metadata refresh pending: {text}");
+                    }
+                }
+                *last = error;
+            })
+        })?;
+        drive.reception.schedule(self.pull.last, self.pull.interval);
+        Ok(())
     }
 
     /// Starts whichever worker is due; `report` refreshes and publishes capacity.
@@ -252,23 +293,7 @@ impl Maintenance {
                 self.interval,
             ));
         }
-        self.pull.poll(|| {
-            let (drive, cancelled) = (drive.clone(), cancelled.clone());
-            let last = self.pull_error.clone();
-            std::thread::spawn(move || {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let error = drive.pull().err().map(|e| format!("{e:#}"));
-                let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(text) = &error {
-                    if last.as_ref() != Some(text) {
-                        eprintln!("Cloud metadata refresh pending: {text}");
-                    }
-                }
-                *last = error;
-            })
-        })?;
+        self.poll_pull(drive, cancelled)?;
         self.compaction.poll(|| {
             let (drive, cancelled) = (drive.clone(), cancelled.clone());
             std::thread::spawn(move || {
@@ -418,6 +443,104 @@ fn compact(drive: &VirtualDrive) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_pull_does_not_spawn_advance_or_count_a_failure() {
+        use crate::monitor::reception::{Cause, Issue};
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Arc::new(crate::mount::virtual_drive::fixture(dir.path()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut maintenance = Maintenance::new(Duration::ZERO);
+        drive.reception.begin().finish(false, BTreeSet::from([
+            Issue::unlocated(Cause::RequestLimit),
+        ]));
+        let before = maintenance.pull.last;
+        for _ in 0..3 {
+            maintenance.poll_pull(&drive, &cancelled).unwrap();
+            assert!(maintenance.pull.job.is_none());
+            assert_eq!(maintenance.pull.last, before);
+        }
+        let status = drive.reception.snapshot(0).unwrap();
+        assert_eq!(status.failure.unwrap().consecutive, 1);
+        assert!(status.last_success_unix.is_none());
+        cancelled.store(true, Ordering::Release);
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        maintenance.join(&drive).unwrap();
+    }
+
+    #[test]
+    fn read_only_pull_retries_on_schedule_and_respects_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drive = Arc::new(crate::mount::virtual_drive::fixture(dir.path()));
+        // Invalid syntax fails before any transport operation. Empty roots on
+        // the same fixture then give us a successful, entirely local retry.
+        Arc::get_mut(&mut drive).unwrap().pool_sync_roots = vec!["invalid".into()];
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut maintenance = Maintenance::new(Duration::from_secs(3600));
+        let error = maintenance.pull_error.clone();
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        assert!(maintenance.pull.job.is_none(), "already pulled at startup");
+
+        // Advance to the first deadline without sleeping.
+        maintenance.pull.last = None;
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        maintenance.pull.join().unwrap();
+        assert!(error.lock().unwrap().is_some());
+        Arc::get_mut(&mut drive).unwrap().pool_sync_roots.clear();
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        assert!(maintenance.pull.job.is_none(), "no busy retry on failure");
+
+        maintenance.pull.interval = Duration::ZERO;
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        maintenance.pull.join().unwrap();
+        assert!(error.lock().unwrap().is_none(), "retry succeeded");
+
+        Arc::get_mut(&mut drive).unwrap().pool_sync_roots = vec!["invalid".into()];
+        cancelled.store(true, Ordering::Release);
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        maintenance.join(&drive).unwrap();
+        assert!(
+            error.lock().unwrap().is_none(),
+            "cancelled pull did not run"
+        );
+    }
+
+    #[test]
+    fn read_only_pull_leaves_spool_and_other_workers_alone() {
+        use crate::mount::spool::tests::{commit, write};
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Arc::new(crate::mount::virtual_drive::fixture(dir.path()));
+        let committed = write(&drive, b"committed");
+        commit(&drive, &committed);
+        let pending = write(&drive, b"pending");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut maintenance = Maintenance::new(Duration::ZERO);
+        maintenance.compaction = Periodic::new(Duration::ZERO);
+        maintenance.cleanup = Periodic::new(Duration::ZERO);
+        maintenance.poll_pull(&drive, &cancelled).unwrap();
+        assert!(maintenance.pull.job.is_some());
+        maintenance.pull.join().unwrap();
+        assert!(maintenance.pull_error.lock().unwrap().is_none());
+        assert!(maintenance.uploader.is_none() && maintenance.publisher.is_none());
+        for other in [
+            &maintenance.capacity,
+            &maintenance.compaction,
+            &maintenance.keepalive,
+            &maintenance.history,
+            &maintenance.cleanup,
+            &maintenance.reclaim_spool,
+        ] {
+            assert!(other.due() && other.job.is_none() && other.last.is_none());
+        }
+        cancelled.store(true, Ordering::Release);
+        maintenance.join(&drive).unwrap();
+        assert_eq!(drive.state.lock().unwrap().pending[0].id, pending.id);
+        assert_eq!(fs::read(drive.spool_path(&pending)).unwrap(), b"pending");
+        assert_eq!(
+            fs::read(drive.spool_path(&committed)).unwrap(),
+            b"committed"
+        );
+    }
 
     #[test]
     fn capacity_refresh_stays_inside_the_snapshot_lifetime() {

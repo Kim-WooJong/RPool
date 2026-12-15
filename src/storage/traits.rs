@@ -101,6 +101,9 @@ pub(crate) struct WriteOptions {
     /// checks a whole archive with one listing per account
     /// (`WriteReceipt::stored_hash`).
     pub(crate) defer_hash_check: bool,
+    /// Exact bytes offered to this backend for a small shared record. Only used
+    /// to select bounded daemon buffering, never as proof of a completed write.
+    pub(crate) buffered_size: Option<u64>,
 }
 
 impl Default for WriteOptions {
@@ -109,6 +112,7 @@ impl Default for WriteOptions {
             overwrite: true,
             expected_version: None,
             defer_hash_check: false,
+            buffered_size: None,
         }
     }
 }
@@ -325,6 +329,11 @@ pub(crate) trait StorageBackend: Send + Sync {
     /// Which operations and consistency guarantees the backend offers.
     fn capabilities(&self) -> BackendCapabilities;
 
+    /// Physical filesystem (total, free) bytes for this backend's fixed root.
+    fn fixed_filesystem_quota(&self, _ctx: &OperationContext) -> Result<(u64, u64), StorageError> {
+        Err(StorageError::unsupported("fixed filesystem quota"))
+    }
+
     /// Metadata of `key` (size, directory flag, version, modification time).
     fn stat(&self, ctx: &OperationContext, key: &ObjectKey)
         -> Result<ObjectMetadata, StorageError>;
@@ -356,6 +365,21 @@ pub(crate) trait StorageBackend: Send + Sync {
         source: &mut dyn Read,
         options: &WriteOptions,
     ) -> Result<WriteReceipt, StorageError>;
+
+    /// Stage and verify then call the durable hook immediately before the
+    /// single conditional final publication. Hook failure never publishes.
+    fn write_prepared(
+        &self,
+        _ctx: &OperationContext,
+        _key: &ObjectKey,
+        _source: &mut dyn Read,
+        _options: &WriteOptions,
+        _before_publish: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> Result<WriteReceipt, StorageError> {
+        Err(StorageError::unsupported(
+            "prepared conditional publication",
+        ))
+    }
 
     /// Deletes the object `key`.
     fn delete(&self, ctx: &OperationContext, key: &ObjectKey) -> Result<(), StorageError>;

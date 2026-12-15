@@ -1,67 +1,107 @@
-//! Ranged reads inside a shard (seeks). A full shard download always starts
-//! at the shard's first byte, so a reader that jumps into the middle of a
-//! missing 64 MiB shard would wait until the download reaches it. Instead the
-//! needed part is read directly with a ranged request, in aligned chunks kept
-//! in a small in-memory window cache, and the next chunks of that position are
-//! read ahead in the background. The full download keeps running and is the
-//! only way bytes enter the (verified) disk cache.
-//!
-//! Integrity: chunk bytes are not BLAKE3-verified (they are a part of the
-//! shard). Pool remotes are rclone crypt remotes, which authenticate every
-//! 64 KiB block with the key, so the trade-off matches prefix serving (see
-//! `ShardCache`). Chunks never reach the disk cache, and a later full
-//! download that fails verification is logged like a served prefix.
+//! Interactive seeks only. Chunks are NOT BLAKE3 proofs and never enter the
+//! verified disk cache. Keep them separate even for two different remote
+//! objects claiming the same content. A full flight invalidates late loads.
+use super::flight::Flight;
 use crate::prelude::*;
-use crate::storage::reader::StorageReader;
+use crate::storage::reader::{check_read_context, StorageReader};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Condvar;
+use std::time::Duration;
 
-/// Chunk size of ranged reads (aligned within the shard).
 pub(super) const CHUNK: u64 = 4 << 20;
-/// Chunks kept in memory across all shards (oldest dropped first).
-const CHUNKS_KEPT: usize = 24;
-/// Chunks read ahead of the one just served, in the background.
-const AHEAD: u64 = 2;
-/// A read starting at most this far past the full download's progress waits
-/// for it instead (a sequential reader that merely caught up).
 pub(super) const NEAR: u64 = 1 << 20;
+const CHUNKS_KEPT: usize = 24;
+const MAX_LOADING: usize = 8;
+const MAX_AHEAD: usize = 2;
 
-/// One chunk: loading or loaded (a failed read removes its slot).
+type Key = (String, blake3::Hash, u64);
+
 enum Slot {
-    /// A thread is reading it.
-    Loading,
-    /// Its bytes.
+    /// Invalidating a loading entry must not release its byte/thread slot
+    /// until the owner actually stops. Its result will not be published.
+    Loading { discard: bool },
     Ready(Arc<Vec<u8>>),
 }
 
-/// Chunk table guarded by `Windows::state`.
 #[derive(Default)]
 struct State {
-    /// (entry name, chunk start within the shard) -> slot.
-    slots: HashMap<(String, u64), Slot>,
-    /// Ready chunks, oldest first, for the memory bound.
-    order: VecDeque<(String, u64)>,
+    slots: HashMap<Key, Slot>,
+    order: VecDeque<Key>,
+    loading: usize,
+    speculative: usize,
 }
 
-/// In-memory chunk cache of ranged reads, shared by background threads.
 #[derive(Default)]
 pub(super) struct Windows {
-    /// Chunk table.
     state: Mutex<State>,
-    /// Signalled when a chunk finishes loading.
     loaded: Condvar,
 }
 
+/// Owns a registration before thread creation. Spawn failure, unwind and
+/// every normal return release it and notify the foreground waiters.
+struct Load {
+    windows: Arc<Windows>,
+    key: Key,
+    speculative: bool,
+    armed: bool,
+}
+
+impl Load {
+    fn finish(&mut self, bytes: Option<Arc<Vec<u8>>>) -> Option<Arc<Vec<u8>>> {
+        let mut st = self.windows.state();
+        let valid = matches!(st.slots.remove(&self.key), Some(Slot::Loading { discard: false }));
+        st.loading -= 1;
+        if self.speculative {
+            st.speculative -= 1;
+        }
+        self.armed = false;
+        let bytes = bytes.filter(|_| valid);
+        if let Some(data) = &bytes {
+            st.slots.insert(self.key.clone(), Slot::Ready(Arc::clone(data)));
+            st.order.push_back(self.key.clone());
+            while st.order.len() > CHUNKS_KEPT {
+                if let Some(old) = st.order.pop_front() {
+                    st.slots.remove(&old);
+                }
+            }
+        }
+        drop(st);
+        self.windows.loaded.notify_all();
+        bytes
+    }
+
+    fn run(mut self, reader: &StorageReader, s: &Shard, retries: u32) -> Option<Arc<Vec<u8>>> {
+        let start = self.key.2;
+        let length = CHUNK.min(s.size.checked_sub(start)?);
+        let bytes = reader.read_range(s, start, length, retries).ok()?;
+        check_read_context(reader.operation_context()).ok()?;
+        self.finish(Some(Arc::new(bytes)))
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if self.armed {
+            self.finish(None);
+        }
+    }
+}
+
 impl Windows {
-    /// Locks the table, recovering from poisoning (plain map updates).
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Appends `[within, within + n)` of shard `s` (cache entry `name`)
-    /// to `out` from ranged chunks, reading missing ones now and the next
-    /// `AHEAD` in the background. `Ok(false)`: a chunk could not be read and
-    /// nothing was appended; the caller waits for the full download instead.
+    fn register(self: &Arc<Self>, st: &mut State, key: Key, speculative: bool) -> Load {
+        st.slots.insert(key.clone(), Slot::Loading { discard: false });
+        st.loading += 1;
+        st.speculative += usize::from(speculative);
+        Load { windows: Arc::clone(self), key, speculative, armed: true }
+    }
+
+    /// Fill one caller-owned slice, releasing each Arc before obtaining the
+    /// next chunk. On `false` the entire slice must be overwritten by the
+    /// fallback, never appended or returned in its partial state.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         self: &Arc<Self>,
@@ -69,145 +109,147 @@ impl Windows {
         name: &str,
         s: &Shard,
         within: u64,
-        n: usize,
-        out: &mut Vec<u8>,
+        out: &mut [u8],
         retries: u32,
+        ahead: usize,
+        flight: Option<&Flight>,
     ) -> Result<bool> {
-        let end = within + n as u64;
-        let first = within / CHUNK * CHUNK;
-        let mut parts = vec![];
-        let mut start = first;
+        let context = reader.operation_context();
+        let end = within.checked_add(out.len() as u64)
+            .filter(|end| *end <= s.size).context("range outside shard")?;
+        let object = blake3::hash(s.object.as_bytes());
+        let mut start = within / CHUNK * CHUNK;
         while start < end {
-            match self.chunk(reader, name, s, start, retries) {
-                Some(bytes) => parts.push((start, bytes)),
-                None => return Ok(false),
+            let key = (name.to_owned(), object, start);
+            let Some(bytes) = self.chunk(reader, s, key, retries, flight)? else {
+                check_read_context(context)?;
+                return Ok(false);
+            };
+            let from = within.max(start);
+            let next = start + bytes.len() as u64;
+            let to = end.min(next);
+            if to <= from {
+                return Ok(false);
             }
-            start += CHUNK;
+            out[(from - within) as usize..(to - within) as usize]
+                .copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
+            start = next;
         }
-        for (chunk_start, bytes) in parts {
-            let from = within.max(chunk_start) - chunk_start;
-            let to = (end.min(chunk_start + bytes.len() as u64)) - chunk_start;
-            out.extend_from_slice(&bytes[from as usize..to as usize]);
-        }
-        for k in 1..=AHEAD {
-            let next = start - CHUNK + k * CHUNK;
-            if next < s.size {
-                self.spawn(reader, name, s, next, retries);
+        check_read_context(context)?;
+        for _ in 0..ahead.min(MAX_AHEAD) {
+            if start >= s.size || flight.is_some_and(Flight::closed) {
+                break;
             }
+            let key = (name.to_owned(), object, start);
+            self.spawn(reader, s, key, flight);
+            start = start.saturating_add(CHUNK);
         }
-        Ok(true)
+        Ok(!flight.is_some_and(Flight::closed))
     }
 
-    /// Drops every chunk of `name` (its verified entry now exists).
+    /// On publication or rejection, drop ready chunks and revoke late ones.
     pub(super) fn forget(&self, name: &str) {
         let mut st = self.state();
-        st.slots
-            .retain(|(n, _), slot| n != name || matches!(slot, Slot::Loading));
-        st.order.retain(|(n, _)| n != name);
+        st.slots.retain(|(n, _, _), slot| {
+            if n != name {
+                return true;
+            }
+            if let Slot::Loading { discard } = slot {
+                *discard = true;
+                return true;
+            }
+            false
+        });
+        st.order.retain(|(n, _, _)| n != name);
+        drop(st);
+        self.loaded.notify_all();
     }
 
-    /// The chunk at `start`: waits for one loading, else reads it on this
-    /// thread. `None` when the read failed.
     fn chunk(
-        &self,
+        self: &Arc<Self>,
         reader: &StorageReader,
-        name: &str,
         s: &Shard,
-        start: u64,
+        key: Key,
         retries: u32,
-    ) -> Option<Arc<Vec<u8>>> {
-        let key = (name.to_owned(), start);
+        flight: Option<&Flight>,
+    ) -> Result<Option<Arc<Vec<u8>>>> {
         let mut st = self.state();
         loop {
+            check_read_context(reader.operation_context())?;
+            if flight.is_some_and(Flight::closed) {
+                return Ok(None);
+            }
             match st.slots.get(&key) {
                 Some(Slot::Ready(bytes)) => {
                     let bytes = Arc::clone(bytes);
                     st.order.retain(|k| k != &key);
                     st.order.push_back(key);
-                    return Some(bytes);
+                    return Ok(Some(bytes));
                 }
-                Some(Slot::Loading) => {
-                    st = self.loaded.wait(st).unwrap_or_else(|e| e.into_inner());
+                Some(Slot::Loading { discard: true }) => return Ok(None),
+                None if st.loading < MAX_LOADING => break,
+                _ => {
+                    st = self.loaded.wait_timeout(st, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner()).0;
                 }
-                None => break,
             }
         }
-        st.slots.insert(key.clone(), Slot::Loading);
+        let load = self.register(&mut st, key, false);
         drop(st);
-        Some(self.load(reader, key, s, retries)).flatten()
+        Ok(load.run(reader, s, retries))
     }
 
-    /// Reads chunk `key` in the background unless present or loading.
+    /// Do not queue speculative work or retry speculative network errors.
+    /// Leave the majority of loading slots for immediate callers.
     fn spawn(
         self: &Arc<Self>,
         reader: &Arc<StorageReader>,
-        name: &str,
         s: &Shard,
-        start: u64,
-        retries: u32,
+        key: Key,
+        flight: Option<&Flight>,
     ) {
-        let key = (name.to_owned(), start);
-        {
+        let load = {
             let mut st = self.state();
-            if matches!(st.slots.get(&key), Some(Slot::Ready(_) | Slot::Loading)) {
+            if st.speculative >= MAX_AHEAD || st.loading >= MAX_LOADING / 2
+                || st.slots.contains_key(&key) || flight.is_some_and(Flight::closed)
+                || check_read_context(reader.operation_context()).is_err()
+            {
                 return;
             }
-            st.slots.insert(key.clone(), Slot::Loading);
-        }
-        let (windows, reader, shard) = (Arc::clone(self), Arc::clone(reader), s.clone());
-        let failed_key = key.clone();
-        let spawned = std::thread::Builder::new()
-            .name("rpool-range-ahead".into())
-            .spawn(move || {
-                let _ = windows.load(&reader, key, &shard, retries);
-            });
-        if spawned.is_err() {
-            let mut st = self.state();
-            st.slots.remove(&failed_key);
-            drop(st);
-            self.loaded.notify_all();
-        }
-    }
-
-    /// Reads chunk `key` (marked loading by the caller) and publishes it.
-    fn load(
-        &self,
-        reader: &StorageReader,
-        key: (String, u64),
-        s: &Shard,
-        retries: u32,
-    ) -> Option<Arc<Vec<u8>>> {
-        let start = key.1;
-        let length = CHUNK.min(s.size - start);
-        let result = reader.read_range(s, start, length, retries);
-        let mut st = self.state();
-        let bytes = match result {
-            Ok(bytes) => {
-                let bytes = Arc::new(bytes);
-                st.slots
-                    .insert(key.clone(), Slot::Ready(Arc::clone(&bytes)));
-                st.order.push_back(key);
-                while st.order.len() > CHUNKS_KEPT {
-                    if let Some(old) = st.order.pop_front() {
-                        st.slots.remove(&old);
-                    }
-                }
-                Some(bytes)
-            }
-            Err(_) => {
-                // Waiters retry the read themselves or fall back to the full download.
-                st.slots.remove(&key);
-                None
-            }
+            self.register(&mut st, key, true)
         };
-        drop(st);
-        self.loaded.notify_all();
-        bytes
+        let (reader, shard) = (Arc::clone(reader), s.clone());
+        let _ = std::thread::Builder::new().name("rpool-range-ahead".into()).spawn(move || {
+            let _ = load.run(&reader, &shard, 1);
+        });
     }
 
-    /// Chunks held in memory (tests).
+    #[cfg(test)]
+    pub(super) fn scheduled_chunks(&self) -> usize {
+        self.state().slots.len()
+    }
+
     #[cfg(test)]
     pub(super) fn ready_chunks(&self) -> usize {
         self.state().order.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidated_load_cannot_repopulate_and_dropped_task_releases_credit() {
+        let windows = Arc::new(Windows::default());
+        let key = ("shard".into(), blake3::hash(b"object"), 0);
+        let mut load = windows.register(&mut windows.state(), key.clone(), true);
+        windows.forget("shard");
+        assert!(load.finish(Some(Arc::new(vec![7]))).is_none());
+        assert_eq!(windows.scheduled_chunks(), 0);
+        let load = windows.register(&mut windows.state(), key, true);
+        drop(load);
+        assert_eq!(windows.state().loading, 0);
+        assert_eq!(windows.state().speculative, 0);
     }
 }

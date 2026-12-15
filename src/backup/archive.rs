@@ -1,6 +1,6 @@
 //! Backup data uses ordinary verified RPool archives, never the drive namespace.
 use super::model::{self, INDEX_LIMIT};
-use crate::models::{Manifest, ResolvedPutOptions};
+use crate::models::{Manifest, PhysicalSpec, Placement, ResolvedPutOptions, UploadPlan};
 use crate::storage::{
     error::StorageErrorKind, rclone::RcloneContext, reader::StorageReader, writer::StorageWriter,
 };
@@ -9,6 +9,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 /// Verified I/O for a single named pool.
@@ -21,6 +22,9 @@ pub(super) struct Store<'a> {
     context: RcloneContext,
     /// Writer and its verified reader share the pool's remote bindings.
     storage: StorageWriter,
+    /// Digest of the loaded immutable strict routes and trust inputs.
+    bindings: Option<String>,
+    quota_placement: Option<super::placement::StrictPlacement>,
 }
 
 /// Snapshot archive locations by stable id, including known relocated copies.
@@ -51,7 +55,167 @@ impl<'a> Store<'a> {
             options,
             context: RcloneContext::inherited(rclone),
             storage,
+            bindings: None,
+            quota_placement: None,
         })
+    }
+
+    /// Resolve explicit SFTP routes. Neither object reads nor writes fall back to rclone.
+    pub fn strict(rclone: &'a str, pool: &str, path: &Path) -> Result<Self> {
+        ensure!(
+            cfg!(any(target_os = "linux", target_os = "macos")),
+            "fixed SFTP backup routes are supported only on Linux and macOS"
+        );
+        let mut store = Self::new(rclone, pool)?;
+        ensure!(
+            matches!(
+                store.options.placement,
+                Placement::RoundRobin | Placement::FreeRatioUnbounded
+            ),
+            "strict SFTP backup requires round-robin or free-ratio-unbounded placement"
+        );
+        store.context.check_strict_sftp_environment()?;
+        let config = store
+            .context
+            .config_dump(store.reader().operation_context())?;
+        if store.options.placement == Placement::FreeRatioUnbounded {
+            store.quota_placement = Some(super::placement::StrictPlacement::new(
+                &config,
+                &store.options.remotes,
+            )?);
+        }
+        let (reader, binding) = super::sftp_routes::load(path, &store.options.remotes, &config)?;
+        store.storage = StorageWriter::fixed_backup(reader)?;
+        store.bindings = Some(binding);
+        Ok(store)
+    }
+
+    /// Strict runs never adopt old mutable-route journals.
+    pub fn journal_version(&self) -> u32 {
+        if self.bindings.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Bind an exact effective configuration to this run without persisting secrets.
+    pub fn policy(&self, run_id: &str) -> Result<String> {
+        if let Some(binding) = &self.bindings {
+            let material = serde_json::to_vec(&(run_id, format!("{:?}", self.options), binding))?;
+            let mut digest = blake3::Hasher::new();
+            digest.update(b"rpool-strict-sftp-backup-policy-v2\0");
+            digest.update(&material);
+            if let Some(quota) = &self.quota_placement {
+                digest.update(b"rpool-frozen-placement-v1\0");
+                digest.update(quota.fingerprint().as_bytes());
+            }
+            return Ok(digest.finalize().to_hex().to_string());
+        }
+        let config = self
+            .context
+            .config_dump(self.reader().operation_context())?;
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"rpool-backup-resume-v1\0");
+        digest.update(run_id.as_bytes());
+        digest.update(format!("{:?}", self.options).as_bytes());
+        digest.update(&serde_json::to_vec(&config)?);
+        Ok(digest.finalize().to_hex().to_string())
+    }
+
+    /// Install reservations only in this private archive writer.
+    pub fn with_reservations(mut self, receipts: super::receipts::Receipts) -> Self {
+        self.storage = if self.bindings.is_some() {
+            let lookup = receipts.clone();
+            self.storage.with_dispatch_journal(
+                Arc::new(move |address, size, hash| lookup.has_dispatch(address, size, hash)),
+                Arc::new(move |address, size, hash| receipts.claim(address, size, hash)),
+            )
+        } else {
+            self.storage
+                .with_write_reservations(Arc::new(move |address, size, hash| {
+                    receipts.claim(address, size, hash)
+                }))
+        };
+        self
+    }
+
+    /// Finish the exact already prepared manifest, or prepare it with the usual upload path.
+    pub fn put_resumable(&self, input: &Path, id: &str, size: u64, hash: &str) -> Result<()> {
+        let saved = crate::utils::append_suffix(input, ".rpool.json");
+        match std::fs::symlink_metadata(&saved) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.put(input, id),
+            Err(error) => Err(error.into()),
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_file(),
+                    "invalid backup manifest journal"
+                );
+                let manifest: Manifest = crate::utils::read_json(&saved)?;
+                crate::manifest::validate_manifest(&manifest)?;
+                ensure!(
+                    manifest.archive_id == id
+                        && manifest.original_name == id
+                        && manifest.original_size == size,
+                    "backup manifest journal does not match frozen file"
+                );
+                self.check_manifest(&manifest)?;
+                if self.bindings.is_some() {
+                    self.check_frozen_plan(input, &manifest)?;
+                }
+                ensure!(
+                    self.reusable(&manifest, hash)?,
+                    "previously prepared backup data cannot be proved; no rewrite sent"
+                );
+                let targets = crate::manifest::publication_remotes(
+                    &manifest,
+                    &self.options.remotes,
+                    self.options.placement,
+                );
+                crate::manifest::replicate_manifest_with_storage(
+                    &self.storage,
+                    &manifest,
+                    &targets,
+                    1,
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The finalized manifest must still be the exact previously planned wire layout.
+    fn check_frozen_plan(&self, input: &Path, manifest: &Manifest) -> Result<()> {
+        let path = crate::utils::append_suffix(input, ".rpool.upload.json");
+        ensure!(
+            std::fs::symlink_metadata(&path)?.file_type().is_file(),
+            "invalid fixed backup plan file"
+        );
+        let plan: UploadPlan = crate::utils::read_json(&path)?;
+        crate::planning::validate_fixed_plan(&plan)?;
+        ensure!(
+            plan.archive_id == manifest.archive_id
+                && plan.source_size == manifest.original_size
+                && plan.shard_size == manifest.shard_size
+                && plan.coding == manifest.coding
+                && plan.remotes == self.options.remotes
+                && plan.placement == self.options.placement
+                && plan.shards.len() == manifest.shards.len(),
+            "frozen backup manifest differs from its upload plan"
+        );
+        for (planned, saved) in plan.shards.iter().zip(&manifest.shards) {
+            ensure!(
+                planned.index == saved.index
+                    && planned.remote == saved.remote
+                    && planned.object == saved.object
+                    && planned.offset == saved.offset
+                    && planned.size == saved.size
+                    && planned.kind == saved.kind
+                    && planned.group == saved.group
+                    && planned.slot == saved.slot,
+                "frozen backup manifest shard differs from its upload plan"
+            );
+        }
+        Ok(())
     }
 
     /// The existing put path also guards every write; fail before scanning or staging.
@@ -65,6 +229,26 @@ impl<'a> Store<'a> {
     /// Upload a sealed, private image with a random archive identity.
     pub fn put(&self, input: &Path, id: &str) -> Result<()> {
         let options = &self.options;
+        if let Some(quota) = &self.quota_placement {
+            let fixed = |remotes: &[String], specs: &[PhysicalSpec]| {
+                quota.assign(self.reader(), remotes, specs)
+            };
+            return crate::commands::put_sealed_with_fixed_placement(
+                &self.storage,
+                self.rclone,
+                input,
+                options.remotes.clone(),
+                options.shard_mib,
+                options.workers,
+                options.placement,
+                options.retries,
+                options.data_shards,
+                options.parity_shards,
+                id.to_owned(),
+                options.pool_name.clone(),
+                &fixed,
+            );
+        }
         crate::commands::put_sealed_with_storage(
             &self.storage,
             self.rclone,
@@ -118,20 +302,30 @@ impl<'a> Store<'a> {
         let mut failures = Vec::new();
         let mut listed = 0;
         for remote in &self.options.remotes {
-            let items = match self.context.capture(
-                self.reader().operation_context(),
-                &["lsf", "--dirs-only", "--", remote],
-            ) {
-                Ok(raw) => String::from_utf8(raw).context("invalid archive root listing"),
-                Err(error) if error.kind() == StorageErrorKind::NotFound => Ok(String::new()),
-                Err(error) => Err(error.into()),
+            let items = if self.bindings.is_some() {
+                self.reader().fixed_root_directories(remote)
+            } else {
+                match self.context.capture(
+                    self.reader().operation_context(),
+                    &["lsf", "--dirs-only", "--", remote],
+                ) {
+                    Ok(raw) => String::from_utf8(raw)
+                        .context("invalid archive root listing")
+                        .map(|s| {
+                            s.lines()
+                                .filter_map(|line| line.strip_suffix('/').map(str::to_owned))
+                                .collect()
+                        }),
+                    Err(error) if error.kind() == StorageErrorKind::NotFound => Ok(Vec::new()),
+                    Err(error) => Err(error.into()),
+                }
             };
             match items {
                 Ok(items) => {
                     listed += 1;
-                    for name in items.lines().filter_map(|line| line.strip_suffix('/')) {
-                        if model::snapshot_id(job, name) || moved_id(name) {
-                            locations.entry(name.to_owned()).or_default().push(remote);
+                    for name in items {
+                        if model::snapshot_id(job, &name) || moved_id(&name) {
+                            locations.entry(name).or_default().push(remote);
                         }
                     }
                 }

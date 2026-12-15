@@ -1,5 +1,7 @@
 //! `rpool status`: per-remote shard availability and per-group Reed-Solomon
 //! recoverability of one archive, optionally with provider quota.
+mod failure_scenarios;
+
 use crate::manifest::{
     coding_group_count, data_shards, load_manifest_with_storage, validate_manifest,
 };
@@ -198,5 +200,6 @@ pub(crate) fn status_with_services(
         print_usage_table(&collect_quota_reports(admin, &capacity_remotes, workers)?);
     }
 
+    failure_scenarios::print(&manifest, &probes);
     Ok(())
 }

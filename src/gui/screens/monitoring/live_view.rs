@@ -1,12 +1,12 @@
 //! The live part of a mount card: summary line, queue, alert banners and one
 //! block per account with rates, sparkline, totals and errors.
-use super::chart;
 use super::ring::Ring;
-use super::view_model::{activity_label, Activity, LiveView, RemoteView};
-use crate::gui::i18n::tr;
+use super::view_model::{Activity, LiveView, RemoteView, activity_label};
+use super::{caption, chart, wrapped};
+use crate::gui::i18n::{tr, trf};
 use crate::gui::theme;
-use crate::gui::widgets::{status_badge, StatusTone};
-use crate::monitor::model::AlertKind;
+use crate::gui::widgets::{StatusTone, status_badge};
+use crate::monitor::model::{AlertKind, NetStatus};
 use eframe::egui;
 use std::collections::BTreeMap;
 
@@ -55,111 +55,237 @@ fn alert_banner(ui: &mut egui::Ui, kind: AlertKind, text: &str) {
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(format!("⚠ {text}")).color(foreground));
+            wrapped(
+                ui,
+                egui::RichText::new(format!("⚠ {text}")).color(foreground),
+            );
         });
     ui.add_space(4.0);
 }
 
-/// Summary lines of a mount card: uptime, last sync, upload queue and alert
-/// banners. Called by the Monitoring page's `mount_card`.
-pub(crate) fn summary(ui: &mut egui::Ui, live: &LiveView) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(&live.uptime);
-        ui.label("·");
-        ui.label(&live.last_sync);
+/// Lead with what can be checked or awaited on this PC; do not infer causes from p95.
+pub(super) fn overview(ui: &mut egui::Ui, live: &LiveView, status: &NetStatus, now: u64) -> bool {
+    let has_alert = |kind| live.alerts.iter().any(|(k, _)| *k == kind);
+    let reception = status.reception.as_ref();
+    let receiving_wait = reception.is_some_and(|r| {
+        r.next_retry_unix.is_some_and(|at| at > now)
+            || r.read_waits.iter().any(|w| w.not_before_unix > now)
     });
-    ui.horizontal_wrapped(|ui| {
-        let p = theme::pal(ui);
-        let color = if live.queue_waiting { p.text } else { p.muted };
-        ui.label(egui::RichText::new(&live.queue).color(color));
-        if let Some(oldest) = &live.queue_oldest {
-            theme::hint(ui, oldest);
-        }
-    });
-    if !live.alerts.is_empty() {
-        ui.add_space(4.0);
-        for (kind, text) in &live.alerts {
-            alert_banner(ui, *kind, text);
+    let receiving_issue = reception.is_some_and(|r| r.stale(now) || r.failure.is_some());
+    let action = if has_alert(AlertKind::StorageFull) || has_alert(AlertKind::NoUploadSpace) {
+        Some(tr(
+            "Check the named account’s available storage. Pending data is kept locally.",
+        ))
+    } else if receiving_wait {
+        Some(tr(
+            "Wait until the automatic read retry shown below, then check this PC’s file list status.",
+        ))
+    } else if has_alert(AlertKind::UploadLimit) {
+        Some(tr(
+            "Leave the mount running for the automatic upload retry. See the wait reported in this sample below.",
+        ))
+    } else if receiving_issue {
+        Some(tr(
+            "Check the latest list refresh and any reported cause below.",
+        ))
+    } else if has_alert(AlertKind::Stalled)
+        || has_alert(AlertKind::Unreachable)
+        || has_alert(AlertKind::Errors)
+    {
+        Some(tr(
+            "Check the affected account’s latest error and the pending changes below.",
+        ))
+    } else if live.delivery.waiting == Some(true)
+        || status.queue.pending_files != 0
+        || status.queue.pending_bytes != 0
+    {
+        Some(tr(
+            "Keep the mount running and check the transfer queue and remote publication separately.",
+        ))
+    } else {
+        None
+    };
+    if let Some(action) = action {
+        wrapped(ui, egui::RichText::new(tr("Next step")).strong());
+        wrapped(ui, action);
+    }
+    wrapped(
+        ui,
+        egui::RichText::new(tr("Waiting and publication")).strong(),
+    );
+    wrapped(ui, &live.delivery.queue);
+    wrapped(ui, &live.delivery.publication);
+    if let Some(age) = &live.queue_oldest {
+        caption(ui, age);
+    }
+    let show_queue = (status.queue.pending_files != 0 || status.queue.pending_bytes != 0)
+        && ui
+            .add(egui::Button::new(tr("View pending changes")).wrap())
+            .clicked();
+    caption(
+        ui,
+        tr("Open writes, OS/WebDAV caches and other PCs are not checked."),
+    );
+
+    if receiving_issue
+        || receiving_wait
+        || reception.is_some_and(|r| r.in_progress_since_unix.is_some())
+    {
+        wrapped(ui, egui::RichText::new(tr("File list on this PC")).strong());
+        live.delivery.reception.show(ui);
+    } else {
+        ui.collapsing(tr("File list on this PC"), |ui| {
+            live.delivery.reception.show(ui)
+        });
+    }
+    for (kind, text) in &live.alerts {
+        alert_banner(ui, *kind, text);
+    }
+    for account in &live.remotes {
+        if let Some(detail) = &account.upload_limit {
+            // The model only has a producer message; do not recalculate from prose.
+            caption(
+                ui,
+                trf(
+                    "Upload wait reported at sample time: {detail}",
+                    &[("detail", detail)],
+                ),
+            );
         }
     }
+    ui.collapsing(tr("Mount activity details"), |ui| {
+        caption(ui, &live.uptime);
+        caption(ui, &live.last_uploader_pass);
+    });
+    show_queue
 }
 
-/// One block per account (two per row when wide enough) with its live
-/// rates, sparkline from `rings` and totals. Called for the Live tab.
-pub(crate) fn remotes(
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AccountFilter {
+    #[default]
+    All,
+    Active,
+    Issues,
+}
+
+pub(super) fn remotes(
     ui: &mut egui::Ui,
     live: &LiveView,
+    status: &NetStatus,
     rings: &BTreeMap<String, Ring>,
     now: u64,
 ) {
+    wrapped(ui, egui::RichText::new(tr("Account traffic")).strong());
     if live.remotes.is_empty() {
-        theme::hint(ui, tr("No account has moved data yet."));
+        caption(ui, tr("No account traffic was reported in this sample."));
         return;
     }
-    let pairs = ui.available_width() >= theme::TWO_COLUMN_MIN;
-    for chunk in live.remotes.chunks(if pairs { 2 } else { 1 }) {
-        if pairs {
-            ui.columns(2, |columns| {
-                for (column, remote) in columns.iter_mut().zip(chunk) {
-                    column.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        remote_block(ui, remote, rings.get(&remote.remote), now)
-                    });
-                }
-            });
-        } else {
-            remote_block(ui, &chunk[0], rings.get(&chunk[0].remote), now);
+    caption(
+        ui,
+        tr("Rates: 10-second average. Charts: last 10 minutes, scaled per account."),
+    );
+    let id = ui.make_persistent_id("live-account-filter");
+    let mut filter = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<AccountFilter>(id).unwrap_or_default());
+    ui.horizontal_wrapped(|ui| {
+        for (candidate, label) in [
+            (AccountFilter::All, tr("All accounts")),
+            (AccountFilter::Active, tr("Transferring")),
+            (AccountFilter::Issues, tr("Alerts or recorded errors")),
+        ] {
+            if ui
+                .add(
+                    egui::Button::new(label)
+                        .selected(filter == candidate)
+                        .wrap(),
+                )
+                .clicked()
+            {
+                filter = candidate;
+            }
         }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(id, filter));
+    ui.add_space(4.0);
+    let mut visible = live
+        .remotes
+        .iter()
+        .filter(|remote| match filter {
+            AccountFilter::All => true,
+            AccountFilter::Active => remote.activity != Activity::Idle,
+            AccountFilter::Issues => {
+                remote.last_error.is_some()
+                    || status
+                        .alerts
+                        .iter()
+                        .any(|a| a.remote.as_deref() == Some(remote.remote.as_str()))
+            }
+        })
+        .peekable();
+    if visible.peek().is_none() {
+        caption(ui, tr("No accounts match this filter."));
+    }
+    for remote in visible {
+        ui.push_id(&remote.remote, |ui| {
+            remote_block(ui, remote, rings.get(&remote.remote), now);
+        });
         ui.add_space(theme::SUBSECTION_GAP);
     }
 }
 
-/// One account block: name, backend and activity badges, upload-limit badge,
-/// 10 s rates, sparkline, byte totals, transfer/op counts and the last error.
 fn remote_block(ui: &mut egui::Ui, remote: &RemoteView, ring: Option<&Ring>, now: u64) {
     let p = theme::pal(ui);
     let (up_color, down_color) = chart::colors(ui);
-    egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(theme::CORNER_RADIUS))
-        .inner_margin(egui::Margin::same(10))
+    theme::card(ui)
+        .inner_margin(egui::Margin::same(8))
+        .shadow(egui::epaint::Shadow::NONE)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            wrapped(ui, egui::RichText::new(&remote.remote).strong());
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&remote.remote).strong()).wrap());
                 if let Some(backend) = &remote.backend {
-                    status_badge(ui, backend, StatusTone::Neutral);
+                    caption(ui, backend);
                 }
                 activity_badge(ui, remote.activity);
-                if let Some(detail) = &remote.upload_limit {
-                    ui.scope(|ui| status_badge(ui, tr("Upload limit"), StatusTone::Warning))
-                        .response
-                        .on_hover_text(detail);
+                if remote.upload_limit.is_some() {
+                    status_badge(ui, tr("Upload limit"), StatusTone::Warning);
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(
+                wrapped(
+                    ui,
                     egui::RichText::new(format!("↑ {}", remote.upload_rate))
+                        .monospace()
                         .strong()
                         .color(up_color),
                 );
-                ui.label(
+                wrapped(
+                    ui,
                     egui::RichText::new(format!("↓ {}", remote.download_rate))
+                        .monospace()
                         .strong()
                         .color(down_color),
                 );
-                theme::hint(ui, tr("10 s average · last 10 minutes"));
-            });
-            chart::sparkline(ui, ring, now);
-            ui.add(egui::Label::new(egui::RichText::new(&remote.totals).small()).wrap());
-            ui.horizontal_wrapped(|ui| {
-                theme::hint(ui, &remote.transfers);
-                theme::hint(ui, "·");
-                theme::hint(ui, &remote.ops);
-                theme::hint(ui, "·");
-                theme::hint(ui, &remote.last_ok);
             });
             if let Some(error) = &remote.last_error {
-                ui.add(egui::Label::new(egui::RichText::new(error).small().color(p.danger)).wrap());
+                wrapped(
+                    ui,
+                    egui::RichText::new(trf("Last recorded error: {error}", &[("error", error)]))
+                        .small()
+                        .color(p.danger),
+                );
             }
+            if ring.is_some_and(|ring| ring.len() > 1) {
+                chart::sparkline(ui, ring, now);
+            } else {
+                caption(ui, tr("Not enough samples to draw the chart."));
+            }
+            ui.collapsing(tr("Account totals and operations"), |ui| {
+                caption(ui, &remote.totals);
+                caption(ui, &remote.transfers);
+                caption(ui, &remote.ops);
+                caption(ui, &remote.last_ok);
+            });
         });
 }

@@ -173,6 +173,10 @@ impl StorageBackend for CryptBackend {
         capabilities
     }
 
+    fn fixed_filesystem_quota(&self, ctx: &OperationContext) -> Result<(u64, u64), StorageError> {
+        self.inner.fixed_filesystem_quota(ctx)
+    }
+
     fn stat(
         &self,
         ctx: &OperationContext,
@@ -265,8 +269,41 @@ impl StorageBackend for CryptBackend {
             .map_err(|_| StorageError::Other {
                 detail: "crypt nonce generation failed".into(),
             })?;
-        let mut receipt = self.inner.write(ctx, &key, &mut encrypting, options)?;
+        // The base receives ciphertext, including the header and one tag per
+        // block. A large or out-of-contract hint must never overflow size math.
+        let mut inner_options = options.clone();
+        inner_options.buffered_size = options
+            .buffered_size
+            .filter(|&n| n <= u64::from(u32::MAX))
+            .map(data::encrypted_size);
+        let mut receipt = self
+            .inner
+            .write(ctx, &key, &mut encrypting, &inner_options)?;
         // The object may already be published, so a bad size is not a clean failure.
+        receipt.size = self.plain_size(receipt.size).map_err(|_| {
+            StorageError::unknown_outcome("crypt write receipt size is not a ciphertext size")
+        })?;
+        Ok(receipt)
+    }
+
+    fn write_prepared(
+        &self,
+        ctx: &OperationContext,
+        key: &ObjectKey,
+        source: &mut dyn Read,
+        options: &WriteOptions,
+        before_publish: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> Result<WriteReceipt, StorageError> {
+        let key = self.file_key(key)?;
+        let mut encrypting = self
+            .cipher
+            .encrypter(source)
+            .map_err(|_| StorageError::Other {
+                detail: "crypt nonce generation failed".into(),
+            })?;
+        let mut receipt =
+            self.inner
+                .write_prepared(ctx, &key, &mut encrypting, options, before_publish)?;
         receipt.size = self.plain_size(receipt.size).map_err(|_| {
             StorageError::unknown_outcome("crypt write receipt size is not a ciphertext size")
         })?;

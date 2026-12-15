@@ -32,7 +32,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         &[
             (StorageSection::Providers, tr("Providers")),
             (StorageSection::Pools, tr("Pools")),
-            (StorageSection::Changes, tr("Account changes")),
+            (StorageSection::Changes, tr("Disk changes")),
         ],
     );
     match state.storage_section {

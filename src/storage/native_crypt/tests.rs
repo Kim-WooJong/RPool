@@ -312,6 +312,7 @@ fn inner_faults_propagate_with_their_meaning() {
         overwrite: false,
         expected_version: None,
         defer_hash_check: false,
+        buffered_size: None,
     };
     assert_eq!(
         crypt

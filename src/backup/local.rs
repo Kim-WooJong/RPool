@@ -57,6 +57,24 @@ pub(super) fn capture(mut file: File, dest: &Path) -> Result<(u64, String)> {
     result
 }
 
+/// Capture into an already protected, exclusively owned spool file.
+pub(super) fn capture_into(mut file: File, output: &mut File) -> Result<(u64, String)> {
+    let before = stamp(&file)?;
+    check_regular(&file, &before)?;
+    file.seek(SeekFrom::Start(0))?;
+    let result = copy_hashed(&mut file, output, &before)?;
+    output.sync_all()?;
+    Ok(result)
+}
+
+/// Hash a stable source file without creating another plaintext copy.
+pub(super) fn digest(mut file: File) -> Result<(u64, String)> {
+    let before = stamp(&file)?;
+    check_regular(&file, &before)?;
+    file.seek(SeekFrom::Start(0))?;
+    copy_hashed(&mut file, &mut io::sink(), &before)
+}
+
 /// Creates and pins exactly the new folder `path` under an existing,
 /// protected local parent. Nothing existing (file, folder or link) is ever
 /// replaced; RPool's configuration folder is refused.
@@ -302,7 +320,7 @@ struct Stamp {
 }
 
 /// Streams `file` into `output` and its hash; fails if it changed from `before`.
-fn copy_hashed(file: &mut File, output: &mut File, before: &Stamp) -> Result<(u64, String)> {
+fn copy_hashed(file: &mut File, output: &mut impl Write, before: &Stamp) -> Result<(u64, String)> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; 1024 * 1024];
     let mut total = 0_u64;

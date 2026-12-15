@@ -164,6 +164,23 @@ impl StorageBackend for MemoryBackend {
         Ok(bytes)
     }
 
+    fn write_prepared(
+        &self,
+        ctx: &OperationContext,
+        key: &ObjectKey,
+        source: &mut dyn Read,
+        options: &WriteOptions,
+        before_publish: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> Result<WriteReceipt, StorageError> {
+        let mut stage = Vec::new();
+        source
+            .read_to_end(&mut stage)
+            .map_err(|_| StorageError::invalid_input("invalid synthetic source"))?;
+        before_publish()
+            .map_err(|_| StorageError::invalid_input("synthetic publication hook refused"))?;
+        self.write(ctx, key, &mut stage.as_slice(), options)
+    }
+
     fn write(
         &self,
         ctx: &OperationContext,

@@ -3,6 +3,18 @@
 //! selected pool's settings and owns one session per pool that runs.
 use crate::gui::i18n::{tr, trf};
 use crate::gui::task::{JobStatus, TaskRunner};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Identity of one GUI-owned run. A restarted mount always receives a new one.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub(crate) struct MountSessionId(u64);
+
+impl MountSessionId {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// What a session was started with. The form may show another pool while
 /// the session keeps running, so conflicts and the session list use this.
@@ -24,6 +36,11 @@ pub(crate) struct SessionSpec {
 /// it reports. The selected pool's lives in `MountForm::session`, others in
 /// `MountForm::background`.
 pub(crate) struct MountSession {
+    pub(super) id: MountSessionId,
+    /// The profile displayed with this run; not a new persistent login profile.
+    pub(super) profile: Option<crate::gui::settings::MountProfile>,
+    pub(super) additional: bool,
+    pub(super) login: bool,
     /// What the process was started with; `None` before the first start.
     pub(super) spec: Option<SessionSpec>,
     /// Runs the child process and collects its log.
@@ -55,6 +72,10 @@ pub(crate) struct MountSession {
 impl Default for MountSession {
     fn default() -> Self {
         Self {
+            id: MountSessionId::new(),
+            profile: None,
+            additional: false,
+            login: false,
             spec: None,
             runner: TaskRunner::default(),
             control: None,
@@ -131,6 +152,10 @@ impl MountSession {
             match status {
                 JobStatus::Completed => tr("Mount/sync process finished. Check the log for writeback results; local workspace and VFS cache are retained.").into(),
                 JobStatus::Cancelled => tr("Process force-stopped. Local files and VFS cache are retained; restart the same workspace to recover pending changes.").into(),
+                JobStatus::Failed if self.last_action == 0 => self.control.as_ref()
+                    .and_then(|dir| crate::monitor::reception::startup::read(dir.path()))
+                    .map(crate::gui::screens::monitoring::reception::startup_failure)
+                    .unwrap_or_else(|| tr("Mount/sync failed. Check the log; local files and cache are retained. Windows mounts require WinFsp.").into()),
                 _ => tr("Mount/sync failed. Check the log; local files and cache are retained. Windows mounts require WinFsp.").into(),
             }
         });
@@ -140,6 +165,10 @@ impl MountSession {
 
     /// Asks the process to unmount gracefully through its stop file.
     pub(super) fn request_stop(&mut self) -> Result<(), String> {
+        if !self.is_running() {
+            return Err(tr("This mount session has ended.").into());
+        }
+        // Drop may need to recreate the sentinel before releasing its control directory.
         let control = self
             .control
             .as_ref()
@@ -152,6 +181,7 @@ impl MountSession {
 
     /// Records a started process; the caller already started `runner`.
     pub(super) fn started(&mut self, control: tempfile::TempDir, spec: SessionSpec, action: u8) {
+        self.id = MountSessionId::new();
         self.control = Some(control);
         self.spec = Some(spec);
         self.stopping = false;

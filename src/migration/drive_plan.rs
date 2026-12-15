@@ -14,7 +14,9 @@ use super::drive_source::DriveSource;
 use super::enumerate::{Cloud, Loaded, RemoteListing};
 use super::estimate::Transfer;
 use super::model::{Action, Counts, Plan};
-use super::plan::{list_all, plan_entry, Listed, PlanOptions};
+use super::plan::{
+    finish_entry, list_all, plan_entry, prepare_entry, rebalance_prepared, Listed, PlanOptions,
+};
 use crate::prelude::*;
 
 /// Plans the drive of `plan.pool` against `plan.target`, reusing the archive
@@ -203,51 +205,81 @@ pub(super) fn classify(
     workers: usize,
     files: &[DriveFile],
 ) -> Result<Vec<(DriveEntry, Transfer)>> {
-    let classify_one = |file: &DriveFile| {
-            let fingerprint = crate::manifest::manifest_fingerprint(&file.manifest)?;
-            let loaded = Loaded {
-                manifest: file.manifest.clone(),
-                source: format!("drive:{}", file.path),
-                fingerprint: fingerprint.clone(),
-            };
-            let (entry, transfer) = plan_entry(
-                cloud, &loaded, target, target_set, listings, options, workers,
-            )?;
-            let mut detail = entry.detail;
-            if entry.action == Action::Unaffected {
-                detail = Some(join(
-                    detail,
-                    "kept: the new generation references this archive",
-                ));
-            }
-            Ok((
-                DriveEntry {
-                    key: entry_key(&file.path, &file.revision),
-                    path: file.path.clone(),
-                    revision: file.revision.clone(),
-                    hash: file.hash.clone(),
-                    size: file.size,
-                    source_archive_id: file.manifest.archive_id.clone(),
-                    fingerprint,
-                    action: entry.action,
-                    download_bytes: entry.download_bytes,
-                    upload_bytes: entry.upload_bytes,
-                    losses: entry.losses,
-                    detail,
-                    moves: entry.moves,
-                    exact: entry.exact,
-                },
-                transfer,
-            ))
-        };
-    // Global rebalance budgets mutate after each unit. Follow the same stable
-    // unit order as the archive planner; parallel lock acquisition must never
-    // choose which file gets an account's remaining allocation.
-    if options.rebalancer.is_some() {
-        files.iter().map(classify_one).collect()
-    } else {
-        files.par_iter().map(classify_one).collect()
+    let loaded_of = |file: &DriveFile| -> Result<Loaded> {
+        Ok(Loaded {
+            manifest: file.manifest.clone(),
+            source: format!("drive:{}", file.path),
+            fingerprint: crate::manifest::manifest_fingerprint(&file.manifest)?,
+        })
+    };
+    let Some(rebalancer) = options.rebalancer.as_deref() else {
+        return files
+            .par_iter()
+            .map(|file| {
+                let loaded = loaded_of(file)?;
+                let (entry, transfer) = plan_entry(
+                    cloud, &loaded, target, target_set, listings, options, workers,
+                )?;
+                Ok(drive_entry(file, loaded.fingerprint, entry, transfer))
+            })
+            .collect();
+    };
+    // Global rebalance budgets: classification, probes and estimates share no
+    // state and stay parallel; only the in-memory move decisions run as one
+    // ordered, staged batch (every file's mandatory departures before any
+    // optional move), so parallel lock acquisition never picks which file gets
+    // an account's remaining allocation.
+    let manifests: Vec<&Manifest> = files.iter().map(|f| &f.manifest).collect();
+    let mut prepared: Vec<_> = manifests
+        .par_iter()
+        .map(|m| prepare_entry(cloud, m, target, target_set, listings, options, workers))
+        .collect();
+    let moves = rebalance_prepared(rebalancer, &manifests, &mut prepared, !options.minimal_transfer);
+    files
+        .par_iter()
+        .zip(prepared.into_par_iter())
+        .zip(moves.into_par_iter())
+        .map(|((file, prepared), moves)| {
+            let loaded = loaded_of(file)?;
+            let (entry, transfer) = finish_entry(cloud, &loaded, target, options, prepared, moves)?;
+            Ok(drive_entry(file, loaded.fingerprint, entry, transfer))
+        })
+        .collect()
+}
+
+/// The drive entry of `file` from its planned archive entry.
+fn drive_entry(
+    file: &DriveFile,
+    fingerprint: String,
+    entry: super::model::Entry,
+    transfer: Transfer,
+) -> (DriveEntry, Transfer) {
+    let mut detail = entry.detail;
+    if entry.action == Action::Unaffected {
+        detail = Some(join(
+            detail,
+            "kept: the new generation references this archive",
+        ));
     }
+    (
+        DriveEntry {
+            key: entry_key(&file.path, &file.revision),
+            path: file.path.clone(),
+            revision: file.revision.clone(),
+            hash: file.hash.clone(),
+            size: file.size,
+            source_archive_id: file.manifest.archive_id.clone(),
+            fingerprint,
+            action: entry.action,
+            download_bytes: entry.download_bytes,
+            upload_bytes: entry.upload_bytes,
+            losses: entry.losses,
+            detail,
+            moves: entry.moves,
+            exact: entry.exact,
+        },
+        transfer,
+    )
 }
 
 /// Appends `note` to an existing entry detail (`"; "`-separated).

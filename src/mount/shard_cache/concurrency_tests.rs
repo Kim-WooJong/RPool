@@ -357,6 +357,96 @@ fn sequential_reads_prefetch_following_shards_in_parallel() {
     assert_eq!((f.probe.reads("s2"), f.probe.reads("s3")), (1, 1));
 }
 
+/// Resolve real workspace rules on a temporary namespace, then use Probe
+/// instead of a remote for the cache read itself.
+fn policy_cache(root: &Path, manifest: &Manifest, mode: &str, limit: u64) -> ShardCache {
+    use crate::mount::namespace::Namespace;
+    use crate::mount::shared_model::{Content, Event};
+    let mut state = Namespace::create("pc").unwrap();
+    state.version = 6;
+    let event = Event {
+        version: 1,
+        worker: "pc".into(),
+        device: "pc".into(),
+        path: "dir/file".into(),
+        parents: vec![],
+        moved: None,
+        content: Some(Content {
+            hash: "0".repeat(64),
+            manifest: manifest.clone(),
+            size: manifest.original_size,
+            pack: None,
+        }),
+    };
+    state.events.insert(event.id().unwrap(), event);
+    let doc = serde_json::json!({"version":1,"rules":[{"path":"dir","mode":mode}]});
+    fs::write(root.join("cache-policy.json"), doc.to_string()).unwrap();
+    ShardCache::for_workspace(root, limit, &state).unwrap()
+}
+
+#[test]
+fn policy_online_and_working_bound_actual_sequential_downloads() {
+    for (mode, extra) in [("online", 0), ("working", 1), ("auto", 2)] {
+        let f = plain(&[b"AAAA", b"BBBB", b"CCCC", b"DDDD"], |_| {});
+        let temp = tempfile::tempdir().unwrap();
+        let cache = policy_cache(temp.path(), &f.manifest, mode, 1000);
+        for offset in [0, 4] {
+            cache
+                .read_shared(&f.reader, &f.manifest, offset, 4, 2, 0)
+                .unwrap();
+        }
+        assert!(eventually(|| cache.inner.state().flights.is_empty()));
+        assert_eq!(f.probe.reads("s2") + f.probe.reads("s3"), extra, "{mode}");
+    }
+}
+
+#[test]
+fn policy_online_seek_does_not_schedule_extra_chunks() {
+    let payload = big_payload();
+    let f = plain(&[&payload], |_| {});
+    let temp = tempfile::tempdir().unwrap();
+    let cache = policy_cache(temp.path(), &f.manifest, "online", 64 << 20);
+    cache.set_seek_ranged_only(true);
+    let at = 5 << 20;
+    for _ in 0..2 {
+        let got = cache
+            .read_shared(&f.reader, &f.manifest, at, 8, 2, 0)
+            .unwrap();
+        assert_eq!(got, payload[at as usize..at as usize + 8]);
+    }
+    assert_eq!(cache.inner.windows.scheduled_chunks(), 1);
+    assert_eq!(f.probe.reads("s0"), 1);
+    assert!(!cache.path(&f.manifest.shards[0]).exists());
+}
+
+#[test]
+fn policy_keep_after_publish_still_revalidates_and_respects_disk_floor() {
+    let f = plain(&[b"AAAA", b"BBBB"], |_| {});
+    let temp = tempfile::tempdir().unwrap();
+    let mut cache = policy_cache(temp.path(), &f.manifest, "keep", 8);
+    Arc::get_mut(&mut cache.inner).unwrap().disk_floor = 0;
+    let first = cache.path(&f.manifest.shards[0]);
+    assert_eq!(
+        cache.read(&f.reader, &f.manifest, 0, 4, 1, 0).unwrap(),
+        b"AAAA"
+    );
+    assert_eq!(cache.inner.state().index.kept(), 4);
+    fs::write(&first, b"damaged").unwrap();
+    assert_eq!(
+        cache.read(&f.reader, &f.manifest, 0, 4, 1, 0).unwrap(),
+        b"AAAA"
+    );
+    assert_eq!(f.probe.reads("s0"), 2);
+    assert_eq!(cache.inner.state().index.kept(), 4);
+    Arc::get_mut(&mut cache.inner).unwrap().disk_floor = u64::MAX;
+    let error = cache.read(&f.reader, &f.manifest, 4, 4, 1, 0).unwrap_err();
+    assert!(error.to_string().contains("disk floor"));
+    assert_eq!(cache.relieve_disk(1).unwrap(), 0);
+    assert_eq!(fs::read(first).unwrap(), b"AAAA");
+    assert_eq!(f.probe.reads("s1"), 0);
+    assert!(cache.inner.state().flights.is_empty());
+}
+
 #[test]
 fn readahead_never_evicts_recently_used_entries() {
     let f = plain(&[b"AAAA", b"BBBB", b"CCCC", b"DDDD", b"EEEE"], |_| {});

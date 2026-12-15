@@ -375,9 +375,39 @@ pub(crate) fn pool_gate(config: &Path, pool: &str, automatic: bool) -> Result<Fi
     Ok(file)
 }
 
+/// Extra GUI mounts take this guard shared; physical cleanup and membership
+/// transitions take it exclusively. The child owns it even if its GUI exits.
+pub(crate) fn additional_mount_gate(config: &Path, pool: &str, offline: bool) -> Result<File> {
+    let dir = config.join("additional-mount-locks");
+    fs::create_dir_all(&dir)?;
+    let file = lock_file(&dir.join(blake3::hash(pool.as_bytes()).to_hex().to_string()))?;
+    if offline {
+        file.try_lock().context(
+            "An additional GUI mount is active; unmount it before cleanup or a pool transition",
+        )?;
+    } else {
+        file.try_lock_shared().context("Pool cleanup or a pool transition is active; retry the additional mount after it finishes")?;
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_mount_guard_excludes_cleanup_in_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = additional_mount_gate(dir.path(), "P", false).unwrap();
+        let second = additional_mount_gate(dir.path(), "P", false).unwrap();
+        assert!(additional_mount_gate(dir.path(), "P", true).is_err());
+        assert!(additional_mount_gate(dir.path(), "Q", true).is_ok());
+        drop((extra, second));
+        let offline = additional_mount_gate(dir.path(), "P", true).unwrap();
+        assert!(additional_mount_gate(dir.path(), "P", false).is_err());
+        drop(offline);
+        assert!(additional_mount_gate(dir.path(), "P", false).is_ok());
+    }
 
     #[test]
     fn login_mount_gate_preserves_manual_peers_and_rejects_automatic_overlap() {

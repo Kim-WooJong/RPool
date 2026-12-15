@@ -1,6 +1,13 @@
 //! Peer-only immutable composition. Old objects are references, NEVER exclusive
 //! ownership. No deletion/GC is permitted for these manifests. Equal-size layouts
 //! only; resilient placement needs a separate retained-group topology proof.
+//!
+//! The base is normally the edit parent ([`upload`]). A base chosen by
+//! `version_reuse` (an older version of the same file) goes through
+//! [`upload_guarded`]: the caller's cleanup-journal fence is checked right
+//! before the composed manifest is replicated, [`PUBLISH_ATTEMPT`] durably
+//! records that replication may have started, and every referenced object is
+//! verified again once the manifest names it.
 use crate::prelude::*;
 use crate::storage::writer::StorageWriter;
 
@@ -109,6 +116,51 @@ fn verify(storage: &StorageWriter, shards: &[Shard]) -> Result<()> {
     Ok(())
 }
 
+/// Written in the staging directory right before a guarded upload first
+/// replicates its composed manifest. Its absence proves no replica of that
+/// manifest was ever written (see `version_reuse`).
+pub(crate) const PUBLISH_ATTEMPT: &str = "publish-attempt.json";
+
+/// Staging directory of the incremental upload of `source` as `id`.
+pub(crate) fn staging_root(source: &Path, id: &str) -> Result<PathBuf> {
+    Ok(source
+        .parent()
+        .context("incremental source parent missing")?
+        .join(format!("peer-incremental-{id}")))
+}
+
+/// Shard size and coding a fresh `len`-byte upload gets under `policy`. A
+/// base is reusable only when its manifest has exactly this layout.
+pub(crate) fn layout(policy: &PoolDefinition, len: u64) -> Result<(u64, Option<Coding>)> {
+    let shard_size = crate::models::shard_size::shard_size_for(
+        len,
+        policy.shard_bytes()?.get(),
+        policy.data_shards,
+        if len > 0 { policy.parity_shards } else { 0 },
+    );
+    let coding = (len > 0 && policy.parity_shards > 0).then(|| Coding {
+        algorithm: RS_ALGORITHM.into(),
+        data_shards: policy.data_shards,
+        parity_shards: policy.parity_shards,
+        stripe_size: EC_STRIPE_SIZE,
+    });
+    Ok((shard_size, coding))
+}
+
+/// Placements whose retained groups would need a topology proof this module
+/// does not have: no base is reused under them.
+pub(crate) fn placement_allows_reuse(placement: Placement) -> bool {
+    !matches!(
+        placement,
+        Placement::Resilient
+            | Placement::FreeRatioUnbounded
+            | Placement::Proportional
+            | Placement::CapacityFirst
+            | Placement::ProportionalProtected
+            | Placement::CapacityFirstProtected
+    )
+}
+
 /// None is returned only before incremental remote writes. Caller must use this
 /// only for append-only pool-sync, and must not register exclusive ownership.
 pub(crate) fn upload(
@@ -118,6 +170,36 @@ pub(crate) fn upload(
     source: &Path,
     id: &str,
     base: &Manifest,
+) -> Result<Option<Manifest>> {
+    upload_inner(rclone, policy, pool, source, id, base, None)
+}
+
+/// [`upload`] over a base that is not the edit parent. `guard` runs right
+/// before every manifest replication attempt and must fail once the base's
+/// objects are no longer protected; [`PUBLISH_ATTEMPT`] is written durably
+/// before the first replication, and all referenced objects are verified
+/// again afterwards (a failure keeps the intent pending, fail-closed).
+pub(crate) fn upload_guarded(
+    rclone: &str,
+    policy: &PoolDefinition,
+    pool: &str,
+    source: &Path,
+    id: &str,
+    base: &Manifest,
+    guard: &dyn Fn() -> Result<()>,
+) -> Result<Option<Manifest>> {
+    upload_inner(rclone, policy, pool, source, id, base, Some(guard))
+}
+
+/// Body of [`upload`] and [`upload_guarded`].
+fn upload_inner(
+    rclone: &str,
+    policy: &PoolDefinition,
+    pool: &str,
+    source: &Path,
+    id: &str,
+    base: &Manifest,
+    guard: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<Option<Manifest>> {
     let storage = StorageWriter::for_pool(rclone, policy.native_crypt);
     let status = super::capacity::CapacityStatus::inspect(
@@ -132,6 +214,7 @@ pub(crate) fn upload(
     {
         return Ok(None);
     }
+    let attempt = staging_root(source, id)?.join(PUBLISH_ATTEMPT);
     upload_with(
         policy,
         source,
@@ -143,13 +226,22 @@ pub(crate) fn upload(
             super::upload::upload_eligible_tracked(rclone, policy, pool, path, part_id).map(|v| v.0)
         },
         |manifest, remotes| {
+            if let Some(guard) = guard {
+                guard()?;
+                super::namespace::durable_json(&attempt, &manifest.archive_id)?;
+            }
             crate::manifest::replicate_manifest_with_storage(
                 &storage,
                 manifest,
                 remotes,
                 policy.retries,
-            )
-            .map(|_| ())
+            )?;
+            if guard.is_some() {
+                // Another version's objects are safe to name only while they
+                // exist: check once more now that this manifest names them.
+                verify(&storage, &manifest.shards)?;
+            }
+            Ok(())
         },
     )
 }
@@ -201,10 +293,7 @@ fn upload_with(
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         bail!("invalid incremental archive identity");
     }
-    let root = source
-        .parent()
-        .context("incremental source parent missing")?
-        .join(format!("peer-incremental-{id}"));
+    let root = staging_root(source, id)?;
     let recipe_path = root.join("recipe.json");
     let resumed = recipe_path.exists();
     if root.exists() && !resumed {
@@ -215,36 +304,13 @@ fn upload_with(
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         bail!("invalid incremental source");
     }
-    let shard_size = crate::models::shard_size::shard_size_for(
-        metadata.len(),
-        policy.shard_bytes()?.get(),
-        policy.data_shards,
-        if metadata.len() > 0 {
-            policy.parity_shards
-        } else {
-            0
-        },
-    );
-    let coding = (metadata.len() > 0 && policy.parity_shards > 0).then(|| Coding {
-        algorithm: RS_ALGORITHM.into(),
-        data_shards: policy.data_shards,
-        parity_shards: policy.parity_shards,
-        stripe_size: EC_STRIPE_SIZE,
-    });
+    let (shard_size, coding) = layout(policy, metadata.len())?;
     let compatible = base.version == 2
         && metadata.len() > 0
         && base.original_size == metadata.len()
         && base.shard_size == shard_size
         && base.coding == coding
-        && !matches!(
-            policy.placement,
-            Placement::Resilient
-                | Placement::FreeRatioUnbounded
-                | Placement::Proportional
-                | Placement::CapacityFirst
-                | Placement::ProportionalProtected
-                | Placement::CapacityFirstProtected
-        );
+        && placement_allows_reuse(policy.placement);
     if !compatible {
         if resumed {
             bail!("incremental retry layout changed; preserve staging");
@@ -927,6 +993,21 @@ mod tests {
         crate::manifest::validate_manifest(&final_manifest).unwrap();
         assert!(final_manifest.shards[0].object.contains("old"));
         assert!(final_manifest.shards[2].object.contains("new"));
+    }
+    #[test]
+    fn layout_helpers_match_the_composition_rules() {
+        let p = policy(true);
+        let (size, coding) = layout(&p, 4 * 1048576).unwrap();
+        assert_eq!(size, 1048576);
+        assert_eq!(coding.unwrap().data_shards, 2);
+        assert!(layout(&p, 0).unwrap().1.is_none());
+        assert!(placement_allows_reuse(Placement::RoundRobin));
+        assert!(!placement_allows_reuse(Placement::Resilient));
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            staging_root(&temp.path().join("file"), "x").unwrap(),
+            temp.path().join("peer-incremental-x")
+        );
     }
     #[test]
     fn plain_and_partial_rs_groups_have_global_coordinates() {

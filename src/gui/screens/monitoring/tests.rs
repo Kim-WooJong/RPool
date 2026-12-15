@@ -207,8 +207,16 @@ fn view_model_from_sample_status() {
     assert_eq!(view.frontend, "FUSE");
     let live = view.live.unwrap();
     assert_eq!(live.uptime, "Up 5h 12m");
-    assert_eq!(live.last_sync, "Last sync 1m ago");
-    assert_eq!(live.queue, "37 changes, 782.01 MiB waiting");
+    assert_eq!(
+        live.last_uploader_pass,
+        "Last successful uploader pass: 1m ago"
+    );
+    assert_eq!(live.delivery.queue, "Transfer queue: 37 (782.01 MiB)");
+    assert_eq!(
+        live.delivery.publication,
+        "Awaiting remote publication: file changes 3 · folder changes 1"
+    );
+    assert_eq!(live.delivery.waiting, Some(true));
     assert_eq!(live.queue_oldest.as_deref(), Some("oldest since 4m 20s"));
     assert_eq!(live.activity, Activity::Uploading);
     assert_eq!(live.alerts.len(), 3);
@@ -239,15 +247,57 @@ fn view_model_from_sample_status() {
     assert_eq!(onedrive.last_ok, "Last OK 25m ago");
     // No status yet: the card waits instead of showing zeros.
     assert!(mount_view(&entry, None, NOW).live.is_none());
-    // An empty queue and a never-synced pool.
+    // An old reader can report an empty transfer queue but lacks publication data.
     let mut idle = sample::photos_status(NOW);
     idle.queue = Default::default();
     idle.last_sync_unix = None;
+    let entry = sample::entry("b2", "photos", "R:", "winfsp");
     let live = mount_view(&entry, Some(&idle), NOW).live.unwrap();
-    assert_eq!(live.queue, "Nothing waiting to upload");
+    assert_eq!(live.delivery.queue, "Transfer queue: 0 (0 B)");
+    assert_eq!(
+        live.delivery.publication,
+        "Remote publication status unavailable"
+    );
+    assert_eq!(live.delivery.waiting, None);
     assert_eq!(live.queue_oldest, None);
-    assert_eq!(live.last_sync, "Not synced yet");
+    assert_eq!(
+        live.last_uploader_pass,
+        "No successful uploader pass recorded"
+    );
     assert_eq!(live.activity, Activity::Idle);
+}
+
+#[test]
+fn publication_is_separate_and_only_fresh_run_matched_samples_are_live() {
+    let mut entry = sample::entry("a1", "family", "/Volumes/family", "fuse");
+    let mut s = sample::family_status(NOW);
+    s.queue = Default::default();
+    let live = mount_view(&entry, Some(&s), NOW + 10).live.unwrap();
+    assert_eq!(live.delivery.waiting, Some(true));
+    assert_eq!(live.delivery.sampled, "Sample age: 10s");
+    s.publication.as_mut().unwrap().unpublished = Default::default();
+    assert_eq!(
+        mount_view(&entry, Some(&s), NOW)
+            .live
+            .unwrap()
+            .delivery
+            .waiting,
+        Some(false)
+    );
+    for now in [NOW - 1, NOW + 11] {
+        assert!(mount_view(&entry, Some(&s), now).live.is_none());
+    }
+    s.version += 1;
+    assert!(mount_view(&entry, Some(&s), NOW).live.is_none());
+    s.version -= 1;
+    entry.started_unix = NOW + 1;
+    assert!(mount_view(&entry, Some(&s), NOW + 1).live.is_none());
+    entry.started_unix = NOW;
+    entry.pool = "photos".into();
+    assert!(mount_view(&entry, Some(&s), NOW).live.is_none());
+    entry.pool = s.pool.clone();
+    entry.id = "restarted".into();
+    assert!(mount_view(&entry, Some(&s), NOW).live.is_none());
 }
 
 #[test]

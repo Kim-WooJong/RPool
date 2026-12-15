@@ -47,6 +47,7 @@ pub(crate) fn entry(id: &str, pool: &str, mountpoint: &str, frontend: &str) -> M
         frontend: frontend.into(),
         pid: 4242,
         started_unix: 1_700_000_000,
+        process_identity: None,
     }
 }
 
@@ -98,6 +99,34 @@ pub(crate) fn family_status(now: u64) -> NetStatus {
             oldest_pending_unix: Some(now - 260),
             items: None,
         },
+        publication: Some(Publication {
+            mount_id: "a1".into(),
+            control_key: None,
+            unpublished: Backlog { file_changes: 3, folder_changes: 1 },
+        }),
+        reception: None,
+        phase_timing: Some(crate::monitor::phase::Snapshot {
+            routes: None,
+            rows: vec![
+                crate::monitor::phase::Row {
+                    kind: crate::monitor::phase::Kind::PackGather,
+                    replica: None,
+                    completed: 5,
+                    failed: 0,
+                    partial: 0,
+                    p95_upper_ms: Some(2500),
+                },
+                crate::monitor::phase::Row {
+                    kind: crate::monitor::phase::Kind::FileReplica,
+                    replica: Some(2),
+                    completed: 20,
+                    failed: 1,
+                    partial: 0,
+                    p95_upper_ms: Some(500),
+                },
+            ],
+            first_read_untracked: 0,
+        }),
         last_sync_unix: Some(now - 90),
         alerts: vec![
             Alert {
@@ -145,6 +174,9 @@ pub(crate) fn photos_status(now: u64) -> NetStatus {
             oldest_pending_unix: Some(now - 600),
             items: None,
         },
+        publication: None,
+        reception: None,
+        phase_timing: None,
         last_sync_unix: Some(now - 7_200),
         alerts: vec![Alert {
             kind: AlertKind::Stalled,

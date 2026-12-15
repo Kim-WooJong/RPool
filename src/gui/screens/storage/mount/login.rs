@@ -60,7 +60,7 @@ pub(crate) fn start_login_mounts(state: &mut GuiState) {
 /// Present explicit opt-in, refresh and opt-out actions outside the locked mount inputs.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
     let pool = state.mount.pool.clone();
-    if pool.is_empty() || !state.pool_names.contains(&pool) {
+    if state.mount.additional || pool.is_empty() || !state.pool_names.contains(&pool) {
         return;
     }
     let saved = state.login_choices.get(&pool).cloned();

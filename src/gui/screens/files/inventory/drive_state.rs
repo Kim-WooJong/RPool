@@ -41,6 +41,8 @@ pub(crate) struct DriveTree {
     /// Notes from the listing (conflict copies and similar).
     pub(crate) notes: Vec<String>,
     pub(crate) versions: Versions,
+    /// Absent for cached, mounted, sample or generation-ambiguous listings.
+    pub(crate) origin: Option<super::offline::Origin>,
     /// Every node; ids are indices into this vector.
     pub(crate) nodes: Vec<DriveNode>,
     /// Top-level node ids, sorted.
@@ -273,7 +275,7 @@ enum Message {
     /// The cached listing, before the cloud is read.
     Cached(PoolBrowse, u64),
     /// Result of reading the cloud (or the mounted workspace).
-    Done(BrowseResult),
+    Done(BrowseResult, Option<super::offline::Origin>),
     Mounted(Result<MountedRead, String>),
 }
 
@@ -294,6 +296,10 @@ pub(crate) struct DriveForm {
     pub(crate) new_folder: super::drive_drop::NewFolder,
     pub(crate) explorer_move: super::explorer_move::ExplorerMove,
     pub(crate) folder_checkpoints: super::folder_checkpoints::FolderCheckpoints,
+    /// Ephemeral offline selection, separate from the sync and history state.
+    pub(crate) offline: super::offline::Panel,
+    /// Shared collection registrations of the selected pool.
+    pub(crate) shared_collections: super::shared_collections::SharedCollections,
     /// Latest listing per pool.
     results: BTreeMap<String, DriveLoad>,
     /// Listing runs off the UI thread: reading cloud metadata takes seconds.
@@ -328,6 +334,7 @@ impl DriveForm {
     /// Switch to `pool`, resetting search and explorer state when it changes.
     pub(crate) fn select(&mut self, pool: String) {
         if pool != self.pool {
+            self.offline.leave();
             self.pool = pool;
             self.query.clear();
             self.explorer = ExplorerState::default();
@@ -341,6 +348,7 @@ impl DriveForm {
             self.new_folder.cancel();
             self.explorer_move.cancel();
             self.folder_checkpoints.close();
+            self.shared_collections.close();
             self.local_probe = None;
         }
     }
@@ -406,6 +414,12 @@ impl DriveForm {
         self.pending.insert(self.pool.clone(), (false, rx));
     }
 
+    /// An applied listing (including errors) changes the review key. Only
+    /// actual cloud refreshes and failed/changed probes replace this timestamp.
+    pub(crate) fn listing_token(&self) -> Option<std::time::Instant> {
+        self.loaded.get(&self.pool).map(|f| f.at)
+    }
+
     /// Preserve cloud listing refresh for a pool not listed from a mount.
     /// A local snapshot error never triggers an automatic cloud fallback.
     pub(crate) fn needs_cloud_refresh(&self) -> bool {
@@ -414,7 +428,12 @@ impl DriveForm {
             && self
                 .loaded
                 .get(&self.pool)
-                .is_some_and(|f| f.source != Source::Mounted && f.at.elapsed() >= CLOUD_REFRESH)
+                .is_some_and(|f| {
+                    // The local review must not trigger periodic cloud reads or
+                    // expire mid-consent every 30 s. The panel bounds its age.
+                    f.source != Source::Mounted && !self.offline.reviewing()
+                        && f.at.elapsed() >= CLOUD_REFRESH
+                })
     }
 
     /// Explicit refresh or first load; the cache may be shown while it runs.
@@ -431,9 +450,22 @@ impl DriveForm {
                     let _ = tx.send(Message::Cached(browse, saved));
                 }
             }
-            let result =
-                crate::pool::browse::browse(&rclone, &pool).map_err(|error| format!("{error:#}"));
-            let _ = tx.send(Message::Done(result));
+            // A location edit must not change the expanded roots between the
+            // actual listing and the observer. Failure preserves browsing only.
+            let lease = crate::config_sync::location_use::acquire(false).ok();
+            let mut origin = None;
+            let result = crate::pool::browse::browse_observed(
+                &rclone,
+                &pool,
+                |remotes, epoch, records| {
+                    if lease.is_some() {
+                        origin = super::offline::Origin::capture(
+                            &pool, &rclone, remotes, epoch, records,
+                        ).ok();
+                    }
+                },
+            ).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(Message::Done(result, origin));
         });
         // Explicit work supersedes this pool’s harmless read-only probe.
         self.pending.insert(self.pool.clone(), (true, rx));
@@ -452,9 +484,16 @@ impl DriveForm {
                 Ok(Message::Cached(browse, saved)) => {
                     self.apply_cached(pool.clone(), browse, saved)
                 }
-                Ok(Message::Done(result)) => {
+                Ok(Message::Done(result, origin)) => {
                     self.pending.remove(&pool);
-                    self.apply(pool, result);
+                    let matched = matches!(&result, Ok(b) if b.pool == pool && b.mode == "v6");
+                    self.apply(pool.clone(), result);
+                    if matched {
+                        if let Some(DriveLoad::Ready(tree)) = self.results.get_mut(&pool) {
+                            tree.origin = origin;
+                            self.explorer.filter_selection(tree, &self.query);
+                        }
+                    }
                     return false;
                 }
                 Ok(Message::Mounted(result)) => {
@@ -594,6 +633,15 @@ impl DriveForm {
                     );
                 }
             }
+            Ok(MountedRead::Ambiguous) => {
+                if self.pool == pool {
+                    self.suspend_ambiguous_mount_view();
+                }
+                self.loaded.remove(&pool);
+                self.results.insert(pool, DriveLoad::Failed(crate::gui::i18n::tr(
+                    "Multiple workspaces for this pool are mounted; unmount the others before browsing this view",
+                ).into()));
+            }
             Ok(MountedRead::Busy) => {}
             Err(error) => {
                 if self
@@ -607,12 +655,78 @@ impl DriveForm {
         }
     }
 
+    /// Drop only the old view and unsubmitted confirmations, not running jobs.
+    pub(crate) fn suspend_ambiguous_mount_view(&mut self) {
+        // An identical display path in a different workspace is not the
+        // previously selected revision. Require a fresh user selection.
+        self.explorer = ExplorerState::default();
+        self.query.clear();
+        self.pending.remove(&self.pool);
+        self.loaded.remove(&self.pool);
+        self.results.remove(&self.pool);
+        self.history.dialog = None;
+        self.history.rollback = None;
+        self.history.versions = None;
+        self.history.trash_open = false;
+        self.new_folder.cancel();
+        self.explorer_move.cancel();
+        self.drive_drop.cancel_review();
+        self.archive_drop.reset();
+        self.folder_checkpoints.close();
+        self.shared_collections.suspend();
+        self.offline.leave();
+    }
+
     pub(crate) fn history_actions_ready(&self) -> bool {
         !self.is_loading()
             && self
                 .loaded
                 .get(&self.pool)
                 .is_some_and(|f| f.error.is_none() && !matches!(f.source, Source::Cache(_)))
+    }
+
+    /// The published revision the latest listing of the selected pool shows
+    /// for the file at `path`: only when that listing is current (no failed
+    /// refresh, not a saved cache) and the file has no conflict or local change.
+    pub(crate) fn published_revision(&self, path: &str) -> Option<String> {
+        if !self.history_actions_ready() {
+            return None;
+        }
+        let Some(DriveLoad::Ready(tree)) = self.current() else {
+            return None;
+        };
+        let id = tree.find(path)?;
+        if tree.nodes[id].is_dir {
+            return None;
+        }
+        let version = tree.versions.get(path)?;
+        if version.conflict.is_some() || version.pending.is_some() {
+            return None;
+        }
+        version.visible.as_ref().map(|visible| visible.id.clone())
+    }
+
+    /// Opens the folder of the file at `path` and selects only that file.
+    /// Navigation only: nothing is opened or changed.
+    pub(crate) fn reveal_file(&mut self, path: &str) -> bool {
+        let Some(DriveLoad::Ready(tree)) = self.results.get(&self.pool) else {
+            return false;
+        };
+        let Some(id) = tree.find(path).filter(|&id| !tree.nodes[id].is_dir) else {
+            return false;
+        };
+        let folder = tree.nodes[id].folder_path().to_owned();
+        // A fresh state drops any multi-selection; sort, view and history stay.
+        let previous = std::mem::take(&mut self.explorer);
+        self.explorer.nav = previous.nav;
+        self.explorer.sort = previous.sort;
+        self.explorer.view = previous.view;
+        self.explorer.search_all = previous.search_all;
+        self.explorer.nav.open(&folder);
+        self.explorer.selected = Some(path.to_owned());
+        self.explorer.reveal = true;
+        self.query.clear();
+        true
     }
 
     /// Age and origin of the last successful listing, not a sync guarantee.
@@ -841,7 +955,7 @@ mod tests {
         assert!(form.needs_load());
         let (done, rx) = std::sync::mpsc::channel();
         form.pending.insert("mounted".into(), (true, rx));
-        done.send(Message::Done(Ok(sample()))).unwrap();
+        done.send(Message::Done(Ok(sample()), None)).unwrap();
         assert!(!form.poll());
         assert!(matches!(form.current(), Some(DriveLoad::Ready(_))));
         assert!(form.pending.contains_key("offline"));
@@ -884,6 +998,18 @@ mod tests {
             tree.versions["readme.md"].visible.as_ref().unwrap().id,
             "new"
         );
+    }
+
+    #[test]
+    fn ambiguous_workspaces_drop_stale_selection_and_query() {
+        let mut form = DriveForm::default();
+        form.pool = "example".into();
+        form.query = "dup:yes".into();
+        form.explorer.selected = Some("notes.txt".into());
+        form.suspend_ambiguous_mount_view();
+        assert!(form.explorer.single_selection().is_none());
+        assert!(form.query.is_empty());
+        assert!(form.published_revision("notes.txt").is_none());
     }
 
     #[test]

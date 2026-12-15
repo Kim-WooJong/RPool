@@ -5,6 +5,7 @@ use super::bounded::Bounded;
 use super::detached::Detached;
 use super::errno::errno;
 use super::inodes::Inodes;
+use crate::mount::file_times::TimeChange;
 use crate::mount::fs_core::{Access, Attr, FsCore, HandleId};
 use crate::prelude::*;
 use fuser::{
@@ -58,7 +59,8 @@ pub(super) struct Shared {
     uid: u32,
     /// Owner gid reported for every entry (the mountpoint's owner).
     gid: u32,
-    /// Mount start time, reported as every entry's timestamps.
+    /// Mount start time: the timestamps of directories and of files whose
+    /// version has no stored time (see `mount::file_times`).
     started: SystemTime,
 }
 
@@ -162,21 +164,24 @@ impl Shared {
         }
         Ok(())
     }
-    /// FUSE attributes for `attr` (fixed modes 0755/0644, mount-time timestamps).
+    /// FUSE attributes for `attr` (fixed modes 0755/0644). Every timestamp
+    /// is the version's time when it has one, else the mount start time.
+    /// Access, change and creation times are not stored separately.
     fn attr(&self, ino: u64, attr: &Attr) -> FileAttr {
         let (kind, perm, nlink) = if attr.directory {
             (FileType::Directory, 0o755, 2)
         } else {
             (FileType::RegularFile, 0o644, 1)
         };
+        let time = attr.modified.unwrap_or(self.started);
         FileAttr {
             ino: INodeNo(ino),
             size: attr.size,
             blocks: attr.size.div_ceil(512),
-            atime: self.started,
-            mtime: self.started,
-            ctime: self.started,
-            crtime: self.started,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            crtime: time,
             kind,
             perm: if self.read_only { perm & 0o555 } else { perm },
             nlink,
@@ -195,11 +200,14 @@ impl Shared {
     }
     /// Pin a handle under the path gate before doing I/O that can block. The
     /// open core handle fences Explorer moves without stalling other lookups.
+    /// `mtime` is applied through the same handle after the resize, before
+    /// a temporary handle's release seals it, so it is kept with the version.
     fn truncate_inode(
         &self,
         ino: INodeNo,
         fh: Option<FileHandle>,
         size: u64,
+        mtime: Option<SystemTime>,
     ) -> Result<FileAttr, Errno> {
         let (handle, temporary) = {
             let _identity = self.core.native_identity_guard();
@@ -226,6 +234,16 @@ impl Shared {
         let result = self
             .core
             .truncate(handle, size)
+            .and_then(|()| match mtime {
+                Some(time) => self.core.change_modified(
+                    handle,
+                    TimeChange::Set {
+                        time,
+                        sticky: false,
+                    },
+                ),
+                None => Ok(()),
+            })
             .map_err(errno)
             .and_then(|()| {
                 let _identity = self.core.native_identity_guard();
@@ -280,7 +298,7 @@ impl Filesystem for RpoolFs {
         _gid: Option<u32>,
         size: Option<u64>,
         _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
         fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
@@ -289,11 +307,32 @@ impl Filesystem for RpoolFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        // Mode, owner and times are not stored; report the current attributes.
+        // Mode, owner and access/change/creation times are not stored. A
+        // modification time is kept per version (`mount::file_times`); a
+        // read-only mount ignores it, as it ignored every time before.
+        let mtime = mtime
+            .filter(|_| !self.read_only)
+            .map(|time| match time {
+                TimeOrNow::SpecificTime(time) => time,
+                TimeOrNow::Now => SystemTime::now(),
+            });
         let Some(size) = size else {
             let result = {
                 let _identity = self.core.native_identity_guard();
-                self.path(ino).and_then(|p| self.entry(&p))
+                self.path(ino).and_then(|p| {
+                    if let Some(time) = mtime {
+                        let change = TimeChange::Set {
+                            time,
+                            sticky: false,
+                        };
+                        match fh {
+                            Some(fh) => self.core.change_modified(handle(fh), change),
+                            None => self.core.set_modified_at(&p, time),
+                        }
+                        .map_err(errno)?;
+                    }
+                    self.entry(&p)
+                })
             };
             return match result {
                 Ok(attr) => reply.attr(&TTL, &attr),
@@ -308,7 +347,7 @@ impl Filesystem for RpoolFs {
         self.run_slow(
             reply,
             |reply: ReplyAttr| reply.error(Errno::ETIMEDOUT),
-            move || shared.truncate_inode(ino, fh, size),
+            move || shared.truncate_inode(ino, fh, size, mtime),
             |reply, result| match result {
                 Ok(attr) => reply.attr(&TTL, &attr),
                 Err(e) => reply.error(e),

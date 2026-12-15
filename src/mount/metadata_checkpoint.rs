@@ -5,6 +5,7 @@
 use super::metadata_cache::Cache;
 use super::metadata_checkpoint_model::{Chunk, Family, Head, Ids};
 use super::metadata_dir::ObjectDir;
+use crate::monitor::reception::Issue;
 use crate::prelude::*;
 
 /// One replica's directories of a family root.
@@ -27,10 +28,10 @@ pub(crate) type Listing = BTreeMap<String, (u64, BTreeSet<usize>)>;
 pub(crate) fn list_all(dirs: &[&dyn ObjectDir]) -> Result<Listing> {
     let mut result = Listing::new();
     for (index, dir) in dirs.iter().enumerate() {
-        for (id, size) in dir.list()? {
+        for (id, size) in dir.list().map_err(|e| Issue::at(index, e))? {
             let entry = result.entry(id).or_insert((size, BTreeSet::new()));
             if entry.0 != size {
-                bail!("metadata replica size mismatch; retain workspace");
+                return Err(anyhow!("metadata replica size mismatch; retain workspace").context(Issue::invalid(index)));
             }
             entry.1.insert(index);
         }
@@ -50,7 +51,8 @@ pub(crate) fn read_any(
     for index in holders {
         match dirs[*index]
             .read(id, *size)
-            .and_then(|bytes| accept(&bytes))
+            .map_err(|e| Issue::at(*index, e))
+            .and_then(|bytes| accept(&bytes).context(Issue::invalid(*index)))
         {
             Ok(()) => return Ok(()),
             Err(error) => last = Some(error),
@@ -70,6 +72,9 @@ pub(crate) struct Survey {
     pub chunk_listing: Listing,
     /// Heads that are listed but unusable (invalid, unreadable, missing chunk).
     pub broken: usize,
+    /// The last observed cause of each unusable object. A successful fallback
+    /// to another holder is not a broken checkpoint.
+    issues: BTreeSet<Issue>,
 }
 impl Survey {
     /// Chunks of every usable head (the union a new head must keep).
@@ -129,10 +134,12 @@ pub(crate) fn survey(
             Ok(())
         });
         let Some(head) = head.filter(|_| read.is_ok()) else {
+            let error = read.unwrap_err();
+            result.issues.insert(Issue::from_error(&error));
             eprintln!(
                 "Checkpoint head {} ignored: {:#}",
                 &id[..12],
-                read.unwrap_err()
+                error
             );
             result.broken += 1;
             continue;
@@ -157,11 +164,13 @@ pub(crate) fn survey(
                 (Ok(()), Some(ids)) => {
                     cache.chunks.insert(chunk_id.clone(), ids);
                 }
-                (result, _) => {
+                (read_result, _) => {
+                    let error = read_result.err().unwrap_or_else(|| anyhow!("no records"));
+                    result.issues.insert(Issue::from_error(&error));
                     eprintln!(
                         "Checkpoint chunk {} unusable: {:#}",
                         &chunk_id[..12],
-                        result.err().unwrap_or_else(|| anyhow!("no records"))
+                        error
                     );
                     usable = false;
                     break;
@@ -201,6 +210,19 @@ pub(crate) fn pull(
     bootstrap: bool,
     sink: &mut dyn FnMut(&str, &str, &str) -> Result<()>,
 ) -> Result<Ids> {
+    pull_observed(family, replicas, cache, gate, bootstrap, &mut BTreeSet::new(), sink)
+}
+
+/// Observe partial reads without changing coverage, acceptance or deletion gates.
+pub(super) fn pull_observed(
+    family: &Family,
+    replicas: &[Replica<'_>],
+    cache: &mut Cache,
+    gate: bool,
+    bootstrap: bool,
+    issues: &mut BTreeSet<Issue>,
+    sink: &mut dyn FnMut(&str, &str, &str) -> Result<()>,
+) -> Result<Ids> {
     cache.gate |= gate;
     if !(bootstrap || cache.gate) {
         return Ok(Ids::new());
@@ -210,8 +232,13 @@ pub(crate) fn pull(
         cache.chunks.clear();
     }
     let survey = survey(family, replicas, cache, sink)?;
+    issues.extend(survey.issues.iter().copied());
     if cache.gate && survey.broken > 0 {
-        bail!("a pool metadata checkpoint is unreadable while deletion of covered records is enabled; retain this workspace and retry (run `rpool doctor`)");
+        let message = "a pool metadata checkpoint is unreadable while deletion of covered records is enabled; retain this workspace and retry (run `rpool doctor`)";
+        return Err(match survey.issues.first() {
+            Some(issue) => anyhow::Error::msg(*issue).context(message),
+            None => anyhow!(message),
+        });
     }
     let mut covered = Ids::new();
     for head in survey.heads.values() {

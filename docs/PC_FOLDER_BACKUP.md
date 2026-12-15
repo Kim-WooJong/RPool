@@ -5,11 +5,54 @@ remotes. Choose a distinct backup name per PC folder within the pool (1–32
 lowercase ASCII letters, digits or hyphens). Use the same name and folder for
 subsequent runs. No drive mount is needed.
 
+Existing `create`, `list`, and `restore` commands without a route file still use
+the legacy encrypted rclone path on Windows, macOS, and Linux. Legacy `create`
+cannot be resumed. On macOS or Linux, pass a protected SFTP route file to opt
+into resumable strict publication. A failed strict operation never falls back
+to the legacy path. Use a dedicated name for each mode. Omitting the route
+file on `create` explicitly selects the legacy writer, even if a strict run
+under that name is unfinished. Do not mix writers or schedule them together.
+
 ```text
 rpool backup --pool MyPool --name pc-documents create "C:\Users\me\Documents\Work"
+rpool backup --pool MyPool --name pc-documents --sftp-routes /path/to/routes.json create /path/to/source
+rpool backup --pool MyPool --name pc-documents --sftp-routes /path/to/routes.json resume /path/to/source
 rpool backup --pool MyPool --name pc-documents list
-rpool backup --pool MyPool --name pc-documents restore SNAPSHOT_ID --to "C:\RecoveredWork"
+rpool backup --pool MyPool --name pc-documents restore SNAPSHOT_ID --to /path/to/new-folder
 ```
+
+### Explicit SFTP support (candidate)
+
+The strict writer currently requires macOS or Linux with a pinned OpenSSH
+client, round-robin or free-ratio-unbounded placement, and a complete one-to-one mapping of the pool's
+`alias:` crypt roots to protected, distinct SFTP destinations. It does not write
+to mixed pools or silently omit any destination. The legacy rclone crypt
+section must map directly to the same host, port, user and absolute backing
+root so the archive remains readable. This candidate uses standard crypt name
+and directory encryption. The protected local JSON file is owner-only (`0600`);
+its entries contain paths, not key material:
+
+```json
+{"version":1,"routes":{"archive":{"ssh_executable":"/usr/bin/ssh","host":"backup.example.invalid","port":22,"user":"backup","identity_file":"/home/me/.ssh/backup_key","known_hosts_file":"/home/me/.ssh/backup_hosts","sftp_root":"/srv/archive"}}}
+```
+
+Use a dedicated trusted publisher account. The provider must pre-provision each
+protected canonical root and its owner-only `.rpool-stage` (`0700`), on the same
+filesystem as the final archive paths. Untrusted accounts must not be able to
+modify the roots, their ancestors, staging, or archive paths (including through
+ACLs or alternate paths). SFTP v3 metadata checks cannot prove that contract.
+Advertised `hardlink@openssh.com` and `fsync@openssh.com` are necessary, not
+sufficient: qualify no-replace publication and exact read-back in an approved
+disposable path on each provider/root before use. The candidate never deletes
+remote entries; protected stage entries may remain after success or failure.
+Stage retention/capacity and final directory-entry durability after a server
+power loss must be handled separately. The resume guarantee is about client
+interruption and uncertain link acknowledgments. Free-ratio-unbounded also
+requires `statvfs@openssh.com` on each pinned root and uses the existing
+capacity domains, per-account shard caps and free-space ratio algorithm. It
+does not add an outage bound. An archive whose plan is already saved does not
+query quota or change targets on resume; an archive not yet planned uses the
+current verified quota under the original policy.
 
 The first run stores the regular files and folder tree. Later runs read and
 hash the source files, but reuse identical content from the preceding snapshot
@@ -22,10 +65,32 @@ require a separate data archive. Each snapshot is its own complete index;
 deleting a file from the PC removes it only from future snapshots. Drive trash,
 drive version retention, and drive cleanup do not control these archives.
 
-A snapshot's index is published last, after the referenced file uploads. If the
-command reports an unconfirmed publication, use `backup list` and the reported ID
-before retrying. An interruption can leave encrypted archives without a snapshot;
-there is no automatic expiry or cleanup in this version. A listing with an
+A snapshot's index is published last, after the referenced file uploads.
+If a run started with explicit `--sftp-routes` is interrupted, use `resume` on
+the **same PC** with the same `--pool`, `--name`, `--sftp-routes`, source folder,
+route/trust inputs, and encryption configuration.
+Do not delete the protected `backup-runs-v1` folder from RPool's configuration
+directory. Earlier versions' interrupted runs cannot be reconstructed.
+
+RPool fixes the snapshot and object identities before sending data. It records
+a possible dispatch immediately before attempting the final link. An interruption
+during staging can resume without an existing dispatch marker; an interruption
+after marker creation but before the link can leave an ambiguous run. On resume,
+verified files are not uploaded again. A dispatched write whose response was
+lost is checked under the same object identity. If it remains absent, damaged,
+or unverifiable, RPool stops rather than sending the same write again. Restore
+provider access and retry `resume`; if the outstanding write never becomes
+verifiable, a different backup NAME can explicitly start a separate set without
+changing the old run or removing any remote data. There is no automatic expiry
+or cleanup. A partial set of matching index replicas can make the snapshot
+visible in `list` before the command confirms all required replicas. Use the
+same `resume` command to reconcile it; do not start a new run to recover that ID.
+
+Keep the original source tree and pool binding unchanged while resuming. The
+implementation scans file contents to validate the source and does not resume
+across PCs or guarantee recovery of a partially written individual shard. Use
+a protected local RPool configuration directory with enough temporary disk
+space for the largest active file. A listing with an
 offline provider can be incomplete, and a listed snapshot is not a full data
 integrity test. Backups are not protection from losing the destination pool or
 its encryption keys. Keep a recovery copy of the pool settings and crypt secrets

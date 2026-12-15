@@ -44,6 +44,8 @@ impl VirtualDrive {
             rclone: rclone.into(),
             cache,
             capacity: Mutex::new(None),
+            reuse_versions: false,
+            reception: Default::default(),
             sync_gate: Mutex::new(()),
             commit_gate: Mutex::new(()),
             pins: Mutex::new(BTreeMap::new()),
@@ -247,7 +249,11 @@ impl VirtualDrive {
         state.version = FORMAT_VERSION;
         state.seed_folders()?;
         state.save(&root)?;
-        let cache = ShardCache::new(root.join("clean-cache"), cache_limit)?;
+        let cache = if existing {
+            ShardCache::for_workspace(&root, cache_limit, &state)?
+        } else {
+            ShardCache::new(root.join("clean-cache"), cache_limit)?
+        };
         // Started uploads resume with the layout they were planned with; a
         // layout change waits for them (see `layout_refresh`).
         let pending = crate::mount::layout_refresh::pending_layout_work(
@@ -303,6 +309,8 @@ impl VirtualDrive {
             rclone: rclone.into(),
             cache,
             capacity: Mutex::new(None),
+            reuse_versions: false,
+            reception: Arc::new(crate::monitor::reception::Tracker::with_catalog(&catalog, &auto_roots)),
             sync_gate: Mutex::new(()),
             commit_gate: Mutex::new(()),
             pins: Mutex::new(BTreeMap::new()),

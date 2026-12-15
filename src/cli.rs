@@ -135,6 +135,14 @@ pub(crate) enum Commands {
         /// Optional deterministic archive identifier override.
         #[arg(long)]
         id: Option<String>,
+
+        /// Break protected placement ties using a cost-plan price file; new explicit uploads only.
+        #[arg(long, conflicts_with = "pool")]
+        prices: Option<PathBuf>,
+
+        /// Only accept existing byte-identical encrypted AWS objects. Never create a missing object.
+        #[arg(long, conflicts_with = "prices")]
+        bucket_reuse_only: bool,
     },
 
     /// Restore a file from a local or remote manifest. Missing data shards are reconstructed when possible.
@@ -218,6 +226,15 @@ pub(crate) enum Commands {
 
     /// Back up a local PC folder to a pool and restore older snapshots.
     Backup(crate::backup::BackupArgs),
+
+    /// Plan, prepare or open an exact offline drive snapshot.
+    Offline(crate::mount::offline::Args),
+    /// Estimate file protection gaps and capacity growth.
+    Protection(crate::protection::Args),
+    /// Compare storage and access costs for protected placements.
+    CostPlan(crate::placement::cost::Args),
+    /// Estimate reusable groups in a workspace's earlier revisions.
+    ReuseScan(crate::mount::version_reuse::Args),
 
     /// Trash, file versions and rollback of a pool's online drive.
     Drive(DriveArgs),

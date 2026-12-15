@@ -184,6 +184,12 @@ pub(crate) fn sample_form(pool: &str, step: Step) -> MigrationForm {
     let mut form = MigrationForm::default();
     form.select_pool(pool);
     form.statuses = vec![sample_status(pool)];
+    // The recorded plan's facts count as loaded, so these forms start no
+    // background read of the cloud journal.
+    form.briefs.insert(
+        ID.to_string(),
+        Ok(super::disk_change::PlanBrief::from_plan(&sample_plan(pool))),
+    );
     form.status_pool = Some(pool.into());
     form.last_status_at = Some(Instant::now());
     form.step = step;

@@ -54,7 +54,7 @@ fn pool_row(ui: &mut egui::Ui, pool: &DashboardPool, crypt_remotes: &[String]) {
     ui.monospace(pool.remotes.len().to_string());
 
     match pool_health(pool, crypt_remotes) {
-        PoolHealth::Ready => status_badge(ui, tr("Ready"), StatusTone::Success),
+        PoolHealth::Ready => status_badge(ui, tr("Configured"), StatusTone::Info),
         PoolHealth::Checking => status_badge(ui, tr("Checking"), StatusTone::Neutral),
         PoolHealth::Empty => status_badge(ui, tr("Empty"), StatusTone::Error),
         PoolHealth::MissingRemote => status_badge(ui, tr("Missing remote"), StatusTone::Warning),

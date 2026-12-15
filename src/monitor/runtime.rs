@@ -2,7 +2,7 @@
 //! traffic counters about once per second into `net-status.json`, appends
 //! the per-minute history and cleans everything up on a clean exit.
 use super::files::{history_dir, status_path, write_json_atomic};
-use super::model::MountEntry;
+use super::model::{Backlog, MountEntry, Publication};
 use super::sampler::{PendingItem, Sampler};
 use super::{history, registry};
 use crate::storage::rclone::traffic;
@@ -21,14 +21,14 @@ const PRUNE_EVERY: u64 = 3600;
 /// Seconds between retries of the backend type lookup.
 const BACKEND_RETRY: u64 = 60;
 
-/// Last successful metadata publish of this process's mount (0 = never).
+/// Last successful uploader pass in this process (0 = never).
 static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
 
-/// Records a successful publish of the pool's metadata to the cloud.
+/// A successful pass may only have woken the asynchronous publisher.
 pub(crate) fn note_sync() {
     LAST_SYNC.fetch_max(traffic::now_unix(), Ordering::Relaxed);
 }
-/// Last metadata publish time, or `None` before the first one.
+/// Last uploader pass, or `None` before the first one.
 fn last_sync() -> Option<u64> {
     Some(LAST_SYNC.load(Ordering::Relaxed)).filter(|at| *at != 0)
 }
@@ -54,11 +54,15 @@ fn metadata_alert() -> Option<super::model::Alert> {
     METADATA_ALERT.lock().ok().and_then(|a| a.clone())
 }
 
-/// The drive's pending uploads, sampled each tick.
-pub(crate) type QueueFn = Box<dyn Fn() -> Vec<PendingItem> + Send>;
+/// A single observation. Failure must never issue an empty-queue sample.
+pub(crate) type QueueFn = Box<dyn FnMut() -> Option<(Vec<PendingItem>, Backlog)> + Send>;
 
 /// What a mount tells its monitor.
 pub(crate) struct Spec {
+    /// Separate from the cached queue: a pull may fail without changing any files.
+    pub reception: Option<(Arc<super::reception::Tracker>, u64)>,
+    /// Hash of the optional GUI control path, never the path itself.
+    pub control_key: Option<String>,
     /// Pool name.
     pub pool: String,
     /// Workspace folder (status and history live under `.rpool/`).
@@ -104,6 +108,7 @@ impl MountMonitor {
             frontend: spec.frontend.clone(),
             pid: std::process::id(),
             started_unix: started,
+            process_identity: registry::own_process_identity(),
         };
         let entry = match registry::registry_dir().and_then(|dir| registry::register(&dir, &entry))
         {
@@ -129,9 +134,17 @@ impl MountMonitor {
         let stop = Arc::new(AtomicBool::new(false));
         let status = status_path(&workspace);
         let flag = stop.clone();
+        let mount_id = entry
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|id| id.to_str())
+            .map(str::to_owned);
+        if let (Some(_), Some((tracker, _))) = (&mount_id, &spec.reception) {
+            super::phase::bind(tracker);
+        }
         let thread = std::thread::Builder::new()
             .name("rpool-monitor".into())
-            .spawn(move || run(spec, &workspace, started, queue, &flag, tick))
+            .spawn(move || run(spec, &workspace, started, queue, &flag, tick, mount_id))
             .map_err(|error| eprintln!("Mount monitor unavailable: {error}"))
             .ok();
         Self {
@@ -186,9 +199,10 @@ fn run(
     spec: Spec,
     workspace: &Path,
     started: u64,
-    queue: QueueFn,
+    mut queue: QueueFn,
     stop: &AtomicBool,
     tick: Duration,
+    mount_id: Option<String>,
 ) {
     let mut sampler = Sampler::new(&spec.pool, spec.remotes.clone(), started);
     let status = status_path(workspace);
@@ -209,7 +223,26 @@ fn run(
             .iter()
             .map(|remote| traffic::snapshot_at(remote, now))
             .collect();
-        let (mut net, points) = sampler.sample(now, &counters, &queue(), last_sync(), mtime);
+        let Some((pending, unpublished)) = queue() else {
+            // A poisoned namespace is not a transient empty queue. Stop sampling
+            // and invalidate this transient observation, not the durable state.
+            let _ = write_json_atomic(&status, &Option::<()>::None);
+            let _ = history::append(&history, &sampler.flush());
+            eprintln!("Mount status unavailable: cannot sample the local namespace");
+            break;
+        };
+        let (mut net, points) = sampler.sample(now, &counters, &pending, last_sync(), mtime);
+        net.publication = mount_id.as_ref().map(|id| Publication {
+            mount_id: id.clone(),
+            control_key: spec.control_key.clone(),
+            unpublished,
+        });
+        if net.publication.is_some() {
+            net.reception = spec.reception.as_ref().and_then(|(tracker, interval)| tracker.snapshot(*interval));
+            net.phase_timing = spec.reception.as_ref()
+                .and_then(|(tracker, _)| super::phase::meter(tracker))
+                .map(|meter| meter.snapshot());
+        }
         net.alerts.extend(metadata_alert());
         net.alerts
             .extend(super::upload_limit::current(now, sampler.remotes()));
@@ -269,6 +302,8 @@ mod tests {
         op.finish(&Ok::<(), crate::storage::error::StorageError>(()));
         let monitor = MountMonitor::start_with(
             Spec {
+                reception: None,
+                control_key: Some("session-key".into()),
                 pool: "p".into(),
                 workspace: workspace.clone(),
                 mountpoint: "/mnt".into(),
@@ -278,7 +313,15 @@ mod tests {
             },
             workspace.clone(),
             traffic::now_unix(),
-            Box::new(move || shared.lock().unwrap().clone()),
+            Box::new(move || {
+                Some((
+                    shared.lock().unwrap().clone(),
+                    Backlog {
+                        file_changes: 1,
+                        folder_changes: 2,
+                    },
+                ))
+            }),
             Some(entry.clone()),
             Duration::from_millis(50),
         );
@@ -295,6 +338,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(status.pool, "p");
+        let publication = status.publication.as_ref().unwrap();
+        assert_eq!(publication.mount_id, "entry");
+        assert_eq!(publication.control_key.as_deref(), Some("session-key"));
+        assert_eq!(publication.unpublished.file_changes, 1);
+        assert_eq!(publication.unpublished.folder_changes, 2);
         assert_eq!(status.remotes.len(), 2);
         assert_eq!(status.remotes[0].sent_bytes, 1234);
         assert_eq!(status.remotes[0].acked_bytes, 1234);
@@ -308,6 +356,60 @@ mod tests {
         let points = history::load(&history_dir(&workspace), 0);
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].remote, remote);
+    }
+
+    #[test]
+    fn sampling_failure_invalidates_the_previous_status_instead_of_reporting_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().to_path_buf();
+        std::fs::create_dir_all(workspace.join(".rpool")).unwrap();
+        let entry = MountEntry {
+            id: "a1".into(),
+            pool: "p".into(),
+            workspace: workspace.display().to_string(),
+            mountpoint: "/test".into(),
+            frontend: "dav".into(),
+            pid: 42,
+            started_unix: traffic::now_unix(),
+            process_identity: None,
+        };
+        let mut calls = 0;
+        let observed = entry.clone();
+        let queue: QueueFn = Box::new(move || {
+            calls += 1;
+            if calls == 1 {
+                return Some((
+                    vec![],
+                    Backlog {
+                        file_changes: 1,
+                        folder_changes: 0,
+                    },
+                ));
+            }
+            let live = crate::monitor::read_status(&observed).unwrap();
+            assert_eq!(live.publication.unwrap().unpublished.file_changes, 1);
+            None
+        });
+        run(
+            Spec {
+                reception: None,
+                control_key: None,
+                pool: entry.pool.clone(),
+                workspace: workspace.clone(),
+                mountpoint: entry.mountpoint.clone(),
+                frontend: entry.frontend.clone(),
+                remotes: vec![],
+                rclone: "/nonexistent/rclone".into(),
+            },
+            &workspace,
+            entry.started_unix,
+            queue,
+            &AtomicBool::new(false),
+            Duration::ZERO,
+            Some(entry.id.clone()),
+        );
+        assert_eq!(std::fs::read(status_path(&workspace)).unwrap(), b"null");
+        assert!(crate::monitor::read_status(&entry).is_none());
     }
 
     #[test]

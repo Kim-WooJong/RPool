@@ -1,6 +1,6 @@
 //! Mount screen state, persistence per pool, and the actions it starts.
 use super::build_args;
-use super::session::{MountSession, SessionSpec};
+use super::session::{MountSession, MountSessionId, SessionSpec};
 use crate::gui::i18n::{tr, trf};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -11,8 +11,10 @@ use std::path::Path;
 pub(crate) struct MountForm {
     /// The selected pool's session (idle when that pool does not run).
     pub(super) session: MountSession,
-    /// Sessions of other pools that ran when another pool was selected.
-    pub(super) background: BTreeMap<String, MountSession>,
+    /// Runs not currently shown, keyed by their exact execution ID.
+    pub(super) background: BTreeMap<MountSessionId, MountSession>,
+    /// An extra connection draft/run never replaces the saved pool profile.
+    pub(super) additional: bool,
     /// Selected pool; switching saves the old pool's profile (`select_pool`).
     pub(super) pool: String,
     /// Persistent local workspace folder (`--workspace`); must be absolute.
@@ -74,6 +76,7 @@ impl Default for MountForm {
         Self {
             session: MountSession::default(),
             background: BTreeMap::new(),
+            additional: false,
             pool: String::new(),
             workspace: String::new(),
             mountpoint: if cfg!(windows) {
@@ -115,15 +118,55 @@ impl MountForm {
         workspace: String,
         settings: &mut crate::gui::settings::GuiSettings,
     ) {
-        self.select_pool(pool, settings);
-        self.workspace = workspace;
+        let selected = self.session.spec.as_ref().is_some_and(|spec| {
+            spec.pool == pool && super::sessions::same_workspace(&spec.workspace, &workspace)
+        });
+        if !selected {
+            let exact = self.background.iter().find_map(|(&id, session)| {
+                session
+                    .spec
+                    .as_ref()
+                    .filter(|spec| {
+                        spec.pool == pool
+                            && super::sessions::same_workspace(&spec.workspace, &workspace)
+                    })
+                    .map(|_| id)
+            });
+            if let Some(id) = exact {
+                self.select_session(id, settings);
+            } else {
+                self.put_aside(settings);
+                let mut profile = settings
+                    .mount_profiles
+                    .get(&pool)
+                    .cloned()
+                    .unwrap_or_default();
+                let saved_target = super::sessions::same_workspace(&profile.workspace, &workspace);
+                if !saved_target {
+                    profile.pc_name.clear();
+                    profile.manifests.clear();
+                    profile.mountpoint.clear();
+                }
+                profile.workspace = workspace;
+                self.pool = pool;
+                self.additional = !saved_target;
+                self.apply_profile(profile);
+                if self.additional {
+                    self.suggest_extra_mountpoint();
+                }
+            }
+        }
         self.tab = crate::gui::state::DriveTab::Maintenance;
     }
     /// This PC's drive workspace of `pool`, when the Drive page has one set
     /// (pool migration offers to switch it after adopting the drive).
     pub(crate) fn workspace_of(&self, pool: &str) -> Option<String> {
         let workspace = self.workspace.trim();
-        (self.pool == pool && !workspace.is_empty()).then(|| workspace.to_string())
+        (!self.additional
+            && self.pool == pool
+            && !workspace.is_empty()
+            && !self.has_multiple_workspaces(pool))
+        .then(|| workspace.to_string())
     }
     /// Selects a completed reprocess plan for recovery; called from `reprocess`.
     pub(crate) fn use_reprocess_plan(&mut self, path: &Path) {
@@ -158,6 +201,9 @@ impl MountForm {
         &self,
         settings: &mut crate::gui::settings::GuiSettings,
     ) -> Result<(), String> {
+        if self.additional {
+            return Ok(());
+        }
         let mut next = settings.clone();
         if self.pool.is_empty() {
             next.mount_cache = self.cache_settings();
@@ -185,41 +231,108 @@ impl MountForm {
         }
     }
 
-    /// Switches the Drive page to `pool`: saves the old profile, keeps a
-    /// running session in `background`, and loads the new pool's profile and
-    /// session (avoiding a taken drive letter for a first-time pool).
+    /// Switch to the pool's saved/default connection, not an arbitrary extra mount.
     pub(crate) fn select_pool(
         &mut self,
         pool: String,
         settings: &mut crate::gui::settings::GuiSettings,
     ) {
-        if pool == self.pool {
-            return;
+        if pool != self.pool {
+            self.select_primary(pool, settings);
         }
-        if !self.pool.is_empty() {
+    }
+
+    /// Park a running process and profile without requesting a stop.
+    fn put_aside(&mut self, settings: &mut crate::gui::settings::GuiSettings) {
+        let profile = self.profile();
+        if !self.additional && !self.pool.is_empty() {
             settings
                 .mount_profiles
-                .insert(self.pool.clone(), self.profile());
+                .insert(self.pool.clone(), profile.clone());
         }
+        let mut previous = std::mem::take(&mut self.session);
+        if previous.is_running() {
+            previous.profile.get_or_insert(profile);
+            previous.additional = self.additional;
+            self.background.insert(previous.id, previous);
+        }
+    }
+
+    pub(super) fn select_primary(
+        &mut self,
+        pool: String,
+        settings: &mut crate::gui::settings::GuiSettings,
+    ) {
+        let primary = self.background.iter().find_map(|(&id, session)| {
+            (!session.additional && session.spec.as_ref().is_some_and(|s| s.pool == pool))
+                .then_some(id)
+        });
+        if let Some(id) = primary {
+            self.select_session(id, settings);
+            return;
+        }
+        self.put_aside(settings);
         let saved = settings.mount_profiles.get(&pool).cloned();
         let fresh = saved.is_none();
         let profile = saved.unwrap_or_else(|| crate::gui::settings::MountProfile {
             cache: settings.mount_cache.clone(),
             ..Default::default()
         });
-        // Keep a running session; an idle one only holds the last result.
-        let previous = std::mem::replace(
-            &mut self.session,
-            self.background.remove(&pool).unwrap_or_default(),
-        );
-        if previous.is_running() {
-            self.background.insert(self.pool.clone(), previous);
-        }
         self.pool = pool;
+        self.additional = false;
         self.apply_profile(profile);
         if fresh {
             self.avoid_taken_drive_letter();
         }
+    }
+
+    /// Select the precise run from its row, including an unread completed run.
+    pub(super) fn select_session(
+        &mut self,
+        id: MountSessionId,
+        settings: &mut crate::gui::settings::GuiSettings,
+    ) {
+        if id == self.session.id || !self.background.get(&id).is_some_and(|s| s.spec.is_some()) {
+            return;
+        }
+        let Some(next) = self.background.remove(&id) else {
+            return;
+        };
+        let Some(spec) = &next.spec else { return };
+        let pool = spec.pool.clone();
+        let mut profile = next
+            .profile
+            .clone()
+            .or_else(|| settings.mount_profiles.get(&pool).cloned())
+            .unwrap_or_default();
+        profile.workspace = spec.workspace.clone();
+        if !spec.mountpoint.is_empty() {
+            profile.mountpoint = spec.mountpoint.clone();
+        }
+        self.put_aside(settings);
+        self.pool = pool;
+        self.additional = next.additional;
+        self.apply_profile(profile);
+        self.session = next;
+    }
+
+    pub(super) fn can_add_mount(&self) -> bool {
+        self.session.is_mounted() && !self.session.login && !self.session.stopping
+    }
+
+    pub(super) fn add_mount_draft(&mut self, settings: &mut crate::gui::settings::GuiSettings) {
+        if !self.can_add_mount() {
+            return;
+        }
+        let mut profile = self.profile();
+        self.put_aside(settings);
+        self.additional = true;
+        profile.workspace.clear();
+        profile.mountpoint.clear();
+        profile.pc_name.clear();
+        profile.manifests.clear();
+        self.apply_profile(profile);
+        self.suggest_extra_mountpoint();
     }
 
     /// Restore all persistent mount inputs, without saving drafts or choosing another target.
@@ -297,7 +410,13 @@ impl MountForm {
 
     /// Polls every session; the selected one reads the edited workspace.
     pub(crate) fn poll(&mut self) {
-        self.session.poll(&self.workspace);
+        let workspace = self
+            .session
+            .spec
+            .as_ref()
+            .filter(|_| self.session.is_running())
+            .map_or_else(|| self.workspace.clone(), |s| s.workspace.clone());
+        self.session.poll(&workspace);
         for session in self.background.values_mut() {
             let workspace = session
                 .spec
@@ -403,11 +522,15 @@ impl MountForm {
         let args = self.recovery_args(&control.path().join("stop"))?;
         self.check_conflict(RECOVERY)?;
         let spec = self.spec_for(RECOVERY);
+        let profile = self.profile();
         let session = &mut self.session;
         session
             .runner
             .start_rpool("Recover into remaining-account pool", rclone, args)?;
         session.started(control, spec, 0);
+        session.profile = Some(profile);
+        session.additional = self.additional;
+        session.login = false;
         session.recovering_accounts = true;
         session.capacity = None;
         session.pool_status = None;
@@ -466,6 +589,9 @@ impl MountForm {
         self.append_cache_args(&mut args);
         self.append_pc_name(&mut args);
         args.extend(self.frontend_args(sync_only));
+        if action == 0 && self.additional {
+            args.push("--additional-gui-mount".into());
+        }
         args.push("--status-file".into());
         args.push(control.join("capacity.json").into_os_string());
         if action >= 2 {
@@ -526,7 +652,8 @@ impl MountForm {
     ) -> Result<(), String> {
         let mut prepared = Self::login_form(pool, profile, workers);
         if self.pool == pool
-            && (self.workspace.trim() != prepared.workspace.trim()
+            && (self.additional
+                || self.workspace.trim() != prepared.workspace.trim()
                 || self.mountpoint.trim() != prepared.mountpoint.trim()
                 || self.native_read_only != prepared.native_read_only)
         {
@@ -537,16 +664,19 @@ impl MountForm {
             .spec
             .as_ref()
             .filter(|_| self.session.is_running());
-        if let Some(conflict) =
-            super::sessions::conflict(&prepared.spec_for(0), self.other_running().chain(selected))
-        {
+        if let Some(conflict) = super::sessions::conflict(
+            &prepared.spec_for(0),
+            self.other_running().chain(selected),
+            true,
+        ) {
             return Err(conflict.message());
         }
         prepared.start_impl(rclone, 0, true)?;
         if self.pool == pool {
             self.session = prepared.session;
         } else {
-            self.background.insert(pool.into(), prepared.session);
+            self.background
+                .insert(prepared.session.id, prepared.session);
         }
         Ok(())
     }
@@ -585,8 +715,11 @@ impl MountForm {
         } else {
             self.action_args(action, control.path())?
         };
-        self.check_conflict(action)?;
+        if let Some(conflict) = self.conflict_for(action, login) {
+            return Err(conflict.message());
+        }
         let spec = self.spec_for(action);
+        let profile = self.profile();
         let session = &mut self.session;
         session.capacity = None;
         session.pool_status = None;
@@ -606,6 +739,9 @@ impl MountForm {
             args,
         )?;
         session.started(control, spec, action);
+        session.profile = Some(profile);
+        session.additional = self.additional;
+        session.login = login;
         session.recovering_accounts = false;
         self.session.notice = Some(match action {
             9 => tr("Importing. The source is only read; imported files upload in batches. Stop anytime and start again to resume."),

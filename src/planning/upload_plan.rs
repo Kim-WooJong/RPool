@@ -4,6 +4,7 @@
 use crate::manifest::coding_group_count;
 use crate::placement::assign_remotes;
 use crate::prelude::*;
+use anyhow::ensure;
 use crate::utils::remote_join;
 
 /// Plans the shards of a `source_size`-byte file as `archive_id`: data
@@ -18,6 +19,28 @@ pub(crate) fn build_upload_plan(
     placement: Placement,
     coding: Option<Coding>,
 ) -> Result<UploadPlan> {
+    let parity = coding.as_ref().map(|c| c.parity_shards);
+    build_upload_plan_with(
+        source_size,
+        shard_size,
+        archive_id,
+        remotes,
+        placement,
+        coding,
+        |remotes, specs| assign_remotes(rclone, remotes, specs, placement, parity),
+    )
+}
+
+/// Assemble the same stable upload layout using a caller's fixed-route assignment.
+pub(crate) fn build_upload_plan_with(
+    source_size: u64,
+    shard_size: u64,
+    archive_id: String,
+    remotes: Vec<String>,
+    placement: Placement,
+    coding: Option<Coding>,
+    assign: impl FnOnce(&[String], &[PhysicalSpec]) -> Result<Vec<usize>>,
+) -> Result<UploadPlan> {
     let mut plan = upload_shape(
         source_size,
         shard_size,
@@ -27,13 +50,11 @@ pub(crate) fn build_upload_plan(
         coding.clone(),
     )?;
     let specs = physical_specs(source_size, shard_size, coding.as_ref())?;
-    let indexes = assign_remotes(
-        rclone,
-        &remotes,
-        &specs,
-        placement,
-        coding.as_ref().map(|c| c.parity_shards),
-    )?;
+    let indexes = assign(&remotes, &specs)?;
+    ensure!(
+        indexes.len() == plan.shards.len() && indexes.iter().all(|&index| index < remotes.len()),
+        "invalid fixed upload assignment"
+    );
     // Shape is index-sorted; assignment consumes group-interleaved order.
     let mut order: Vec<_> = (0..plan.shards.len()).collect();
     order.sort_by_key(|&i| {
@@ -49,6 +70,36 @@ pub(crate) fn build_upload_plan(
         s.object = remote_join(&s.remote, &s.object);
     }
     Ok(plan)
+}
+
+/// Reconcile a saved fixed-route plan without consulting current quotas or reassigning slots.
+pub(crate) fn validate_fixed_plan(plan: &UploadPlan) -> Result<()> {
+    let shape = upload_shape(
+        plan.source_size,
+        plan.shard_size,
+        plan.archive_id.clone(),
+        plan.remotes.clone(),
+        plan.placement,
+        plan.coding.clone(),
+    )?;
+    ensure!(
+        plan.version == shape.version && plan.shards.len() == shape.shards.len(),
+        "invalid fixed upload layout"
+    );
+    for (saved, expected) in plan.shards.iter().zip(&shape.shards) {
+        ensure!(
+            plan.remotes.contains(&saved.remote)
+                && saved.object == remote_join(&saved.remote, &expected.object)
+                && saved.index == expected.index
+                && saved.offset == expected.offset
+                && saved.size == expected.size
+                && saved.kind == expected.kind
+                && saved.group == expected.group
+                && saved.slot == expected.slot,
+            "saved fixed backup shard layout does not match the archive"
+        );
+    }
+    Ok(())
 }
 
 /// Pure writer shape, shared by frozen migration contracts and normal put.

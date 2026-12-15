@@ -42,6 +42,7 @@ mod slot;
 mod start_tests;
 #[cfg(test)]
 mod tests;
+mod times;
 #[cfg(test)]
 mod trace_tests;
 mod view_cache;

@@ -18,6 +18,7 @@
 //! (`<workspace>/packs/<id>`) is reused when the same members retry and
 //! removed once they committed.
 use super::*;
+use crate::monitor::phase::{self, Kind};
 use crate::mount::shared_model::PackSlice;
 use std::time::Duration;
 
@@ -47,6 +48,11 @@ impl VirtualDrive {
     /// transfers on this PC, or the pool's legacy `--small-file-packing`)
     /// and it is a write of 1..=[`PACK_MEMBER_MAX`] bytes.
     pub(super) fn packable(&self, intent: &Intent) -> bool {
+        // A previously staged historical upload must keep its archive identity.
+        if self.spool_path(intent).with_file_name(crate::mount::version_reuse::ROUTE_FILE)
+            .try_exists().unwrap_or(true) {
+            return false;
+        }
         (self.policy.small_file_packing
             || crate::storage::account::runtime::settings()
                 .store
@@ -145,6 +151,20 @@ impl VirtualDrive {
         members: &[&Intent],
         upload: &PackUploadFn<'_>,
     ) -> Result<(Manifest, Vec<u64>, PathBuf)> {
+        let (id, dir, staged, offsets, total) = phase::time(&self.reception, Kind::PackStage, || {
+            self.stage_pack(members)
+        })?;
+        let manifest = phase::time(&self.reception, Kind::PackUpload, || {
+            let manifest = upload(&staged, &format!("virtual-pack-{id}"))?;
+            if manifest.original_size != total {
+                bail!("uploaded pack size differs from the staged pack");
+            }
+            Ok(manifest)
+        })?;
+        Ok((manifest, offsets, dir))
+    }
+
+    fn stage_pack(&self, members: &[&Intent]) -> Result<(String, PathBuf, PathBuf, Vec<u64>, u64)> {
         // Same members, same pack: a retry resumes the staged upload.
         let mut key = blake3::Hasher::new();
         for member in members {
@@ -189,10 +209,6 @@ impl VirtualDrive {
                 );
             }
         }
-        let manifest = upload(&staged, &format!("virtual-pack-{id}"))?;
-        if manifest.original_size != total {
-            bail!("uploaded pack size differs from the staged pack");
-        }
-        Ok((manifest, offsets, dir))
+        Ok((id, dir, staged, offsets, total))
     }
 }

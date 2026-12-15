@@ -42,6 +42,11 @@ fn group_shard_limit(backing: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+/// `max_group_shards` per placement target (`RemoteCatalog::placement_target`),
+/// captured once by a strict caller. A backing missing from the map is not
+/// read live: its remotes are rejected instead.
+pub(crate) type FrozenShardCaps = BTreeMap<String, Option<usize>>;
+
 /// Space kept free on every account for the drive's metadata, which goes to
 /// every pool account (change records, checkpoints) and must be written to
 /// all of them before other PCs see a change: 1/64 of the account, at most
@@ -111,6 +116,33 @@ impl BudgetSnapshot {
         admin: &dyn BackendAdmin,
         catalog: &RemoteCatalog,
         remotes: &[String],
+    ) -> Self {
+        Self::query_capped(admin, catalog, remotes, &|backing| {
+            Ok(group_shard_limit(backing))
+        })
+    }
+
+    /// [`Self::query`] with account shard limits frozen by the caller instead
+    /// of this PC's live settings; quotas still come from `admin`.
+    pub(crate) fn query_with_caps(
+        admin: &dyn BackendAdmin,
+        catalog: &RemoteCatalog,
+        remotes: &[String],
+        caps: &FrozenShardCaps,
+    ) -> Self {
+        Self::query_capped(admin, catalog, remotes, &|backing| {
+            caps.get(backing)
+                .copied()
+                .ok_or("Account shard limit was not captured for this backing")
+        })
+    }
+
+    /// Shared body of [`Self::query`] and [`Self::query_with_caps`].
+    fn query_capped(
+        admin: &dyn BackendAdmin,
+        catalog: &RemoteCatalog,
+        remotes: &[String],
+        shard_cap: &dyn Fn(&str) -> std::result::Result<Option<usize>, &'static str>,
     ) -> Self {
         let mut result = Self::default();
         let mut identities: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -195,7 +227,13 @@ impl BudgetSnapshot {
             match catalog.placement_target(remote) {
                 Ok(backing) => {
                     let reserve = metadata_reserve(total);
-                    let shard_cap = group_shard_limit(&backing);
+                    let shard_cap = match shard_cap(&backing) {
+                        Ok(cap) => cap,
+                        Err(reason) => {
+                            result.rejected.push((remote.clone(), reason.into(), false));
+                            continue;
+                        }
+                    };
                     result.targets.push(TargetBudget {
                         remote: remote.clone(),
                         backing,
@@ -454,6 +492,24 @@ mod tests {
             net(2u64 << 40) + net(2u64 << 30)
         );
         assert_eq!(declared.budgets().len(), 2); // The crypt alias adds no quota.
+    }
+
+    #[test]
+    fn frozen_caps_replace_live_limits_and_uncaptured_backing_is_rejected() {
+        let catalog = Admin.catalog().unwrap();
+        let remotes: Vec<String> = vec!["a:".into(), "b:".into()];
+        let caps = FrozenShardCaps::from([("a".to_owned(), Some(1))]);
+        let s = BudgetSnapshot::query_with_caps(&Admin, &catalog, &remotes, &caps);
+        assert_eq!(s.targets.len(), 1);
+        assert_eq!(s.targets[0].remote, "a:");
+        assert_eq!(s.targets[0].shard_cap, Some(1));
+        assert_eq!(s.rejected.len(), 1);
+        assert_eq!(s.rejected[0].0, "b:");
+        assert!(!s.rejected[0].2, "not a quota failure");
+        // Ordinary callers keep reading this PC's settings (none in tests).
+        let live = BudgetSnapshot::query(&Admin, &catalog, &remotes);
+        assert!(live.rejected.is_empty());
+        assert!(live.targets.iter().all(|t| t.shard_cap.is_none()));
     }
 
     #[test]

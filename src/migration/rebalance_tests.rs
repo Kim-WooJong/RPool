@@ -450,3 +450,78 @@ fn proportional_spreads_a_concentrated_group_and_is_idempotent() {
         "already spread"
     );
 }
+
+#[test]
+fn staged_batch_places_mandatory_departures_before_optional_balance() {
+    // Disk replacement: "old" left the pool and "b" is a fresh disk. Legacy
+    // per-unit order lets the earlier unaffected archive balance toward b
+    // before the departing archive is charged; the departures then land on
+    // the gap that balance just created: 4 + 6 shard writes. Staged: 6 + 1,
+    // with the identical logical end state.
+    let target = pool(Placement::FreeRatioUnbounded, &["a", "b"]);
+    let quotas = [quota("a", 2 * GIB, 10 * GIB), quota("b", 10 * GIB, 10 * GIB)];
+    let kept = manifest(&["a"; 6], GIB);
+    let departing = manifest(&["old"; 6], GIB);
+    let forced: BTreeSet<u32> = (0..6).collect();
+    let none = BTreeSet::new();
+
+    let legacy = Rebalancer::new(&target, &quotas, &|_| None).unwrap();
+    let first = legacy.plan(&kept, &none).0;
+    let second = legacy.plan(&departing, &forced).0;
+    assert_eq!((first.len(), second.len()), (4, 6), "{first:?} {second:?}");
+
+    let staged = Rebalancer::new(&target, &quotas, &|_| None).unwrap();
+    let out = staged.plan_batch(&[
+        BatchUnit { manifest: &kept, forced: &none, relocating: false },
+        BatchUnit { manifest: &departing, forced: &forced, relocating: true },
+    ], true);
+    assert_eq!(out[1].0.len(), 6, "every mandatory departure is still placed");
+    assert_eq!(out[0].0.len(), 1, "{:?}", out[0].0);
+    assert!(out[1].1.iter().all(|r| !r.contains("blocked")), "{:?}", out[1].1);
+    let legacy_end = legacy.budgets.lock().unwrap().clone();
+    let staged_end = staged.budgets.lock().unwrap().clone();
+    assert_eq!(legacy_end, staged_end, "same logical end state with fewer writes");
+    assert!(staged.summary().iter().any(|l| l.contains("6 mandatory departure(s)")));
+}
+
+#[test]
+fn full_copy_batch_prefers_the_unit_that_carries_most_of_the_balance() {
+    // Full copy rewrites every shard of a touched archive. Two shard writes
+    // close the gap; "one" can take a single move (b's cap is 2), "two" both.
+    let target = pool(Placement::FreeRatioUnbounded, &["a", "b"]);
+    let mut quotas = [quota("a", 2 * GIB, 10 * GIB), quota("b", 6 * GIB, 10 * GIB)];
+    quotas[1].shard_cap = Some(2);
+    let one = manifest(&["a", "a", "a", "a", "a", "b"], GIB);
+    let two = manifest(&["a"; 6], GIB);
+    let none = BTreeSet::new();
+
+    let legacy = Rebalancer::new(&target, &quotas, &|_| None).unwrap();
+    assert_eq!(legacy.plan(&one, &none).0.len(), 1);
+    assert_eq!(legacy.plan(&two, &none).0.len(), 1, "input order touches both archives");
+
+    let units = [
+        BatchUnit { manifest: &one, forced: &none, relocating: false },
+        BatchUnit { manifest: &two, forced: &none, relocating: false },
+    ];
+    let full = Rebalancer::new(&target, &quotas, &|_| None).unwrap().plan_batch(&units, true);
+    assert!(full[0].0.is_empty(), "{:?}", full[0].0);
+    assert_eq!(full[1].0.len(), 2, "one archive copied instead of two");
+
+    // Minimal transfer writes only moved shards: input order is kept.
+    let minimal = Rebalancer::new(&target, &quotas, &|_| None).unwrap().plan_batch(&units, false);
+    assert_eq!((minimal[0].0.len(), minimal[1].0.len()), (1, 1));
+}
+
+#[test]
+fn staged_batch_of_one_unit_matches_plan() {
+    let target = pool(Placement::FreeRatio, &["a", "b", "c"]);
+    let quotas = [quota("a", 2 * GIB, 10 * GIB), quota("b", 2 * GIB, 10 * GIB),
+        quota("c", 10 * GIB, 10 * GIB)];
+    let m = manifest(&["a", "a", "a", "b", "b", "old"], GIB);
+    let forced = BTreeSet::from([5]);
+    let single = Rebalancer::new(&target, &quotas, &|_| None).unwrap().plan(&m, &forced);
+    let batch = Rebalancer::new(&target, &quotas, &|_| None).unwrap()
+        .plan_batch(&[BatchUnit { manifest: &m, forced: &forced, relocating: true }], true);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0], single);
+}

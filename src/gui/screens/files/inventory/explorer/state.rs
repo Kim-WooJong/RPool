@@ -218,23 +218,39 @@ impl ExplorerState {
         self.selected = Some(path);
     }
 
-    pub(super) fn prune_selection(&mut self, tree: &DriveTree, rows: &[usize]) {
-        if self.selection.is_empty() && self.anchor.is_none() {
+    /// The move toolbar consumes the selection before the list renders.
+    /// Recheck it immediately on a scope or filter edit, even if a narrow
+    /// versions panel is currently replacing the list.
+    pub(crate) fn filter_selection(&mut self, tree: &DriveTree, query: &str) {
+        if self.selected.is_none() && self.selection.is_empty() && self.anchor.is_none() {
             return;
         }
-        let visible: std::collections::BTreeSet<_> = rows
-            .iter()
-            .map(|&id| tree.nodes[id].path.as_str())
-            .collect();
-        self.selection
-            .retain(|path| visible.contains(path.as_str()));
-        if self.anchor.as_deref().is_some_and(|a| !visible.contains(a)) {
+        let folder = tree.folder(self.nav.current()).unwrap_or(None);
+        let result = super::search::run(tree, folder, query, self.search_all);
+        self.prune_selection(tree, &result.rows);
+    }
+
+    pub(super) fn prune_selection(&mut self, tree: &DriveTree, rows: &[usize]) {
+        if self.selection.is_empty() && self.anchor.is_none() && self.selected.is_none() {
+            return;
+        }
+        let visible = |path: &str| tree.find(path).is_some_and(|id| rows.contains(&id));
+        if self.selection.len() <= 1 {
+            self.selection.retain(|path| visible(path));
+        } else {
+            let shown: std::collections::BTreeSet<_> = rows
+                .iter()
+                .map(|&id| tree.nodes[id].path.as_str())
+                .collect();
+            self.selection.retain(|path| shown.contains(path.as_str()));
+        }
+        if self.anchor.as_deref().is_some_and(|a| !visible(a)) {
             self.anchor = None;
         }
         if self
             .selected
             .as_deref()
-            .is_some_and(|p| !visible.contains(p))
+            .is_some_and(|p| !visible(p))
         {
             self.selected = None;
         }
@@ -303,6 +319,17 @@ impl ExplorerState {
 mod tests {
     use super::*;
     use crate::gui::screens::files::inventory::explorer::sample;
+
+    #[test]
+    fn filters_drop_a_hidden_single_selection_even_without_an_anchor() {
+        let tree = sample::tree();
+        let mut state = ExplorerState {
+            selected: Some("README".into()),
+            ..Default::default()
+        };
+        state.filter_selection(&tree, "ext:txt");
+        assert_eq!(state.single_selection(), None);
+    }
 
     #[test]
     fn explorer_multiselect_uses_sorted_range_and_removes_hidden_selection() {

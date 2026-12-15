@@ -342,18 +342,28 @@ fn first_unknown(states: &[ShardState]) -> Option<&str> {
     })
 }
 
-/// Classifies, probes and estimates one archive. Returns the entry and the
-/// new shards to charge against quota.
-pub(super) fn plan_entry(
+/// One unit classified and probed, before any rebalance decision. Building it
+/// never touches the shared rebalance budgets, so units can be prepared in any
+/// order (or in parallel) and then decided as one staged batch.
+pub(super) struct Prepared {
+    base: Action,
+    action: Action,
+    moving: BTreeSet<u32>,
+    notes: Vec<String>,
+    states: Vec<ShardState>,
+    availability: super::probe::Availability,
+}
+
+/// Classification, probe and availability of one unit (no rebalance).
+pub(super) fn prepare_entry(
     cloud: &dyn Cloud,
-    loaded: &Loaded,
+    manifest: &Manifest,
     target: &PoolDefinition,
     target_set: &BTreeSet<String>,
     listings: &BTreeMap<String, RemoteListing>,
     options: &PlanOptions,
     workers: usize,
-) -> Result<(Entry, Transfer)> {
-    let manifest = &loaded.manifest;
+) -> Prepared {
     let mut reencode = reencode_reason(manifest, target);
     if options.reapply_placement && manifest.original_size > 0 {
         let reason = "reapply current placement by full restore and re-upload";
@@ -362,9 +372,9 @@ pub(super) fn plan_entry(
             |existing| format!("{existing}, {reason}"),
         ));
     }
-    let (mut moving, move_reasons) =
+    let (moving, move_reasons) =
         shards_to_move(manifest, target, target_set, &|r| cloud.failure_domain(r));
-    let mut base = if reencode.is_some() {
+    let base = if reencode.is_some() {
         if options.reapply_placement {
             Action::ReapplyPlacement
         } else {
@@ -384,28 +394,79 @@ pub(super) fn plan_entry(
         }
     }
     let availability = assess(manifest, &states);
-    let mut action = if availability.lost {
+    let action = if availability.lost {
         Action::Lost
     } else if availability.undetermined {
         Action::Unknown
     } else {
         base
     };
-    // Rebalance only what is otherwise kept or relocated (a re-encode gets a
-    // fresh placement anyway; lost or unchecked archives are not touched).
-    let mut moves = BTreeMap::new();
-    if let Some(rebalancer) = &options.rebalancer {
-        if matches!(action, Action::Unaffected | Action::Relocate) && manifest.original_size > 0 {
-            let (planned, reasons) = rebalancer.plan(manifest, &moving);
-            if !planned.is_empty() {
-                moving.extend(planned.keys().copied());
-                moves = planned;
-                notes.extend(reasons);
-                base = Action::Relocate;
-                action = Action::Relocate;
-            }
-        }
+    Prepared { base, action, moving, notes, states, availability }
+}
+
+/// Rebalance only what is otherwise kept or relocated (a re-encode gets a
+/// fresh placement anyway; lost or unchecked archives are not touched).
+fn rebalance_eligible(prepared: &Prepared, manifest: &Manifest) -> bool {
+    matches!(prepared.action, Action::Unaffected | Action::Relocate) && manifest.original_size > 0
+}
+
+/// Adopts a nonempty rebalance decision; returns the unit's move map.
+fn apply_rebalance(
+    prepared: &mut Prepared,
+    planned: BTreeMap<u32, String>,
+    reasons: Vec<String>,
+) -> BTreeMap<u32, String> {
+    if planned.is_empty() {
+        return BTreeMap::new();
     }
+    prepared.moving.extend(planned.keys().copied());
+    prepared.notes.extend(reasons);
+    prepared.base = Action::Relocate;
+    prepared.action = Action::Relocate;
+    planned
+}
+
+/// Rebalance decisions for prepared units as one staged batch (see
+/// `Rebalancer::plan_batch`): all mandatory departures first, then optional
+/// moves, preferring units that are written anyway. Results in input order.
+pub(super) fn rebalance_prepared(
+    rebalancer: &super::rebalance::Rebalancer,
+    manifests: &[&Manifest],
+    prepared: &mut [Prepared],
+    full_copy: bool,
+) -> Vec<BTreeMap<u32, String>> {
+    let mut moves = vec![BTreeMap::new(); prepared.len()];
+    let eligible: Vec<usize> = (0..prepared.len())
+        .filter(|&k| rebalance_eligible(&prepared[k], manifests[k]))
+        .collect();
+    let planned = {
+        let units: Vec<super::rebalance::BatchUnit<'_>> = eligible
+            .iter()
+            .map(|&k| super::rebalance::BatchUnit {
+                manifest: manifests[k],
+                forced: &prepared[k].moving,
+                relocating: prepared[k].base == Action::Relocate,
+            })
+            .collect();
+        rebalancer.plan_batch(&units, full_copy)
+    };
+    for (k, (planned, reasons)) in eligible.into_iter().zip(planned) {
+        moves[k] = apply_rebalance(&mut prepared[k], planned, reasons);
+    }
+    moves
+}
+
+/// Estimate, frozen execution contract and entry of a prepared unit.
+pub(super) fn finish_entry(
+    cloud: &dyn Cloud,
+    loaded: &Loaded,
+    target: &PoolDefinition,
+    options: &PlanOptions,
+    prepared: Prepared,
+    mut moves: BTreeMap<u32, String>,
+) -> Result<(Entry, Transfer)> {
+    let manifest = &loaded.manifest;
+    let Prepared { base, mut action, moving, mut notes, states, availability } = prepared;
     if options.minimal_transfer && matches!(action, Action::Reencode | Action::ReapplyPlacement) { action = Action::Unknown; notes.push("Blocked: layout differs; minimal-transfer never silently re-encodes".into()); }
     let planned = match (action, base) {
         (Action::Lost, _) | (_, Action::Unaffected) => Ok(Transfer::default()),
@@ -488,6 +549,64 @@ pub(super) fn plan_entry(
         moves,
     };
     Ok((entry, transfer))
+}
+
+/// Classifies, probes and estimates one archive on its own (rebalance, if
+/// any, decided for this unit alone). Returns the entry and the new shards to
+/// charge against quota. Batches use [`plan_loaded`].
+pub(super) fn plan_entry(
+    cloud: &dyn Cloud,
+    loaded: &Loaded,
+    target: &PoolDefinition,
+    target_set: &BTreeSet<String>,
+    listings: &BTreeMap<String, RemoteListing>,
+    options: &PlanOptions,
+    workers: usize,
+) -> Result<(Entry, Transfer)> {
+    let manifest = &loaded.manifest;
+    let mut prepared =
+        prepare_entry(cloud, manifest, target, target_set, listings, options, workers);
+    let mut moves = BTreeMap::new();
+    if let Some(rebalancer) = &options.rebalancer {
+        if rebalance_eligible(&prepared, manifest) {
+            let (planned, reasons) = rebalancer.plan(manifest, &prepared.moving);
+            moves = apply_rebalance(&mut prepared, planned, reasons);
+        }
+    }
+    finish_entry(cloud, loaded, target, options, prepared, moves)
+}
+
+/// Plans archives in order. With rebalance, every archive is prepared first
+/// and the shared budget is spent as one staged batch, so an early unaffected
+/// archive can no longer balance into space that later mandatory departures
+/// need (and are then charged for again).
+pub(super) fn plan_loaded(
+    cloud: &dyn Cloud,
+    loaded: &[&Loaded],
+    target: &PoolDefinition,
+    target_set: &BTreeSet<String>,
+    listings: &BTreeMap<String, RemoteListing>,
+    options: &PlanOptions,
+    workers: usize,
+) -> Result<Vec<(Entry, Transfer)>> {
+    let Some(rebalancer) = options.rebalancer.as_deref() else {
+        return loaded
+            .iter()
+            .map(|l| plan_entry(cloud, l, target, target_set, listings, options, workers))
+            .collect();
+    };
+    let manifests: Vec<&Manifest> = loaded.iter().map(|l| &l.manifest).collect();
+    let mut prepared: Vec<Prepared> = manifests
+        .iter()
+        .map(|m| prepare_entry(cloud, m, target, target_set, listings, options, workers))
+        .collect();
+    let moves = rebalance_prepared(rebalancer, &manifests, &mut prepared, !options.minimal_transfer);
+    loaded
+        .iter()
+        .zip(prepared)
+        .zip(moves)
+        .map(|((l, p), m)| finish_entry(cloud, l, target, options, p, m))
+        .collect()
 }
 
 /// Planner core over an abstract cloud. `target.remotes` must be resolved.
@@ -604,6 +723,7 @@ pub(super) fn plan_listed(
     });
     let mut results: Vec<(Entry, Transfer)> = Vec::new();
     let mut skipped_replaced = 0usize;
+    let mut selected: Vec<&Found> = Vec::new();
     for found in &enumerated.found {
         let id = match found {
             Found::Loaded(l) => l.manifest.archive_id.as_str(),
@@ -613,16 +733,27 @@ pub(super) fn plan_listed(
             skipped_replaced += 1;
             continue;
         }
+        selected.push(found);
+    }
+    // Readable archives are planned together (one staged rebalance batch when
+    // rebalancing), then merged back in enumeration order.
+    let loaded: Vec<&Loaded> = selected
+        .iter()
+        .filter_map(|found| match found {
+            Found::Loaded(l) => Some(l),
+            Found::Unreadable { .. } => None,
+        })
+        .collect();
+    let mut planned =
+        plan_loaded(cloud, &loaded, &target, &target_set, &listings, options, workers)?
+            .into_iter();
+    for found in selected {
         match found {
-            Found::Loaded(loaded) => results.push(plan_entry(
-                cloud,
-                loaded,
-                &target,
-                &target_set,
-                &listings,
-                options,
-                workers,
-            )?),
+            Found::Loaded(_) => results.push(
+                planned
+                    .next()
+                    .context("planned archive count does not match the readable archives")?,
+            ),
             Found::Unreadable {
                 archive_id,
                 original_name,

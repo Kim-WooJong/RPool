@@ -197,10 +197,7 @@ pub(super) fn rate_limited(text: &str) -> Option<StorageError> {
             && !after.is_some_and(|b| b.is_ascii_alphanumeric())
     });
     (standalone_429 || text.contains("rate limit") || text.contains("too many requests")).then(
-        || StorageError::RateLimited {
-            retry_after: None,
-            detail: "rclone rate limited".into(),
-        },
+        || super::read_signal::limited(&text),
     )
 }
 
@@ -278,7 +275,7 @@ pub(super) fn classify(status: ExitStatus, stderr: &[u8], mutation: bool) -> Sto
         return error;
     }
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if let Some(error) = denial(&text) {
+    let error = if let Some(error) = denial(&text) {
         error
     } else if matches!(status.code(), Some(3 | 4)) {
         // Documented missing exits, after explicit auth/permission evidence.
@@ -295,7 +292,8 @@ pub(super) fn classify(status: ExitStatus, stderr: &[u8], mutation: bool) -> Sto
         StorageError::Other {
             detail: format!("rclone failed (exit {:?})", status.code()),
         }
-    }
+    };
+    super::read_signal::annotate(error, &text)
 }
 
 /// Bounded pipe buffers. Captured stderr is never exposed in public error text.
@@ -373,7 +371,7 @@ fn run_supervised(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW; argv stays native.
     }
-    let mut child = command.spawn().map_err(|_| StorageError::Other {
+    let mut child = super::route_cost::command(true, || command.spawn()).map_err(|_| StorageError::Other {
         detail: "could not start rclone executable".into(),
     })?;
     let stdin = child.stdin.take();

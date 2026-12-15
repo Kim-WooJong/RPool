@@ -7,7 +7,7 @@ use crate::gui::i18n::{tr, trf};
 use crate::gui::state::GuiState;
 use crate::gui::task::TaskRunner;
 use crate::gui::theme;
-use crate::gui::widgets::status_badge;
+use crate::gui::widgets::{status_badge, StatusTone};
 use eframe::egui;
 
 /// Renders step 4 (adopt) of the migration wizard for the active migration;
@@ -88,24 +88,51 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
             )
             .on_hover_text(tr("Without this, adoption stops and lists them. They are never deleted; the previous layout keeps their records."));
         }
-        ui.checkbox(
-            &mut state.migration.switch_workspace,
-            tr("Also switch this PC's drive workspace"),
-        )
-        .on_hover_text(tr("Unmount the drive first. The workspace is renamed to a backup next to it (changes that were only on this PC are exported there), and the next mount opens the new layout."));
-        if state.migration.switch_workspace {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Workspace"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.migration.workspace)
-                        .desired_width(ui.available_width().min(420.0)),
-                );
+        // Optional: switching this PC's workspace and taking over claims.
+        // Open from the start when the workspace switch is already ticked.
+        egui::CollapsingHeader::new(tr("Advanced options"))
+            .id_salt("migration-adopt-advanced")
+            .default_open(state.migration.switch_workspace || state.migration.take_over)
+            .show(ui, |ui| {
+                ui.checkbox(
+                    &mut state.migration.switch_workspace,
+                    tr("Also switch this PC's drive workspace"),
+                )
+                .on_hover_text(tr("Unmount the drive first. The workspace is renamed to a backup next to it (changes that were only on this PC are exported there), and the next mount opens the new layout."));
+                if state.migration.switch_workspace {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Workspace"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.migration.workspace)
+                                .desired_width(ui.available_width().min(420.0)),
+                        );
+                    });
+                }
+                ui.checkbox(&mut state.migration.take_over, tr("Take over work of a stopped PC"));
             });
-        }
-        ui.checkbox(&mut state.migration.take_over, tr("Take over work of a stopped PC"));
     });
     theme::hint(ui, tr("Adoption waits until PCs on the current drive have stopped uploading (about 5 minutes after the drive part started), then publishes the new layout and checks it reads back. Nothing is deleted; the previous layout stays as it is."));
     let idle = !task.is_running();
+    // Why the adopt button is disabled, in the order of its conditions. An
+    // adoption that would be refused (too many files) has its own message above.
+    if !running {
+        let mut reasons: Vec<String> = Vec::new();
+        if !idle {
+            reasons.push(tr("Another task is running on this PC. Wait until it finishes.").to_string());
+        }
+        if let Some(adopted) = &drive.adopted {
+            reasons.push(trf(
+                "Already adopted by {pc}.",
+                &[("pc", &adopted.pc_id)],
+            ));
+        }
+        if state.migration.switch_workspace && state.migration.workspace.trim().is_empty() {
+            reasons.push(tr("Enter the drive workspace folder to switch, or untick the workspace switch.").to_string());
+        }
+        for reason in &reasons {
+            super::intent_view::check_row(ui, StatusTone::Warning, reason);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         let can = idle
             && drive.adopted.is_none()

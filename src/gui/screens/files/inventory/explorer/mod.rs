@@ -1,6 +1,6 @@
 //! Library › Drive files as a read-only file explorer: one folder at a
 //! time with a path bar, history, sortable columns, a List or Icons view
-//! and name search in the folder or the whole drive. Names only: nothing
+//! and metadata search in the folder or the whole drive. Search is read-only: nothing
 //! is opened, downloaded or changed.
 
 mod action;
@@ -97,7 +97,11 @@ pub(crate) fn show(
     state.sync(tree);
     let folder = tree.folder(state.nav.current()).unwrap_or(None);
     let global = search::is_global(query, state.search_all);
-    let mut rows = search::entries(tree, folder, query, state.search_all);
+    let search::Results {
+        mut rows,
+        duplicate_groups,
+        files_only,
+    } = search::run(tree, folder, query, state.search_all);
     state.sort.apply(tree, &mut rows);
     state.prune_selection(tree, &rows);
 
@@ -107,6 +111,29 @@ pub(crate) fn show(
     }
     if let Some(request) = copy_drop(ui, pool, tree) {
         return Some(request);
+    }
+    let selected = state
+        .selected
+        .as_deref()
+        .and_then(|path| tree.find(path))
+        .filter(|id| rows.contains(id));
+    if let Some(count) = duplicate_groups {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(trf("Duplicate groups: {n}", &[("n", &count)]));
+            if let Some(id) = selected {
+                ui.menu_button(tr("Paths with the same content"), |ui| {
+                    ui.set_max_width(420.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(250.0)
+                        .show(ui, |ui| {
+                            for path in search::matching_paths(tree, &rows, id) {
+                                ui.add(egui::Label::new(path).wrap());
+                            }
+                        });
+                });
+            }
+            ui.weak(tr("Logical sizes only, not reclaimable space."));
+        });
     }
     ui.add_space(theme::SUBSECTION_GAP);
     let height = (ui.available_height() - FOOTER - 3.0 * list::ROW).max(100.0);
@@ -133,6 +160,8 @@ pub(crate) fn show(
         if rows.is_empty() {
             let empty = if query.trim().is_empty() {
                 tr("This folder is empty.")
+            } else if files_only {
+                tr("No files match these filters.")
             } else {
                 tr("No names match the search.")
             };
@@ -149,30 +178,19 @@ pub(crate) fn show(
         }
     });
 
-    let selected = state
-        .selected
-        .as_deref()
-        .and_then(|path| tree.find(path))
-        .filter(|id| rows.contains(id));
-    let mut summary = if global {
-        FolderSummary {
-            folders: tree.dirs,
-            files: tree.files,
-            bytes: tree.bytes,
-        }
+    let summary = if query.trim().is_empty() {
+        FolderSummary::of(tree, folder).label()
     } else {
-        FolderSummary::of(tree, folder)
-    }
-    .label();
-    if !query.trim().is_empty() {
         let n = rows.len();
         let found = if n == 1 {
             trf("{n} match", &[("n", &n)])
         } else {
             trf("{n} matches", &[("n", &n)])
         };
-        summary = format!("{found} · {summary}");
-    }
+        let size = crate::presentation::format_bytes(search::logical_bytes(tree, &rows));
+        let total = trf("Logical total (files only): {size}", &[("size", &size)]);
+        format!("{found} · {total}")
+    };
     details::show(ui, tree, selected, &summary, global, &mut action);
     if state.selection.len() > 1 {
         use action::BatchSource;

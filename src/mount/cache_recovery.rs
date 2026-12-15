@@ -10,12 +10,38 @@ mod scan;
 use super::namespace::{durable_json, random_id, valid_path};
 use super::virtual_drive::{Revision, VirtualDrive};
 use crate::prelude::*;
+use anyhow::ensure;
 use scan::{CacheEntry, EntryKind};
 
 /// Per-directory journal inside each frozen cache; makes recovery resumable and idempotent.
 const JOURNAL: &str = "rpool-recovery.json";
 /// Status file in `.rpool/` with the latest [`RecoveryReport`]s; read by the GUI mount screen.
 pub(crate) const REPORT: &str = "cache-recovery.json";
+
+/// Read-only proof for inactive workspaces; never freezes, imports or removes data.
+pub(super) fn ensure_vfs_cache_clean(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) => ensure!(
+            m.is_dir() && !m.file_type().is_symlink(),
+            "unexpected VFS cache path"
+        ),
+        Err(e) => return Err(e.into()),
+    }
+    super::spool::real_tree(path)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_type()?.is_dir()
+                && matches!(entry.file_name().to_str(), Some("vfs" | "vfsMeta")),
+            "VFS cache contains unrecognized or in-flight state"
+        );
+    }
+    let entries = scan::scan(path)?.map_err(anyhow::Error::msg)?;
+    ensure!(entries.iter().all(|e| e.kind == EntryKind::Clean),
+        "additional workspace has dirty or unverified VFS cache data; reopen the original workspace to recover it");
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]

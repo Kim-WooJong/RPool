@@ -234,6 +234,25 @@ pub(super) fn checkpoint_payloads(
     Ok(())
 }
 
+/// Read the verified bytes of a bounded, already authorized collection entry.
+/// Downloads use the same protected scratch and exact hash checks as export.
+pub(crate) fn read_collection_preview(
+    rclone: &str,
+    policy: &PoolDefinition,
+    payload: &Payload,
+) -> Result<Vec<u8>> {
+    ensure!(
+        payload.size <= 256 * 1024 && payload.manifest.original_size <= 16 * 1024 * 1024,
+        "collection preview size limit exceeded"
+    );
+    let root = super::export_local::LocalRoot::open(&super::export_local::user_temp_dir()?)?;
+    with_payload_archive(rclone, policy, &root, payload, |archive| {
+        let mut bytes = Vec::with_capacity(payload.size as usize);
+        write_verified(archive, payload, &mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 fn with_payload_archive<T>(
     rclone: &str,
     policy: &PoolDefinition,

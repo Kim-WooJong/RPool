@@ -8,7 +8,8 @@
 //!   could hide one;
 //! - no `RCLONE_CRYPT_*` or `RCLONE_CONFIG_*` environment override is present.
 //!
-//! The config is read once per router, so one command uses one fixed key set.
+//! The config is read once per router, except for a bounded publication chunk:
+//! there, every route checks the current crypt and base binding before key reuse.
 //! Failures are not cached, so a transient `config dump` error is retried.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,6 +36,72 @@ const WRAPPING_TYPES: &[&str] = &[
 /// A backend and the plaintext key to write through it.
 pub(crate) type Route = (Arc<dyn StorageBackend>, ObjectKey);
 
+/// A single replica in one parent-ready chunk. Share only the immutable cipher,
+/// not routes, verification results, nonce streams or a writer. Never serialized.
+#[derive(Default)]
+pub(crate) struct RecordCipher {
+    binding: OnceLock<blake3::Hash>,
+    cipher: Mutex<Option<Arc<Cipher>>>,
+}
+
+#[cfg(test)]
+static DERIVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl RecordCipher {
+    #[cfg(test)]
+    pub(crate) fn derivations() -> usize {
+        DERIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bind to the crypt section and base settings, not just the alias or
+    /// password. The base's renewable OAuth token is not a cipher input. This
+    /// is a key-reuse guard, NOT proof of the authenticated provider account.
+    /// Never log settings or their in-memory digest.
+    fn check(&self, dump: &Value, alias: &str) -> Result<(), StorageError> {
+        let entry = crate::crypt::alias::crypt_entry(dump, alias)
+            .map_err(|_| invalid("unresolved publication destination"))?;
+        let remote = entry
+            .get("remote")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("missing publication base"))?;
+        validate_base(dump, remote)?;
+        let base = dump
+            .get(remote_name(remote)?)
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid("unresolved publication base"))?;
+        // rclone can refresh its OAuth token during a successful upload. Keep
+        // all other options (including the base type and target identifiers).
+        // Each writer still resolves its own backend and verifies the object.
+        let stable_base: BTreeMap<_, _> = base.iter().filter(|(k, _)| *k != "token").collect();
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(alias, entry, stable_base))
+            .map_err(|_| invalid("invalid publication configuration"))?;
+        let current = hash.finalize();
+        if *self.binding.get_or_init(|| current) != current {
+            return Err(invalid(
+                "crypt destination changed during publication; retry with a fresh chunk",
+            ));
+        }
+        Ok(())
+    }
+
+    fn get(&self, config: &CryptConfig) -> Result<Arc<Cipher>, StorageError> {
+        let mut slot = self
+            .cipher
+            .lock()
+            .map_err(|_| invalid("publication cipher lock poisoned"))?;
+        if let Some(cipher) = slot.as_ref() {
+            return Ok(cipher.clone());
+        }
+        let cipher =
+            Arc::new(Cipher::new(config).map_err(|_| invalid("crypt key derivation failed"))?);
+        #[cfg(test)]
+        DERIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot = Some(cipher.clone());
+        Ok(cipher)
+    }
+}
+
 /// Router from `crypt-remote:path` addresses to cached `CryptBackend`s.
 /// Created by `storage::writer` and `speedtest::engine` when native crypt is enabled.
 pub(crate) struct NativeCrypt {
@@ -44,6 +111,7 @@ pub(crate) struct NativeCrypt {
     dump: OnceLock<Value>,
     /// Built crypt backends keyed by crypt remote alias.
     backends: Mutex<BTreeMap<String, Arc<CryptBackend>>>,
+    record: Option<Arc<RecordCipher>>,
 }
 
 /// Shorthand for `StorageError::invalid_input`.
@@ -97,6 +165,15 @@ impl NativeCrypt {
             context,
             dump: OnceLock::new(),
             backends: Mutex::new(BTreeMap::new()),
+            record: None,
+        }
+    }
+
+    /// Used only when constructing a fresh writer for one publication record.
+    pub(crate) fn for_record(context: RcloneContext, record: Arc<RecordCipher>) -> Self {
+        Self {
+            record: Some(record),
+            ..Self::new(context)
         }
     }
 
@@ -135,7 +212,12 @@ impl NativeCrypt {
             ))
         })?;
         validate_base(dump, &config.remote)?;
-        let cipher = Cipher::new(&config).map_err(|_| invalid("crypt key derivation failed"))?;
+        let cipher = match &self.record {
+            Some(record) => record.get(&config)?,
+            None => {
+                Arc::new(Cipher::new(&config).map_err(|_| invalid("crypt key derivation failed"))?)
+            }
+        };
         // Base traffic is this crypt remote's traffic in the monitor.
         let mut context = self.context.clone();
         context.attribute_traffic(remote_name(&config.remote)?, alias);
@@ -148,7 +230,7 @@ impl NativeCrypt {
         Ok(Arc::new(CryptBackend::new(
             BackendId::new(format!("native-crypt-{alias}"))?,
             Arc::new(base),
-            Arc::new(cipher),
+            cipher,
         )))
     }
 
@@ -159,7 +241,15 @@ impl NativeCrypt {
         raw: &str,
     ) -> Result<Arc<CryptBackend>, StorageError> {
         let alias = remote_name(raw)?;
-        let dump = self.dump(ctx)?;
+        let current;
+        let dump = if let Some(record) = &self.record {
+            self.context.check_policy_environment(true)?;
+            current = self.context.config_dump(ctx)?;
+            record.check(&current, alias)?;
+            &current
+        } else {
+            self.dump(ctx)?
+        };
         let mut backends = self.backends.lock().map_err(|_| StorageError::Other {
             detail: "native crypt route lock poisoned".into(),
         })?;
@@ -197,5 +287,52 @@ impl NativeCrypt {
             Ok(key) => Ok(Some((backend, key))),
             Err(_) => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oauth_refresh_keeps_cipher_binding_but_route_and_key_changes_fail() {
+        let mut mock = json!({
+            "c": {"type":"crypt", "remote":"base:pool", "password":"synthetic"},
+            "base": {"type":"drive", "root_folder_id":"one", "token":"mock-before"}
+        });
+        let slot = RecordCipher::default();
+        slot.check(&mock, "c").unwrap();
+        mock["base"]["token"] = json!("mock-after");
+        slot.check(&mock, "c").unwrap();
+        for key in ["/base/root_folder_id", "/c/password", "/c/remote"] {
+            let mut changed = mock.clone();
+            *changed.pointer_mut(key).unwrap() = json!("base:different");
+            assert!(slot.check(&changed, "c").is_err());
+        }
+        mock["base"]["type"] = json!("alias");
+        assert!(slot.check(&mock, "c").is_err());
+    }
+
+    #[test]
+    fn chunk_rejects_changed_alias_crypt_or_base_without_repinning() {
+        let original = json!({"c": {"type":"crypt", "remote":"base:here"},
+            "alias": {"type":"alias", "remote":"c:"}, "base": {"type":"local"}});
+        let slot = RecordCipher::default();
+        slot.check(&original, "c").unwrap();
+        assert!(slot.check(&original, "alias").is_err());
+        for (field, value) in [("/c/remote", "base:elsewhere"), ("/base/type", "sftp")] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(field).unwrap() = json!(value);
+            assert!(slot.check(&changed, "c").is_err());
+            RecordCipher::default().check(&changed, "c").unwrap();
+        }
+        let mut changed = original.clone();
+        changed["c"]["password2"] = json!("synthetic-change");
+        assert!(slot.check(&changed, "c").is_err());
+        let mut unrelated = original.clone();
+        unrelated["other"] = json!({"type":"local"});
+        slot.check(&unrelated, "c").unwrap();
+        slot.check(&original, "c").unwrap();
     }
 }

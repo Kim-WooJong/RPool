@@ -1,8 +1,8 @@
 //! The history part of a mount card: range picker, one bar chart per
 //! account and the totals of the range.
 use super::chart;
-use super::format;
 use super::history::{HistoryState, Range};
+use super::{caption, format};
 use crate::gui::i18n::{tr, trf};
 use crate::gui::theme;
 use eframe::egui;
@@ -46,17 +46,21 @@ pub(crate) fn show(ui: &mut egui::Ui, range: Range, history: &HistoryState) -> R
                 .color(down_color)
                 .small(),
         );
-        theme::hint(ui, bucket_label(range));
+        caption(ui, bucket_label(picked));
     });
     ui.add_space(4.0);
-    let Some(chart) = history.chart.as_ref().filter(|chart| chart.range == range) else {
-        theme::hint(ui, tr("Loading history…"));
+    let Some(chart) = history.chart.as_ref().filter(|chart| chart.range == picked) else {
+        caption(ui, tr("Loading history…"));
         return picked;
     };
     if chart.remotes.is_empty() {
-        theme::hint(ui, tr("No traffic was recorded in this range."));
+        caption(ui, tr("No traffic was recorded in this range."));
         return picked;
     }
+    caption(
+        ui,
+        tr("Bars show bytes per time bucket, scaled per account."),
+    );
     for remote in &chart.remotes {
         ui.add(egui::Label::new(egui::RichText::new(&remote.remote).strong()).wrap());
         chart::history_bars(ui, remote);
@@ -69,7 +73,7 @@ pub(crate) fn show(ui: &mut egui::Ui, range: Range, history: &HistoryState) -> R
                 egui::RichText::new(format!("↓ {}", format::bytes(remote.total_down)))
                     .color(down_color),
             );
-            theme::hint(
+            caption(
                 ui,
                 &trf(
                     "{ok} OK · {failed} failed",

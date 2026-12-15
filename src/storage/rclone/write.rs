@@ -2,7 +2,22 @@
 
 use super::*;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+static RCAT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static DAEMON_ACK: AtomicUsize = AtomicUsize::new(0);
+
 impl RcloneContext {
+    /// For single-process, single-test transport measurements only.
+    #[cfg(test)]
+    pub(crate) fn test_upload_counts() -> (usize, usize) {
+        (
+            RCAT.load(Ordering::Relaxed),
+            DAEMON_ACK.load(Ordering::Relaxed),
+        )
+    }
     /// Uploads `source` to a crypt remote address with `rclone rcat` (rclone
     /// encrypts). Refuses conditional writes and non-crypt destinations (`ensure_crypt`).
     /// Used by `RcloneBackend::write` and the speed test.
@@ -97,15 +112,23 @@ impl RcloneContext {
         // backend or TLS set-up per shard); Drive keeps the subprocess for
         // `--drive-stop-on-upload-limit`, accounts with a request rate for
         // their per-process `--tpslimit` (`daemon_for`).
-        let daemon = size
+        // An exact small-record length opts into the existing daemon only.
+        // In particular it does not change the fallback rcat command or flags.
+        let kind = account.as_ref().map(|(_, kind)| kind.as_str());
+        let buffered_size = size.or_else(|| record_buffer_size(options.buffered_size, kind));
+        let daemon = buffered_size
             .filter(|size| *size <= daemon::DAEMON_UPLOAD_MAX)
             .filter(|_| !account.as_ref().is_some_and(|(_, kind)| kind == "drive"))
             .and_then(|_| self.upload_daemon_for(address));
-        let result = match (daemon, size) {
+        let result = match (daemon, buffered_size) {
             (Some(daemon), Some(size)) => {
                 upload_buffered(&daemon, &mut command, ctx, address, &mut counted, size, &op)
             }
-            _ => process::run_upload(&mut command, ctx, &mut counted, Some(&op)),
+            _ => {
+                #[cfg(test)]
+                RCAT.fetch_add(1, Ordering::Relaxed);
+                process::run_upload(&mut command, ctx, &mut counted, Some(&op))
+            }
         };
         if let Some((name, _)) = &account {
             // Bytes that reached rclone count, whatever the outcome.
@@ -437,16 +460,24 @@ fn stored_hash_cache() -> &'static std::sync::Mutex<HashKindCache> {
     CACHE.get_or_init(Default::default)
 }
 
+/// Only opt a record into the daemon when the underlying backend resolved.
+/// A wrapper without a known base is not evidence that Drive flags are safe to omit.
+fn record_buffer_size(size: Option<u64>, kind: Option<&str>) -> Option<u64> {
+    match kind? {
+        "" | "drive" | "crypt" | "alias" | "chunker" | "compress" | "hasher" | "cache" => None,
+        _ => size,
+    }
+}
+
 /// A small upload through the daemon: reads the whole `source` (paced like
-/// the subprocess path) and sends it with its size. When the daemon cannot
-/// connect before dispatch, or the source is not `size` bytes long, the same bytes
-/// go through `command` (`rcat`), which reports exactly as before.
+/// the subprocess path) and sends it with its size. Reject a length mismatch
+/// locally. Only a pre-dispatch fallback can send the same bytes via `rcat`.
 fn upload_buffered(
     daemon: &daemon::Daemon,
     command: &mut std::process::Command,
     ctx: &OperationContext,
     address: &str,
-    source: &mut dyn Read,
+    source: &mut Counted<'_>,
     size: u64,
     op: &traffic::Op,
 ) -> Result<u64, StorageError> {
@@ -454,7 +485,8 @@ fn upload_buffered(
     let mut chunk = vec![0u8; process::CHUNK];
     loop {
         process::check(ctx)?;
-        let n = match source.read(&mut chunk) {
+        // Do not charge a partially buffered, never dispatched body to the account.
+        let n = match source.inner.read(&mut chunk) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => result.map_err(|_| process::io_error())?,
         };
@@ -467,17 +499,23 @@ fn upload_buffered(
             break;
         }
     }
-    if body.len() as u64 == size {
-        match daemon.upload(ctx, address, &body) {
-            Ok(()) => {
-                op.sent(size);
-                return Ok(size);
-            }
-            Err(daemon::Failure::Definite(error)) => return Err(error),
-            Err(daemon::Failure::Fallback) => {}
+    if body.len() as u64 != size {
+        return Err(invalid("buffered upload source length mismatch"));
+    }
+    source.bytes = size;
+    match super::route_cost::rpc(super::route_cost::Rpc::Upload, || daemon.upload(ctx, address, &body)) {
+        Ok(()) => {
+            #[cfg(test)]
+            DAEMON_ACK.fetch_add(1, Ordering::Relaxed);
+            op.sent(size);
+            return Ok(size);
         }
+        Err(daemon::Failure::Definite(error)) => return Err(error),
+        Err(daemon::Failure::Fallback) => {}
     }
     // The bytes were already paced while buffering: send them unmetered.
+    #[cfg(test)]
+    RCAT.fetch_add(1, Ordering::Relaxed);
     let sent = process::run_upload(command, ctx, &mut io::Cursor::new(body), None)?;
     op.sent(sent);
     Ok(sent)
@@ -491,6 +529,16 @@ pub(super) fn chunk_concurrency_variable(remote: &str) -> String {
 
 #[cfg(test)]
 mod chunk_tests {
+    #[test]
+    fn record_buffering_requires_a_resolved_non_drive_backend() {
+        use super::record_buffer_size;
+        for kind in [None, Some(""), Some("drive"), Some("alias"), Some("crypt")] {
+            assert_eq!(record_buffer_size(Some(123), kind), None);
+        }
+        assert_eq!(record_buffer_size(Some(123), Some("local")), Some(123));
+        assert_eq!(record_buffer_size(None, Some("sftp")), None);
+    }
+
     #[test]
     fn chunk_concurrency_variable_names_the_remote() {
         assert_eq!(

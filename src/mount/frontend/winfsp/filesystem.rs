@@ -7,6 +7,7 @@ use super::super::names::{find, join, page, resolve, split, write_window};
 use super::names::core_path;
 use super::opens::{Open, OpenId, Opens};
 use super::status::status;
+use crate::mount::file_times;
 use crate::mount::fs_core::{Access, Attr, CaseIndex, FsCore, HandleId, ListingCache};
 use crate::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,8 @@ pub(super) struct RpoolWinFs {
     opens: Arc<Mutex<Opens>>,
     read_only: bool,
     security: SecurityDescriptor,
+    /// Mount start (FILETIME): the times of directories and of files whose
+    /// version has no stored time (see `mount::file_times`).
     started: u64,
     stopped: Arc<AtomicBool>,
 }
@@ -100,12 +103,18 @@ impl RpoolWinFs {
             FileAttributes::ARCHIVE
         }
     }
+    /// Every time is the version's time when it has one, else the mount
+    /// start; creation, access and change times are not stored separately.
     fn info(&self, attr: &Attr) -> FileInfo {
+        let time = attr
+            .modified
+            .and_then(file_times::to_filetime)
+            .unwrap_or(self.started);
         let mut info = FileInfo::default();
         info.set_file_attributes(self.attributes(attr))
             .set_file_size(attr.size)
             .set_allocation_size(attr.size.div_ceil(ALLOCATION_UNIT) * ALLOCATION_UNIT)
-            .set_time(self.started);
+            .set_time(time);
         info
     }
     /// Attributes of an open: a file through its handle, a directory by path.
@@ -360,11 +369,25 @@ impl FileSystemInterface for RpoolWinFs {
         _file_attributes: FileAttributes,
         _creation_time: u64,
         _last_access_time: u64,
-        _last_write_time: u64,
+        last_write_time: u64,
         _change_time: u64,
     ) -> Result<FileInfo, NTSTATUS> {
-        // Attributes and times are not stored.
-        self.open_info(&self.open_of(file_context)?)
+        // Attributes and creation/access/change times are not stored. The
+        // last write time is kept per version (`mount::file_times`) with
+        // NTFS handle semantics: an explicit time survives later writes, -1
+        // freezes the time, -2 resumes updates. A read-only mount ignores
+        // times, as it did before.
+        let open = self.open_of(file_context)?;
+        if let (false, Some(handle), Some(change)) = (
+            self.read_only,
+            open.handle,
+            file_times::last_write_change(last_write_time),
+        ) {
+            self.core
+                .change_modified(handle, change)
+                .map_err(status)?;
+        }
+        self.open_info(&open)
     }
 
     const SET_FILE_SIZE_DEFINED: bool = true;
@@ -454,6 +477,7 @@ impl FileSystemInterface for RpoolWinFs {
                 size: 0,
                 directory: true,
                 tag: String::new(),
+                modified: None,
             };
             dots.push((".".to_string(), folder.clone()));
             dots.push(("..".to_string(), folder));

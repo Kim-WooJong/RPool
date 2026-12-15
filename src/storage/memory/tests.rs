@@ -137,6 +137,7 @@ fn conditional_create_update_and_exhaustion_preserve_data() {
         overwrite: false,
         expected_version: None,
         defer_hash_check: false,
+        buffered_size: None,
     };
     let first = memory
         .write(&ctx, &key(), &mut Cursor::new(b"one"), &create)
@@ -152,6 +153,7 @@ fn conditional_create_update_and_exhaustion_preserve_data() {
         overwrite: true,
         expected_version: first.version,
         defer_hash_check: false,
+        buffered_size: None,
     };
     memory
         .write(&ctx, &key(), &mut Cursor::new(b"two"), &update)
@@ -167,6 +169,7 @@ fn conditional_create_update_and_exhaustion_preserve_data() {
         overwrite: false,
         expected_version: Some("1".into()),
         defer_hash_check: false,
+        buffered_size: None,
     };
     assert_eq!(
         memory
@@ -230,6 +233,7 @@ fn competing_cas_is_checked_at_commit() {
                     overwrite: true,
                     expected_version,
                     defer_hash_check: false,
+                    buffered_size: None,
                 },
             )
         }));

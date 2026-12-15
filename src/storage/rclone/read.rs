@@ -19,7 +19,7 @@ impl RcloneContext {
             };
             let _permit = permit(ctx, address)?;
             let op = self.op(address, traffic::Direction::Other);
-            let answered = match daemon.stat(ctx, address, opt) {
+            let answered = match route_cost::rpc(route_cost::Rpc::Stat, || daemon.stat(ctx, address, opt)) {
                 Ok(item) => {
                     Some(serde_json::to_vec(&item).map_err(|_| invalid("invalid rclone stat JSON")))
                 }
@@ -120,7 +120,9 @@ impl RcloneContext {
                     op,
                     ctx,
                 };
-                daemon.read(ctx, address, offset, count, &mut metered, &mut written)
+                route_cost::rpc(route_cost::Rpc::Read, || {
+                    daemon.read(ctx, address, offset, count, &mut metered, &mut written)
+                })
             };
             match outcome {
                 Ok(()) => {

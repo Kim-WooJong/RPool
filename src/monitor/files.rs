@@ -1,5 +1,5 @@
 //! Locations and atomic writes of the monitoring files.
-use super::model::{NetStatus, HISTORY_DIR, STATUS_FILE, STATUS_VERSION};
+use super::model::{NetStatus, HISTORY_DIR, STATUS_FILE};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,20 +37,22 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io
     Ok(())
 }
 
-/// The live status of `workspace` at `now`: `None` when the file is missing,
-/// unparsable, of another version or older than [`STATUS_STALE_SECONDS`].
-pub(crate) fn read_status_at(workspace: &Path, now: u64) -> Option<NetStatus> {
+/// Decode only. Check the clock and run identity *after* the read; a writer
+/// may have crossed a one-second boundary between opening and reading.
+pub(super) fn load_status(workspace: &Path) -> Option<NetStatus> {
     let bytes = std::fs::read(status_path(workspace)).ok()?;
-    let status: NetStatus = serde_json::from_slice(&bytes).ok()?;
-    (status.version == STATUS_VERSION
-        && now.saturating_sub(status.updated_unix) <= STATUS_STALE_SECONDS)
-        .then_some(status)
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+pub(super) fn read_status_at(workspace: &Path, now: u64) -> Option<NetStatus> {
+    load_status(workspace).filter(|status| status.is_fresh(now))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::model::QueueStatus;
+    use crate::monitor::model::{QueueStatus, STATUS_VERSION};
 
     fn status(pool: &str, updated: u64) -> NetStatus {
         NetStatus {
@@ -60,9 +62,44 @@ mod tests {
             uptime_seconds: 5,
             remotes: vec![],
             queue: QueueStatus::default(),
+            publication: None,
+            reception: None,
+            phase_timing: None,
             last_sync_unix: None,
             alerts: vec![],
         }
+    }
+
+    #[test]
+    fn publication_is_optional_in_v1_and_unknown_is_not_zero() {
+        use crate::monitor::model::{Backlog, Publication};
+        let legacy = status("p", 1000);
+        let mut json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("publication").is_none());
+        assert_eq!(
+            serde_json::from_value::<NetStatus>(json.clone()).unwrap(),
+            legacy
+        );
+        let mut modern = legacy.clone();
+        modern.publication = Some(Publication {
+            mount_id: "run-2".into(),
+            control_key: None,
+            unpublished: Backlog {
+                file_changes: 0,
+                folder_changes: 1,
+            },
+        });
+        json = serde_json::to_value(&modern).unwrap();
+        assert_eq!(
+            serde_json::from_value::<NetStatus>(json.clone()).unwrap(),
+            modern
+        );
+        assert!(json["publication"].get("control_key").is_none());
+        json["publication"]["unpublished"]
+            .as_object_mut()
+            .unwrap()
+            .remove("file_changes");
+        assert!(serde_json::from_value::<NetStatus>(json).is_err());
     }
 
     #[test]
@@ -75,6 +112,7 @@ mod tests {
         write_json_atomic(&status_path(root.path()), &written).unwrap();
         assert_eq!(read_status_at(root.path(), 1010), Some(written.clone()));
         assert_eq!(read_status_at(root.path(), 1011), None);
+        assert_eq!(read_status_at(root.path(), 999), None);
         // Only the status file is left behind, no temp files.
         let names: Vec<_> = std::fs::read_dir(metadata_dir(root.path()))
             .unwrap()

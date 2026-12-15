@@ -86,6 +86,8 @@ pub(crate) struct StorageReader {
     routes: Mutex<Routes>,
     /// rclone context that resolves unbound addresses (`None` = registry-only, tests).
     legacy: Option<RcloneContext>,
+    /// Exact alias table for a strict candidate; no rclone fallback.
+    fixed: Option<BTreeMap<String, Arc<dyn StorageBackend>>>,
     /// Cancellation/deadline applied to every read of this reader.
     context: OperationContext,
     /// Remote aliases that must never be read (recovery around a failed account).
@@ -165,6 +167,7 @@ impl StorageReader {
                 bindings: BTreeMap::new(),
             }),
             legacy: Some(context),
+            fixed: None,
             context: OperationContext::none(),
             excluded_remotes: BTreeSet::new(),
         }
@@ -178,10 +181,100 @@ impl StorageReader {
         Self {
             routes: Mutex::new(Routes { registry, bindings }),
             legacy: None,
+            fixed: None,
             context,
             excluded_remotes: BTreeSet::new(),
         }
     }
+    /// Freeze the logical alias table for a conditional backup publisher.
+    pub(crate) fn with_fixed_routes(
+        fixed: BTreeMap<String, Arc<dyn StorageBackend>>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !fixed.is_empty()
+                && fixed.iter().all(|(alias, backend)| {
+                    !alias.is_empty()
+                        && !alias.contains([':', '/', '\\'])
+                        && backend.capabilities().conditional_create
+                            == super::capabilities::Capability::Supported
+                }),
+            "strict backup has an unsupported or invalid destination"
+        );
+        Ok(Self {
+            routes: Mutex::new(Routes {
+                registry: BackendRegistry::new(),
+                bindings: BTreeMap::new(),
+            }),
+            legacy: None,
+            fixed: Some(fixed),
+            context: OperationContext::none(),
+            excluded_remotes: BTreeSet::new(),
+        })
+    }
+
+    /// Distinguish a frozen-only reader from all legacy rclone readers.
+    pub(super) fn is_frozen(&self) -> bool {
+        self.fixed.is_some() && self.legacy.is_none()
+    }
+
+    /// First-level directory names from exactly one frozen crypt root.
+    pub(crate) fn fixed_root_directories(&self, raw: &str) -> Result<Vec<String>> {
+        self.ensure_bound_destination(raw)?;
+        let alias = raw
+            .strip_suffix(':')
+            .context("fixed backup catalog requires a complete root")?;
+        let routes = self.fixed.as_ref().context("missing fixed backup routes")?;
+        let page = routes[alias].list(&self.context, "", None)?;
+        anyhow::ensure!(
+            page.next_page.is_none(),
+            "incomplete fixed backup directory listing"
+        );
+        let mut names = BTreeSet::new();
+        for entry in page.entries.into_iter().filter(|entry| entry.is_dir) {
+            let name = entry.key.as_str();
+            anyhow::ensure!(
+                !name.contains('/'),
+                "fixed backup listing returned a non-child directory"
+            );
+            anyhow::ensure!(
+                names.insert(name.to_owned()),
+                "fixed backup listing returned a duplicate directory"
+            );
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// Physical filesystem `(total, free)` bytes of exactly one frozen root
+    /// (`alias:`), answered only by that alias's pinned backend: no rclone
+    /// process, configuration callback or legacy fallback. Errors are returned,
+    /// never replaced by another destination's answer.
+    pub(crate) fn fixed_filesystem_quota(&self, raw: &str) -> Result<(u64, u64)> {
+        self.ensure_bound_destination(raw)?;
+        let alias = raw
+            .strip_suffix(':')
+            .context("fixed backup quota requires a complete root")?;
+        let backend = self
+            .fixed
+            .as_ref()
+            .and_then(|routes| routes.get(alias))
+            .context("destination is not in the fixed backup routes")?;
+        Ok(backend.fixed_filesystem_quota(&self.context)?)
+    }
+
+    /// Strict backup can issue I/O only for a pre-qualified alias.
+    pub(super) fn ensure_bound_destination(&self, raw: &str) -> Result<()> {
+        anyhow::ensure!(
+            raw.split_once(':').is_some_and(|(alias, key)| {
+                self.fixed
+                    .as_ref()
+                    .is_some_and(|routes| routes.contains_key(alias))
+                    && (key.is_empty() || ObjectKey::new(key).is_ok())
+            }),
+            "destination is not in the fixed backup routes"
+        );
+        Ok(())
+    }
+
     /// Maps a raw address to its backend and key, binding unknown addresses to a
     /// legacy rclone backend on first use. Excluded remotes fail with `ReadExcluded`
     /// before any lookup or I/O.
@@ -195,6 +288,11 @@ impl StorageReader {
                 }
                 .into());
             }
+        }
+        if let Some(routes) = &self.fixed {
+            self.ensure_bound_destination(raw)?;
+            let (alias, key) = raw.split_once(':').expect("validated fixed route");
+            return Ok((routes[alias].clone(), ObjectKey::new(key)?));
         }
         let mut routes = self.routes.lock().map_err(|_| StorageError::Other {
             detail: "read route lock poisoned".into(),
@@ -256,6 +354,26 @@ impl StorageReader {
         let (backend, key) = self.resolve(raw)?;
         let metadata = backend.stat(&self.context, &key)?;
         self.read_metadata_body(backend.as_ref(), &key, metadata, limit)
+    }
+
+    /// Immutable metadata: only a definite initial NotFound permits creation.
+    /// Keep the same stat for the bounded body read; a lost body is an error.
+    pub(crate) fn shared_record_exists(&self, raw: &str, expected: &[u8]) -> Result<bool> {
+        anyhow::ensure!(expected.len() <= METADATA_LIMIT, "oversized shared record");
+        let (backend, key) = self.resolve(raw)?;
+        let metadata = match backend.stat(&self.context, &key) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == StorageErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if metadata.is_dir
+            || metadata.size != expected.len() as u64
+            || self.read_metadata_body(backend.as_ref(), &key, metadata, expected.len())?
+                != expected
+        {
+            bail!("existing shared event differs; refusing overwrite");
+        }
+        Ok(true)
     }
 
     /// Only an absent object at the start of the read is optional. A failed

@@ -29,7 +29,7 @@ fn drive_run_pending(drive: Option<&DriveStatus>) -> bool {
 }
 
 /// Archive completion alone must not prevent resuming the drive part.
-fn can_resume(status: &MigrationStatus, drive: Option<&DriveStatus>) -> bool {
+pub(super) fn can_resume(status: &MigrationStatus, drive: Option<&DriveStatus>) -> bool {
     !status.abandoned && (!status.complete || drive_run_pending(drive))
 }
 
@@ -124,13 +124,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
                 }
             });
             if !status.failures.is_empty() {
-                egui::CollapsingHeader::new("Provider failure causes (first cause retained)")
+                egui::CollapsingHeader::new(tr("Provider failure causes (first cause retained)"))
                     .id_salt("migration-provider-failures")
                     .show(ui, |ui| {
                         for cause in &status.failures {
                             ui.monospace(cause.to_string());
                         }
-                        theme::hint(ui, "Unknown writes are not automatically re-sent. A later pause/stop does not replace these causes.");
+                        theme::hint(ui, tr("Unknown writes are not automatically re-sent. A later pause/stop does not replace these causes."));
                     });
             }
             if !status.pcs.is_empty() {
@@ -167,7 +167,32 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         super::transfer_view::show(ui, state, &previous.progress.storage_traffic);
     }
 
+    // Resume continues this same migration. It has the guards Start has (a
+    // plan never started must still match the pool and fit the space), and
+    // asks for an acknowledgement when the pool changed since it was started.
+    let gate = status
+        .as_ref()
+        .map(|s| super::intent_view::gate_for(state, s, drive.as_ref()));
+    if !running {
+        if let (Some(gate), Some(s)) = (&gate, &status) {
+            super::intent_view::resume_panel(
+                ui,
+                &mut state.migration,
+                gate,
+                &id,
+                s,
+                drive.as_ref(),
+            );
+        }
+    }
     let idle = !task.is_running();
+    if !running {
+        if let Some(reason) = gate.as_ref().and_then(|g| {
+            super::intent_view::resume_wait_reason(&state.migration, g, &id, idle)
+        }) {
+            super::intent_view::tone_label(ui, StatusTone::Warning, &reason);
+        }
+    }
     let resumable = state.migration.status_error.is_none()
         && status.as_ref().is_some_and(|s| can_resume(s, drive.as_ref()));
     ui.horizontal_wrapped(|ui| {
@@ -182,32 +207,20 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
                 }
             }
         } else {
-            if theme::primary_button(ui, idle && resumable, tr("Resume")).clicked() {
+            let may_resume = gate.as_ref().map_or(idle && resumable, |g| {
+                super::intent_view::resume_enabled(&state.migration, g, &id, idle)
+            });
+            let mut resume = theme::primary_button(ui, may_resume, tr("Resume"));
+            if let Some(reason) = gate.as_ref().and_then(|g| g.blocked.as_deref()) {
+                resume = resume.on_disabled_hover_text(reason);
+            }
+            if resume.clicked() {
                 if let Err(error) = state.migration.start_run(task, &state.settings.rclone, &id) {
                     state.migration.error = Some(error);
                 }
             }
             ui.checkbox(&mut state.migration.take_over, tr("Take over work of a stopped PC"))
                 .on_hover_text(tr("Use only if the other PC crashed or was turned off. Its unfinished claims otherwise expire after 2 hours."));
-            let hint = tr("How many archives migrate at the same time (1 = one after another). Each one also uses the pool's workers, so higher values mean more simultaneous transfers.");
-            ui.label(tr("Archives at once")).on_hover_text(hint);
-            ui.add(
-                egui::DragValue::new(&mut state.migration.parallel.0)
-                    .range(1..=crate::migration::execute::MAX_PARALLEL),
-            )
-            .on_hover_text(hint);
-            let hint = tr("Slow run: shards moved at once (archives then one at a time). 0 = the pool's workers.");
-            ui.label(tr("Shards at once")).on_hover_text(hint);
-            ui.add(egui::DragValue::new(&mut state.migration.transfers).range(0..=256))
-                .on_hover_text(hint);
-            let hint = tr("Bandwidth limit of the whole run, rclone --bwlimit syntax with timetables, e.g. 10M or 01:00,20M 08:00,2M. Empty = no limit.");
-            ui.label(tr("Bandwidth")).on_hover_text(hint);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.migration.bwlimit)
-                    .hint_text("01:00,20M 08:00,2M")
-                    .desired_width(160.0),
-            )
-            .on_hover_text(hint);
         }
         if let Some(drive) = &drive {
             let label = if drive.adopted.is_some() {
@@ -237,6 +250,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
             )
             .clicked()
         {
+            state.migration.forget_failed_briefs();
             state.migration.start_status(&state.settings.rclone);
         }
         let complete = status.as_ref().is_some_and(|s| s.complete && !s.abandoned);
@@ -254,6 +268,34 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
             state.migration.reset_to_plan();
         }
     });
+    if !running {
+        // Speed tuning of the next run: rarely needed, so folded.
+        egui::CollapsingHeader::new(tr("Run speed options"))
+            .id_salt("migration-run-speed")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let hint = tr("How many archives migrate at the same time (1 = one after another). Each one also uses the pool's workers, so higher values mean more simultaneous transfers.");
+                    ui.label(tr("Archives at once")).on_hover_text(hint);
+                    ui.add(
+                        egui::DragValue::new(&mut state.migration.parallel.0)
+                            .range(1..=crate::migration::execute::MAX_PARALLEL),
+                    )
+                    .on_hover_text(hint);
+                    let hint = tr("Slow run: shards moved at once (archives then one at a time). 0 = the pool's workers.");
+                    ui.label(tr("Shards at once")).on_hover_text(hint);
+                    ui.add(egui::DragValue::new(&mut state.migration.transfers).range(0..=256))
+                        .on_hover_text(hint);
+                    let hint = tr("Bandwidth limit of the whole run, rclone --bwlimit syntax with timetables, e.g. 10M or 01:00,20M 08:00,2M. Empty = no limit.");
+                    ui.label(tr("Bandwidth")).on_hover_text(hint);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.migration.bwlimit)
+                            .hint_text("01:00,20M 08:00,2M")
+                            .desired_width(160.0),
+                    )
+                    .on_hover_text(hint);
+                });
+            });
+    }
     if running {
         super::live_controls::show(ui, &mut state.migration, &id);
     }
@@ -280,6 +322,7 @@ pub(super) fn existing(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskR
             )
             .clicked()
         {
+            state.migration.forget_failed_briefs();
             state.migration.start_status(&state.settings.rclone);
         }
     });
@@ -295,6 +338,14 @@ pub(super) fn existing(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskR
     }
     let idle = !task.is_running();
     let rows = state.migration.statuses.clone();
+    // The same resume guards as the run step, per row.
+    let gates: Vec<_> = rows
+        .iter()
+        .map(|status| {
+            let drive = state.migration.drive_statuses.get(&status.migration_id);
+            super::intent_view::gate_for(state, status, drive)
+        })
+        .collect();
     // Three times the rows' height (and cap): one or two migrations in a
     // one-line box were hard to read.
     let height = (EXISTING_SCALE * (rows.len() as f32 * (theme::ROW_HEIGHT + 4.0) + 40.0))
@@ -317,7 +368,7 @@ pub(super) fn existing(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskR
                     ui.strong(head);
                 }
                 ui.end_row();
-                for status in &rows {
+                for (status, gate) in rows.iter().zip(&gates) {
                     ui.monospace(short_id(&status.migration_id))
                         .on_hover_text(&status.migration_id);
                     ui.label(format!(
@@ -338,12 +389,20 @@ pub(super) fn existing(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskR
                     let (label, tone) = combined_state_label(status, drive);
                     status_badge(ui, label, tone);
                     ui.horizontal(|ui| {
-                        let open = state.migration.status_error.is_none()
-                            && can_resume(status, drive);
-                        if ui
-                            .add_enabled(idle && open, egui::Button::new(tr("Resume")))
-                            .clicked()
-                        {
+                        let enabled = super::intent_view::resume_enabled(
+                            &state.migration,
+                            gate,
+                            &status.migration_id,
+                            idle,
+                        );
+                        let mut resume =
+                            ui.add_enabled(enabled, egui::Button::new(tr("Resume")));
+                        if let Some(reason) = &gate.blocked {
+                            resume = resume.on_disabled_hover_text(reason.as_str());
+                        } else if gate.needs_ack {
+                            resume = resume.on_disabled_hover_text(tr("The pool changed since this plan. Open the migration to review the change first."));
+                        }
+                        if resume.clicked() {
                             action = Some((0, status.migration_id.clone()));
                         }
                         if status.abandoned && ui.add_enabled(idle,egui::Button::new(tr("Discard unused NEW copies"))).clicked() {

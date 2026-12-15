@@ -26,6 +26,8 @@ pub(crate) enum CardTab {
     Live,
     /// Individual pending drive changes.
     Queue,
+    /// Per-phase duration observations.
+    Phases,
     /// History bar charts.
     History,
 }

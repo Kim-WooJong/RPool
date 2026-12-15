@@ -16,8 +16,12 @@ mod explorer_move;
 mod filters;
 mod folder_checkpoints;
 pub(crate) mod history;
+/// Exact-version, local-first pinning for one selected Explorer item.
+mod offline;
 /// The "Rebuild inventory" panel.
 mod rebuild;
+mod shared_collections;
+mod query;
 /// `InventoryForm`: Library state, filtering and sorting.
 mod state;
 /// The archives table.
@@ -42,8 +46,14 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     let form = &mut state.inventory.drive;
     let mut open_drive = false;
     let mut open_checkpoints = false;
+    let mut open_collections = false;
+    let mut ambiguous = false;
     toolbar(ui, |ui| {
         pool_picker(ui, &state.pool_names, form);
+        ambiguous = state.mount.has_multiple_workspaces(&form.pool);
+        if ambiguous {
+            return;
+        }
         drive::toolbar(ui, form, &state.settings.rclone);
         open_checkpoints = ui
             .add_enabled(
@@ -59,11 +69,23 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
                 "Folder versions require a current writable native mount.",
             ))
             .clicked();
+        open_collections = ui
+            .add_enabled(
+                !form.pool.is_empty() && !form.shared_collections.is_open(&form.pool),
+                egui::Button::new(tr("Shared collections…")),
+            )
+            .clicked();
         open_drive = ui
             .add_enabled(!form.pool.is_empty(), egui::Button::new(tr("Open Drive")))
             .clicked();
     });
+    if ambiguous {
+        form.suspend_ambiguous_mount_view();
+        theme::hint(ui, tr("Multiple workspaces for this pool are mounted; unmount the others before browsing this view"));
+        return;
+    }
     if open_drive {
+        form.offline.leave();
         form.drive_drop.cancel_review();
         form.explorer_move.cancel();
         form.folder_checkpoints.close();
@@ -74,6 +96,9 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
         return;
     }
     ui.add_space(theme::SUBSECTION_GAP);
+    if open_collections {
+        form.shared_collections.open(ui.ctx(), &form.pool, &state.settings.rclone);
+    }
     if open_checkpoints {
         form.drive_drop.cancel_review();
         form.explorer_move.cancel();
@@ -88,6 +113,7 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     let stamp = form.mounted_stamp();
     form.folder_checkpoints.guard_mount(stamp.as_ref());
     if form.folder_checkpoints.show(ui, &form.pool) {
+        form.offline.leave();
         return;
     }
     if state.pool_names.is_empty() {
@@ -143,11 +169,66 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
             && !form.new_folder.reviewing()
             && archive_drop::show(ui, &mut form.archive_drop, &form.pool, &mut state.upload)
         {
+            form.offline.leave();
             state.files_section = FilesSection::Upload;
             state.page = crate::gui::state::Page::Files;
             return;
         }
-        drive::body(ui, form, task, &state.settings.rclone);
+        shared_collections_panel(ui, form, &state.settings.rclone);
+        let active = state.mount.mounted_sessions().iter().any(|s| s.pool == form.pool);
+        if !offline::show(ui, form, &state.settings.rclone, active, task.is_running()) {
+            drive::body(ui, form, task, &state.settings.rclone);
+        }
+    }
+}
+
+/// The shared collections panel of the Explorer's pool. Add uses the single
+/// selection only while the latest listing shows one published revision of it;
+/// preview and reveal only while it still shows the registered revision.
+fn shared_collections_panel(ui: &mut egui::Ui, form: &mut drive_state::DriveForm, rclone: &str) {
+    use shared_collections::{Intent, Selection};
+    let selection = match form.explorer.single_selection() {
+        None => Selection::None,
+        Some(path) => match form.published_revision(path) {
+            Some(revision) => Selection::Ready {
+                path: path.to_owned(),
+                revision,
+            },
+            None if form
+                .current()
+                .is_some_and(|load| matches!(load, drive_state::DriveLoad::Ready(tree) if tree.find(path).is_some_and(|id| !tree.nodes[id].is_dir))) =>
+            {
+                Selection::Unpublished(path.to_owned())
+            }
+            None => Selection::None,
+        },
+    };
+    let current: std::collections::BTreeMap<String, String> = form
+        .shared_collections
+        .watched_paths()
+        .into_iter()
+        .filter_map(|path| {
+            form.published_revision(&path)
+                .map(|revision| (path, revision))
+        })
+        .collect();
+    let reveal_allowed = !form.history.trash_open
+        && form.history.versions.is_none()
+        && form.history.rollback.is_none()
+        && form.history.dialog.is_none();
+    let pool = form.pool.clone();
+    let intent =
+        form.shared_collections
+            .show(ui, &pool, rclone, &selection, &current, reveal_allowed);
+    if let Some(Intent::Reveal { path, revision }) = intent {
+        // Re-checked against the listing shown now, not the one drawn above.
+        let matches = form.published_revision(&path).as_deref() == Some(revision.as_str());
+        if !(matches && form.reveal_file(&path)) {
+            form.shared_collections.report(
+                &pool,
+                tr("The file changed or its listing is not current; it was not revealed."),
+            );
+        }
     }
 }
 

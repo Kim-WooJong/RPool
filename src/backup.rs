@@ -1,7 +1,19 @@
 //! Manual file-level incremental backup of local folders into a named RPool pool.
 mod archive;
+mod audit;
+mod check;
+#[cfg(test)]
+mod check_tests;
+mod drill;
 mod local;
 mod model;
+mod placement;
+mod receipts;
+mod resume;
+#[cfg(test)]
+mod resume_tests;
+mod run;
+mod sftp_routes;
 #[cfg(test)]
 mod tests;
 
@@ -27,18 +39,89 @@ pub(crate) struct BackupArgs {
     /// Stable backup set name, unique per PC folder in this pool.
     #[arg(long)]
     name: String,
+    /// Opt in to pinned SFTP publication (required for resume, optional for create).
+    #[arg(long)]
+    sftp_routes: Option<PathBuf>,
     #[command(subcommand)]
     /// One explicitly requested backup or recovery operation.
     command: BackupCommand,
 }
 
-/// No scheduled writes, expiry or deletion in v1.
+/// One-shot backups, scheduler entry, and read-only checks. Never prune here.
 #[derive(Subcommand, Debug)]
 enum BackupCommand {
     /// Save a new snapshot, reusing unchanged file data from the previous one.
     Create {
         /// Local source folder (regular files and folders only).
         source: PathBuf,
+    },
+    /// Reconcile an interrupted snapshot on the original PC without blind retries.
+    Resume {
+        /// The same local source folder passed to create.
+        source: PathBuf,
+    },
+    /// For a scheduler: reconcile unfinished work or ensure a snapshot since a UTC boundary.
+    RunDue {
+        /// Same dedicated source and strict route set for each invocation.
+        source: PathBuf,
+        /// Inclusive Unix time in seconds, e.g. the UTC start of the day.
+        #[arg(long)]
+        since_unix: u64,
+    },
+    /// Verify that the index and all unique file payloads can be recovered, without installing files.
+    Verify {
+        /// Exact snapshot ID, or latest (latest discoverable index, no fallback to older snapshots).
+        snapshot: String,
+        /// Fail unless the selected snapshot is exactly this ID (never falls back to another one).
+        #[arg(long)]
+        expect_snapshot: Option<String>,
+    },
+    /// For a scheduler: read-only payload verification at most once per period; records a local receipt.
+    VerifyDue {
+        /// Exact snapshot ID, or latest (default).
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+        /// Fail unless the selected snapshot is exactly this ID (guards 'latest').
+        #[arg(long)]
+        expect_snapshot: Option<String>,
+        /// Inclusive Unix time in seconds: a successful verification at or after it satisfies the period.
+        #[arg(long)]
+        since_unix: u64,
+    },
+    /// Restore one exact snapshot into a NEW folder, then re-read it and compare every length and BLAKE3.
+    RestoreDrill {
+        /// Exact snapshot ID from 'backup list' ('latest' is not accepted).
+        snapshot: String,
+        /// Path to a new folder under an existing local parent; nothing is replaced.
+        #[arg(long)]
+        to: PathBuf,
+        /// Fail unless the snapshot ID is exactly this one.
+        #[arg(long)]
+        expect_snapshot: Option<String>,
+        /// Fail unless the index inventory digest (64 hex, see receipts) equals this value.
+        #[arg(long)]
+        expect_inventory_digest: Option<String>,
+    },
+    /// Print local non-sensitive check receipts as JSON lines, newest first. No remote access.
+    Receipts {
+        /// Maximum number of receipts to print.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Print the last verify-due/restore-drill attempt (success or failure) instead.
+        #[arg(long)]
+        last_attempt: bool,
+    },
+    /// Review snapshot counts, age and logical size limits without deleting any object.
+    RetentionPreview {
+        /// Always protect this many newest visible snapshots, at least one.
+        #[arg(long, default_value_t = 3)]
+        keep_last: usize,
+        /// Flag older snapshots beyond this age for review, not removal.
+        #[arg(long, default_value_t = 90)]
+        max_age_days: u64,
+        /// Optional logical byte budget, before deduplication and parity.
+        #[arg(long)]
+        max_logical_bytes: Option<u64>,
     },
     /// List snapshot IDs discoverable from this pool, newest first.
     List,
@@ -64,9 +147,79 @@ pub(crate) fn is_backup_archive_name(name: &str) -> bool {
 /// Dispatch and print the observed result (an uncertain commit includes its id).
 pub(crate) fn run(rclone: &str, args: BackupArgs) -> Result<()> {
     model::check_job(&args.name)?;
-    let store = Store::new(rclone, &args.pool)?;
+    if let BackupCommand::Receipts { limit, last_attempt } = &args.command {
+        // Local files only: needs neither rclone nor the pool configuration.
+        return check::print_receipts(&args.pool, &args.name, *limit, *last_attempt);
+    }
+    if matches!(args.command, BackupCommand::RunDue { .. }) {
+        ensure!(
+            args.sftp_routes.is_some(),
+            "run-due requires --sftp-routes; no legacy fallback"
+        );
+    }
+    if matches!(args.command, BackupCommand::Resume { .. }) {
+        ensure!(
+            args.sftp_routes.is_some(),
+            "backup resume requires --sftp-routes; legacy create is not resumable"
+        );
+    }
+    let store = match args.sftp_routes.as_deref() {
+        Some(path) => Store::strict(rclone, &args.pool, path)?,
+        None => Store::new(rclone, &args.pool)?,
+    };
     match args.command {
+        BackupCommand::RunDue { source, since_unix } => {
+            resume::scheduled(store, &args.pool, &args.name, &source, since_unix)
+        }
+        BackupCommand::Verify {
+            snapshot,
+            expect_snapshot,
+        } => audit::verify(&store, &args.name, &snapshot, expect_snapshot.as_deref()),
+        BackupCommand::VerifyDue {
+            snapshot,
+            expect_snapshot,
+            since_unix,
+        } => drill::verify_due(
+            &store,
+            &args.pool,
+            &args.name,
+            &snapshot,
+            expect_snapshot.as_deref(),
+            since_unix,
+        ),
+        BackupCommand::RestoreDrill {
+            snapshot,
+            to,
+            expect_snapshot,
+            expect_inventory_digest,
+        } => drill::restore_drill(
+            &store,
+            &args.pool,
+            &args.name,
+            &snapshot,
+            expect_snapshot.as_deref(),
+            expect_inventory_digest.as_deref(),
+            &to,
+        ),
+        BackupCommand::Receipts { .. } => unreachable!("handled before opening the pool"),
+        BackupCommand::RetentionPreview {
+            keep_last,
+            max_age_days,
+            max_logical_bytes,
+        } => audit::retention(
+            &store,
+            &args.name,
+            keep_last,
+            max_age_days,
+            max_logical_bytes,
+        ),
+        BackupCommand::Create { source } if args.sftp_routes.is_some() => {
+            resume::execute(store, &args.pool, &args.name, &source, false)
+        }
         BackupCommand::Create { source } => create(&store, &args.name, &source),
+        BackupCommand::Resume { source } => {
+            resume::execute(store, &args.pool, &args.name, &source, true)
+        }
         BackupCommand::List => {
             let catalog = store.catalog(&args.name, false)?;
             for id in catalog.indices.keys().rev() {
@@ -274,20 +427,24 @@ fn load_index(
     bail!("snapshot {id} cannot be read: {}", errors.join("; "))
 }
 
-/// Restore in parent-first order into a newly created tree; no content before validation.
-fn restore(store: &Store<'_>, name: &str, id: &str, to: &Path) -> Result<()> {
+/// Read one exact snapshot index: the original archive first, then (only when it is
+/// unusable) relocated copies from a catalog scan. Never selects another snapshot.
+fn load_snapshot(
+    store: &Store<'_>,
+    scratch: &PrivateDir,
+    name: &str,
+    id: &str,
+) -> Result<(Snapshot, Option<Catalog>)> {
     ensure!(
         model::snapshot_id(name, id),
         "invalid snapshot id for this backup NAME"
     );
-    let scratch = local::scratch()?;
-    let mut catalog = None;
     let direct = store.direct_index(id).and_then(|manifest| {
         let manifest = manifest.context("original index is absent")?;
-        load_index(store, &scratch, name, id, std::slice::from_ref(&manifest))
+        load_index(store, scratch, name, id, std::slice::from_ref(&manifest))
     });
-    let snapshot = match direct {
-        Ok(snapshot) => snapshot,
+    match direct {
+        Ok(snapshot) => Ok((snapshot, None)),
         Err(error) => {
             let found = store
                 .catalog(name, false)
@@ -296,11 +453,16 @@ fn restore(store: &Store<'_>, name: &str, id: &str, to: &Path) -> Result<()> {
                 .indices
                 .get(id)
                 .with_context(|| format!("snapshot {id} not accessible: {error:#}"))?;
-            let snapshot = load_index(store, &scratch, name, id, copies)?;
-            catalog = Some(found);
-            snapshot
+            let snapshot = load_index(store, scratch, name, id, copies)?;
+            Ok((snapshot, Some(found)))
         }
-    };
+    }
+}
+
+/// Restore in parent-first order into a newly created tree; no content before validation.
+fn restore(store: &Store<'_>, name: &str, id: &str, to: &Path) -> Result<()> {
+    let scratch = local::scratch()?;
+    let (snapshot, mut catalog) = load_snapshot(store, &scratch, name, id)?;
     let root = local::restore_root(to)?;
     restore_entries(store, &mut catalog, &scratch, &root, snapshot).with_context(|| {
         format!(
@@ -364,24 +526,23 @@ fn verified_blob<'a>(
 }
 
 /// Exact blob reads never require a pool listing unless an original is unusable.
-fn restore_file(
+fn recovered_blob<'a>(
     store: &Store<'_>,
     name: &str,
     catalog: &mut Option<Catalog>,
-    scratch: &PrivateDir,
-    target: &LocalRoot,
-    leaf: &str,
+    scratch: &'a PrivateDir,
     blob: &Blob,
-) -> Result<()> {
-    let Some(id) = &blob.archive else {
-        return target.install_new(leaf, |_| Ok(()));
-    };
+) -> Result<(ScratchFile<'a>, File)> {
+    let id = blob
+        .archive
+        .as_ref()
+        .context("missing nonempty archive ID")?;
     let direct = store.direct_blob(id, blob.size).and_then(|manifest| {
         let manifest = manifest.context("original blob is absent")?;
         verified_blob(store, scratch, &manifest, blob)
     });
-    let (_stage, mut file) = match direct {
-        Ok(verified) => verified,
+    match direct {
+        Ok(verified) => Ok(verified),
         Err(error) => {
             if catalog.is_none() {
                 *catalog = Some(store.catalog(name, false)?);
@@ -399,10 +560,24 @@ fn restore_file(
                     Err(error) => errors.push(format!("{error:#}")),
                 }
             }
-            verified
-                .with_context(|| format!("backup blob {id} unavailable: {}", errors.join("; ")))?
+            verified.with_context(|| format!("backup blob {id} unavailable: {}", errors.join("; ")))
         }
-    };
+    }
+}
+
+fn restore_file(
+    store: &Store<'_>,
+    name: &str,
+    catalog: &mut Option<Catalog>,
+    scratch: &PrivateDir,
+    target: &LocalRoot,
+    leaf: &str,
+    blob: &Blob,
+) -> Result<()> {
+    if blob.archive.is_none() {
+        return target.install_new(leaf, |_| Ok(()));
+    }
+    let (_stage, mut file) = recovered_blob(store, name, catalog, scratch, blob)?;
     target.install_new(leaf, move |out| {
         ensure!(
             io::copy(&mut file, out)? == blob.size,

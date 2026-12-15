@@ -165,7 +165,13 @@ impl RpoolGui {
         self.login_due.is_some()
             || self.state.mount.any_running()
             || self.task.is_running()
-            || self.state.inventory.drive.folder_checkpoints.busy()
+            || self.input_job()
+    }
+
+    /// These workers outlive the page that originated the request.
+    fn input_job(&self) -> bool {
+        self.state.inventory.drive.folder_checkpoints.busy()
+            || self.state.inventory.drive.offline.busy() || self.state.protection.busy()
     }
 
     /// Shows and focuses the window (order matters: Windows cannot focus a
@@ -188,7 +194,7 @@ impl RpoolGui {
             match command {
                 TrayCommand::Show => self.show_window(ctx),
                 TrayCommand::Quit => {
-                    if self.state.inventory.drive.folder_checkpoints.busy() {
+                    if self.input_job() {
                         self.show_window(ctx);
                     } else {
                         self.quitting = true;
@@ -215,7 +221,9 @@ impl RpoolGui {
     fn poll_background(&mut self) {
         self.rclone_banner.poll(&self.state.settings.rclone);
         self.state.mount.poll();
+        self.state.protection.poll();
         let explorer = &mut self.state.inventory.drive;
+        explorer.offline.poll();
         if let Some(pool) = explorer.folder_checkpoints.poll() {
             explorer.history.refresh_drive.insert(pool);
         }
@@ -331,8 +339,9 @@ impl RpoolGui {
             self.encryption.pending = None;
             self.refresh_pending = true;
         }
+        let input_job = self.input_job();
         if let Some(rclone) = self.encryption.take_ready(
-            self.task.is_running()
+            input_job || self.task.is_running()
                 || self.usage.is_running()
                 || self.refresh_pending
                 || self.state.providers.connection.is_some(),
@@ -346,12 +355,22 @@ impl RpoolGui {
                 self.state.providers.setup_notice = Some(error);
             }
         }
+        let defer = self.usage.is_running() || self.refresh_pending
+            || self.state.migration.planning()
+            || self.state.providers.connection.is_some()
+            || input_job;
+        self.state.routines.poll(&mut self.task, &self.state.settings.rclone, defer);
     }
 
     /// Keep state polling active while minimized and after a visible UI
     /// interaction starts a new task (which happens after `logic` that frame).
     fn schedule_next_tick(&self, ctx: &egui::Context) {
-        if let Some(due) = self.login_due {
+        if self.state.routines.armed() {
+            ctx.request_repaint_after(Duration::from_secs(10));
+        }
+        if self.input_job() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else if let Some(due) = self.login_due {
             ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
         }
         if self.task.is_running()
@@ -411,7 +430,7 @@ impl eframe::App for RpoolGui {
                     }
                 }
                 CloseAction::Quit => {
-                    if self.state.inventory.drive.folder_checkpoints.busy() {
+                    if self.input_job() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                         self.quitting = false;
                         self.show_window(ctx);
@@ -421,7 +440,7 @@ impl eframe::App for RpoolGui {
                     }
                 }
             }
-        } else if !self.quitting
+        } else if !self.quitting && !self.input_job()
             && self
                 .login_due
                 .is_some_and(|due| std::time::Instant::now() >= due)
@@ -464,7 +483,7 @@ impl eframe::App for RpoolGui {
                 .fill(p.nav)
                 .inner_margin(egui::Margin::symmetric(8, 8)),
         )
-        .show(ui, |ui| navigation::show(ui, &mut self.state.page, compact));
+        .show(ui, |ui| navigation::show(ui, &mut self.state, compact));
 
         egui::Panel::top("top-bar")
             .frame(
@@ -473,22 +492,17 @@ impl eframe::App for RpoolGui {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(page_title(self.state.page))
-                            .size(15.0)
-                            .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::widgets::global_theme_preference_switch(ui);
-                        mount_badge(ui, &self.state);
-                        if self.task.is_running() {
-                            ui.label(self.task.task_name().unwrap_or(tr("operation")));
-                            // egui's spinner requests an immediate repaint on every frame.
-                            // Long-running tasks only need the scheduled 100 ms refresh above.
-                            ui.label(tr("Running"));
-                        }
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(navigation::title(&self.state)).size(19.0).strong());
+                    if self.task.is_running() && ui.link(tr("Running")).on_hover_text(self.task.task_name().unwrap_or(tr("operation"))).clicked() {
+                        self.state.page = Page::Jobs;
+                    }
+                    if ui.available_width() > 255. { mount_badge(ui, &self.state); }
+                    if ui.available_width() > 130. {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::widgets::global_theme_preference_switch(ui);
+                        });
+                    } else { egui::widgets::global_theme_preference_switch(ui); }
                 });
             });
         self.rclone_banner.show(ui);
@@ -500,9 +514,8 @@ impl eframe::App for RpoolGui {
 
         // The console starts collapsed on short windows and opens while a
         // task runs, unless the user chose otherwise.
-        let open = self
-            .console_open
-            .unwrap_or(window.height() >= theme::CONSOLE_MINI_BELOW || self.task.is_running());
+        let open = self.console_open.unwrap_or(self.task.is_running()
+            && window.height() >= theme::CONSOLE_MINI_BELOW);
         if open {
             egui::Panel::bottom("task-console")
                 .resizable(true)
@@ -524,14 +537,25 @@ impl eframe::App for RpoolGui {
                 });
         }
 
+        if self.state.page != Page::Maintenance || self.state.maintenance_section != state::MaintenanceSection::Protection {
+            self.state.protection.leave();
+        }
         if self.state.page != Page::Explorer {
+            self.state.inventory.drive.offline.leave();
             self.state.inventory.drive.drive_drop.cancel_review();
             self.state.inventory.drive.new_folder.cancel();
             self.state.inventory.drive.folder_checkpoints.close();
             #[cfg(windows)]
             self.state.inventory.drive.history.windows_drag.clear();
         }
+        let pinning = self.state.inventory.drive.offline.busy();
         egui::CentralPanel::default().show(ui, |ui| match self.state.page {
+            Page::Drive | Page::Storage | Page::Settings | Page::Files | Page::Maintenance if pinning => {
+                theme::card(ui).show(ui, |ui| {
+                    ui.label(tr("Finish the offline operation or close its viewer before changing storage settings."));
+                    if ui.button(tr("File Explorer")).clicked() { self.state.page = Page::Explorer; }
+                });
+            }
             Page::Dashboard => dashboard::show(ui, &mut self.state, &mut self.usage),
             Page::Drive => storage::mount::show(ui, &mut self.state),
             Page::Explorer => files::inventory::show_explorer(ui, &mut self.state, &mut self.task),
@@ -544,7 +568,7 @@ impl eframe::App for RpoolGui {
         });
         self.refresh_pending |= std::mem::take(&mut self.state.providers.refresh_requested);
         self.refresh_pending |= std::mem::take(&mut self.state.pools.refresh_requested);
-        if self.refresh_pending && !self.usage.is_running() {
+        if self.refresh_pending && !self.usage.is_running() && !self.state.inventory.drive.offline.busy() {
             self.refresh_pending = false;
             self.discovery_rclone = self.state.settings.rclone.clone();
             self.usage.start(
@@ -591,41 +615,12 @@ fn mount_badge(ui: &mut egui::Ui, state: &GuiState) {
     let (label, tone) = match mounted.as_slice() {
         [] if sessions.is_empty() => return,
         [] => (tr("Drive task running").to_string(), StatusTone::Neutral),
-        [_] => (tr("Drive mounted").to_string(), StatusTone::Success),
-        _ => {
-            let shown = sessions
-                .iter()
-                .find(|s| s.selected)
-                .map_or("", |s| s.pool.as_str());
-            let label = if shown.is_empty() {
-                trf("{n} drives mounted", &[("n", &mounted.len())])
-            } else {
-                trf(
-                    "{n} drives mounted · {pool}",
-                    &[("n", &mounted.len()), ("pool", &shown)],
-                )
-            };
-            (label, StatusTone::Success)
-        }
+        [_] => (tr("Drive mounted").to_string(), StatusTone::Info),
+        _ => (trf("{n} drives mounted", &[("n", &mounted.len())]), StatusTone::Info),
     };
     ui.scope(|ui| status_badge(ui, &label, tone))
         .response
         .on_hover_text(pools);
-}
-
-/// Translated heading of a page.
-fn page_title(page: Page) -> &'static str {
-    match page {
-        Page::Dashboard => tr("Overview"),
-        Page::Drive => tr("Drive"),
-        Page::Explorer => tr("File Explorer"),
-        Page::Files => tr("Files"),
-        Page::Storage => tr("Storage"),
-        Page::Monitoring => tr("Monitoring"),
-        Page::Maintenance => tr("Health"),
-        Page::Jobs => tr("Activity"),
-        Page::Settings => tr("Settings"),
-    }
 }
 
 #[cfg(test)]

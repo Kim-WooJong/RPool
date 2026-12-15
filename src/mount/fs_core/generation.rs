@@ -10,6 +10,13 @@
 //! Starting a generation copies (or clones, see `clone`) the kept baseline,
 //! which can be the whole file. The core runs `start` holding only the file's
 //! slot start lock (see `slot`), never the namespace or generation locks.
+//!
+//! The generation also keeps the version's modification time as the mount
+//! reports it (`modified`, see `mount::file_times`): the time of its last
+//! content change or a time the user set. `seal` stamps it on the spool image
+//! before the intent is published, so the sealed version and a restarted
+//! mount read back exactly the time the unsealed one was served with.
+use crate::mount::file_times::TimeChange;
 use crate::mount::namespace::Intent;
 use crate::mount::native_ancestry::Ancestry;
 use crate::mount::virtual_drive::{Revision, VirtualDrive};
@@ -30,6 +37,12 @@ pub(super) struct Generation {
     pub(super) version: u64,
     /// `(version, size, hash)` of a flushed, hashed image (`FsCore::prehash`).
     hashed: Option<(u64, u64, String)>,
+    /// Time of the last content change, or the user's time; `None` while
+    /// neither happened (the spool image's own time stands). Never part of
+    /// `version`: times do not change content.
+    pub(super) modified: Option<SystemTime>,
+    /// The user's time survives later writes (a Windows handle that set it).
+    pinned: bool,
     /// Local lease that keeps the intent's spool from cleanup while the generation exists.
     _lease: Arc<()>,
 }
@@ -112,6 +125,8 @@ impl Generation {
             size: 0,
             version: 0,
             hashed: None,
+            modified: None,
+            pinned: false,
         };
         let baseline = match visible {
             Some(_) if cloned => generation.trim_clone(drive, end),
@@ -155,6 +170,8 @@ impl Generation {
         bytes: &[u8],
     ) -> Result<()> {
         self.version += 1;
+        // Even a failed write may have changed a prefix of the range.
+        self.touch();
         self.file.seek(SeekFrom::Start(offset))?;
         let result = drive.write_spool_bytes(&mut self.file, bytes);
         self.size = self.file.metadata()?.len();
@@ -163,6 +180,10 @@ impl Generation {
     /// Resizes the image to `len` bytes.
     pub(super) fn truncate(&mut self, drive: &VirtualDrive, len: u64) -> Result<()> {
         self.version += 1;
+        // As POSIX: only a resize that changes the size changes the time.
+        if len != self.size {
+            self.touch();
+        }
         drive.resize_spool(&self.file, len)?;
         self.size = len;
         Ok(())
@@ -176,6 +197,29 @@ impl Generation {
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+    /// A content change happens now; a pinned user time stays.
+    fn touch(&mut self) {
+        if !self.pinned {
+            self.modified = Some(SystemTime::now());
+        }
+    }
+    /// Applies a frontend's time request; the core then publishes `modified`.
+    pub(super) fn change_modified(&mut self, change: TimeChange) -> Result<()> {
+        match change {
+            TimeChange::Set { time, sticky } => {
+                self.modified = Some(time);
+                self.pinned = sticky;
+            }
+            TimeChange::Freeze => {
+                if self.modified.is_none() {
+                    self.modified = Some(self.file.metadata()?.modified()?);
+                }
+                self.pinned = true;
+            }
+            TimeChange::Resume => self.pinned = false,
+        }
+        Ok(())
     }
     /// Whether a hash of the current image is cached.
     pub(super) fn hashed(&self) -> bool {
@@ -191,6 +235,15 @@ impl Generation {
     /// intent as pending. On error the generation stays unsealed. A cached
     /// hash of the unchanged image (already fsynced) skips the flush and hash.
     pub(super) fn seal(&self, drive: &VirtualDrive) -> Result<()> {
+        // Stamp the served time on the image before the intent is published
+        // (and, on the path below, before its fsync). Best effort: the core
+        // keeps serving the same time from memory, the image only carries it
+        // across a restart, and a time never fails a durable seal.
+        if let Some(time) = self.modified {
+            let _ = self
+                .file
+                .set_times(std::fs::FileTimes::new().set_modified(time));
+        }
         match &self.hashed {
             Some((version, size, hash)) if *version == self.version => {
                 let mut intent = self.intent.clone();

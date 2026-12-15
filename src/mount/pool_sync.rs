@@ -8,6 +8,8 @@ use super::folders::{FolderRecord, Records};
 use super::metadata_limits::{PAGE_BYTES, PAGE_RECORDS, STREAM_BYTES_MAX, STREAM_RECORDS_MAX};
 use super::shared_model::Event;
 use super::shared_transport::SharedTransport;
+use crate::monitor::phase::{self, Kind, Meter, Outcome};
+use crate::monitor::reception::Issue;
 use crate::prelude::*;
 
 /// Pool name defines stable identity within actual pool destinations; membership order
@@ -136,7 +138,10 @@ fn merge_unseen(
     let mut bytes = 0u64;
     for (index, listing) in listings.into_iter().enumerate() {
         // List every configured replica. An outage is an error, never an empty namespace.
-        for (id, size) in listing.context("Pool metadata read failed; keep the workspace")? {
+        let listing = listing
+            .map_err(|e| Issue::at(index, e))
+            .context("Pool metadata read failed; keep the workspace")?;
+        for (id, size) in listing {
             if id == gate {
                 result.gate = true;
                 continue;
@@ -164,14 +169,14 @@ pub(crate) fn read_unseen(
     skip: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Event>> {
     let mut events = BTreeMap::new();
-    let mut page: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut page: Vec<(usize, String, Vec<u8>)> = Vec::new();
     let mut page_bytes = 0usize;
-    let mut flush = |page: &mut Vec<(String, Vec<u8>)>| -> Result<()> {
-        for (id, bytes) in page.drain(..) {
-            let event: Event = serde_json::from_slice(&bytes)?;
-            event.validate()?;
+    let mut flush = |page: &mut Vec<(usize, String, Vec<u8>)>| -> Result<()> {
+        for (source, id, bytes) in page.drain(..) {
+            let event: Event = serde_json::from_slice(&bytes).context(Issue::invalid(source))?;
+            event.validate().context(Issue::invalid(source))?;
             if event.id()? != id {
-                bail!("pool metadata event identity mismatch");
+                return Err(anyhow!("pool metadata event identity mismatch").context(Issue::invalid(source)));
             }
             events.insert(id, event);
         }
@@ -181,9 +186,9 @@ pub(crate) fn read_unseen(
         if skip(id) {
             continue;
         }
-        let bytes = stores[*index].read(id, *size)?;
+        let bytes = stores[*index].read(id, *size).map_err(|e| Issue::at(*index, e))?;
         page_bytes += bytes.len();
-        page.push((id.clone(), bytes));
+        page.push((*index, id.clone(), bytes));
         if page.len() >= PAGE_RECORDS || page_bytes >= PAGE_BYTES {
             flush(&mut page)?;
             page_bytes = 0;
@@ -218,7 +223,9 @@ pub(crate) fn replicate(stores: &[&dyn EventStore], id: &str, event: &Event) -> 
 const PUBLISH_PARALLEL: usize = 8;
 
 /// One event to every replica at once; all must verify it.
-fn publish_everywhere(transports: &[SharedTransport], id: &str, event: &Event) -> Result<()> {
+fn publish_everywhere(
+    transports: &[SharedTransport], id: &str, event: &Event, meter: Option<&Meter>,
+) -> Result<()> {
     if event.id()? != id {
         bail!("invalid metadata publication");
     }
@@ -227,9 +234,16 @@ fn publish_everywhere(transports: &[SharedTransport], id: &str, event: &Event) -
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = transports
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(index, t)| {
                 let bytes = &bytes;
-                scope.spawn(move || EventStore::publish(t, id, bytes))
+                scope.spawn(move || {
+                    let publish = || EventStore::publish(t, id, bytes);
+                    match meter {
+                        Some(m) => m.time_replica(false, index, publish),
+                        None => publish(),
+                    }
+                })
             })
             .collect();
         handles
@@ -263,8 +277,8 @@ pub(crate) fn folder_transports(
 pub(crate) fn read_folders(stores: &[&dyn EventStore], unseen: &Unseen) -> Result<Records> {
     let mut records = Records::new();
     for (id, (index, size)) in &unseen.entries {
-        let bytes = stores[*index].read(id, *size)?;
-        records.insert(id.clone(), super::folders::parse(id, &bytes)?);
+        let bytes = stores[*index].read(id, *size).map_err(|e| Issue::at(*index, e))?;
+        records.insert(id.clone(), super::folders::parse(id, &bytes).context(Issue::invalid(*index))?);
     }
     Ok(records)
 }
@@ -337,16 +351,26 @@ pub(crate) fn read_folders_parallel(
 /// Keep strict reads for generation migration, where an incomplete snapshot
 /// would silently omit folders from the adopted generation.
 pub(crate) fn read_folders_best_effort(stores: &[&dyn EventStore], unseen: &Unseen) -> Records {
+    read_folders_observed(stores, unseen, &mut BTreeSet::new())
+}
+
+fn read_folders_observed(
+    stores: &[&dyn EventStore],
+    unseen: &Unseen,
+    issues: &mut BTreeSet<Issue>,
+) -> Records {
     let mut records = Records::new();
     for (id, (index, size)) in &unseen.entries {
         let result = stores[*index]
             .read(id, *size)
-            .and_then(|bytes| super::folders::parse(id, &bytes));
+            .map_err(|e| Issue::at(*index, e))
+            .and_then(|bytes| super::folders::parse(id, &bytes).context(Issue::invalid(*index)));
         match result {
             Ok(record) => {
                 records.insert(id.clone(), record);
             }
             Err(error) => {
+                issues.insert(Issue::from_error(&error));
                 eprintln!("rpool: ignoring unreadable folder record {id}: {error:#}");
             }
         }
@@ -354,19 +378,64 @@ pub(crate) fn read_folders_best_effort(stores: &[&dyn EventStore], unseen: &Unse
     records
 }
 
-/// Publishes one folder record to every replica's `folders` directory.
-fn publish_folder_everywhere(
-    transports: &[SharedTransport],
+/// Fan out a single record, not the whole tree. A failed batch may have
+/// verified siblings. Join every in-flight attempt before returning the
+/// first error in configured order; never acknowledge a partial publication.
+const FOLDER_REPLICAS_IN_FLIGHT: usize = 8;
+
+#[cfg(test)]
+fn publish_folder_everywhere<T: EventStore + Sync>(
+    transports: &[T],
     id: &str,
     record: &FolderRecord,
 ) -> Result<()> {
-    if record.id()? != id {
+    publish_folder_timed(transports, id, record, None)
+}
+
+fn publish_folder_timed<T: EventStore + Sync>(
+    transports: &[T],
+    id: &str,
+    record: &FolderRecord,
+    meter: Option<&Meter>,
+) -> Result<()> {
+    if transports.is_empty() || record.id()? != id {
         bail!("invalid folder publication");
     }
     record.validate()?;
     let bytes = serde_json::to_vec(record)?;
-    for transport in transports {
-        EventStore::publish(transport, id, &bytes)?;
+    for (chunk, batch) in transports.chunks(FOLDER_REPLICAS_IN_FLIGHT).enumerate() {
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::with_capacity(batch.len());
+            let mut error = None;
+            for (offset, transport) in batch.iter().enumerate() {
+                let bytes = &bytes;
+                let index = chunk * FOLDER_REPLICAS_IN_FLIGHT + offset;
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let publish = || transport.publish(id, bytes);
+                    match meter {
+                        Some(m) => m.time_replica(true, index, publish),
+                        None => publish(),
+                    }
+                })
+                {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => {
+                        error = Some(anyhow::Error::from(e));
+                        break;
+                    }
+                }
+            }
+            let mut first = None;
+            for job in jobs {
+                let result = job
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("folder publication worker panicked")));
+                if let Err(e) = result {
+                    first.get_or_insert(e);
+                }
+            }
+            first.or(error).map_or(Ok(()), Err)
+        })?;
     }
     Ok(())
 }
@@ -401,6 +470,27 @@ impl super::virtual_drive::VirtualDrive {
     }
 
     fn pull_pool_mode(&self, strict_folders: bool) -> Result<()> {
+        let attempt = self.reception.begin();
+        let mut issues = BTreeSet::new();
+        let timing = phase::meter(&self.reception).map(|m| (m, std::time::Instant::now()));
+        let result = self.receive_metadata(strict_folders, &mut issues);
+        let elapsed = timing.map(|(m, start)| (m, start.elapsed()));
+        if let Err(error) = &result {
+            issues.insert(Issue::from_error(error));
+        }
+        let partial = result.is_ok() && !issues.is_empty();
+        if let Some((meter, elapsed)) = elapsed {
+            let outcome = if partial { Outcome::Partial } else { phase::outcome(&result) };
+            meter.note(Kind::Pull, elapsed, outcome);
+        }
+        let bound = issues.into_iter()
+            .map(|issue| issue.bind(&self.pool_sync_roots, &self.policy.remotes))
+            .collect();
+        attempt.finish(partial, bound);
+        result
+    }
+
+    fn receive_metadata(&self, strict_folders: bool, issues: &mut BTreeSet<Issue>) -> Result<()> {
         let transports = self.pool_transports()?;
         let folders = folder_transports(
             &self.rclone,
@@ -423,7 +513,7 @@ impl super::virtual_drive::VirtualDrive {
         let incoming_folders = if strict_folders {
             read_folders(&folder_stores, &unseen_folders)?
         } else {
-            read_folders_best_effort(&folder_stores, &unseen_folders)
+            read_folders_observed(&folder_stores, &unseen_folders, issues)
         };
         let family = super::metadata_checkpoint_model::Family::v6();
         let dirs = super::metadata_pool::replica_dirs(
@@ -436,12 +526,13 @@ impl super::virtual_drive::VirtualDrive {
         let cache_path = super::metadata_cache::Cache::path(&self.root, family.name);
         let mut cache = super::metadata_cache::Cache::load(&cache_path);
         let mut incoming = BTreeMap::new();
-        let covered = super::metadata_checkpoint::pull(
+        let covered = super::metadata_checkpoint::pull_observed(
             &family,
             &replicas,
             &mut cache,
             unseen.gate,
             known.is_empty(),
+            issues,
             &mut |_, id, text| {
                 if !known.contains(id) {
                     let event: Event = serde_json::from_str(text)?;
@@ -489,6 +580,7 @@ impl super::virtual_drive::VirtualDrive {
     /// time), each to every replica at once; an event counts as published
     /// only after every replica verified it.
     pub(crate) fn publish_pool(&self) -> Result<()> {
+        let meter = phase::meter(&self.reception);
         let transports = self.pool_transports()?;
         if transports.is_empty() {
             bail!("invalid metadata publication");
@@ -506,13 +598,19 @@ impl super::virtual_drive::VirtualDrive {
                 bail!("missing or cyclic publication ancestry");
             }
             for chunk in wave.chunks(PUBLISH_PARALLEL) {
+                // A slow publication must recheck the migration fence between chunks.
+                super::adoption_fence::check_publish(self)?;
+                let batch: Vec<_> = transports
+                    .iter()
+                    .map(SharedTransport::publication_chunk)
+                    .collect();
                 let results: Vec<(String, Result<()>)> = std::thread::scope(|scope| {
                     let handles: Vec<_> = chunk
                         .iter()
                         .map(|(id, event)| {
-                            let transports = &transports;
+                            let transports = &batch;
                             scope.spawn(move || {
-                                (id.clone(), publish_everywhere(transports, id, event))
+                                (id.clone(), publish_everywhere(transports, id, event, meter))
                             })
                         })
                         .collect();
@@ -582,7 +680,8 @@ impl super::virtual_drive::VirtualDrive {
                 bail!("missing or cyclic folder publication ancestry");
             }
             for (id, record) in ready {
-                publish_folder_everywhere(&folders, &id, &record)?;
+                super::adoption_fence::check_publish(self)?;
+                publish_folder_timed(&folders, &id, &record, meter)?;
                 let mut state = self.state.lock().unwrap();
                 let mut next = state.clone();
                 next.folders_published.insert(id.clone());
@@ -614,6 +713,9 @@ impl super::virtual_drive::VirtualDrive {
         })
     }
 }
+
+#[cfg(test)]
+mod folder_publication_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,30 +1,42 @@
 //! Pending revisions reported by the running mount. This is an observation
 //! only: a change can be claimed or committed after this snapshot was written.
-use super::format;
-use crate::gui::i18n::tr;
+use super::{caption, format, wrapped};
+use crate::gui::i18n::{tr, trf};
 use crate::gui::theme;
+use crate::monitor::format::retry_time;
 use crate::monitor::model::{QueueOperation, QueueStatus};
 use eframe::egui;
 
 pub(super) fn show(ui: &mut egui::Ui, queue: &QueueStatus, now: u64) -> bool {
-    let manage = ui.button(tr("Manage pending uploads…")).clicked();
+    let manage = ui
+        .add(egui::Button::new(tr("Manage pending uploads…")).wrap())
+        .clicked();
     let Some(items) = &queue.items else {
-        theme::hint(ui, tr("Queue details are unavailable from this mount. Restart it with the updated RPool version."));
+        caption(ui, tr("Queue item details are unavailable in this sample."));
         return manage;
     };
     if items.is_empty() {
-        theme::hint(ui, tr("No pending drive changes."));
+        caption(
+            ui,
+            tr("The transfer queue is empty. Remote publication is tracked separately."),
+        );
         return manage;
     }
-    theme::hint(ui, tr("Each row is a pending change, not necessarily a distinct file. A path may appear more than once."));
+    caption(
+        ui,
+        tr(
+            "Each row is a pending change, not necessarily a distinct file. A path may appear more than once.",
+        ),
+    );
     ui.add_space(theme::SUBSECTION_GAP);
     egui::ScrollArea::vertical()
+        .id_salt("pending-changes")
         .max_height(360.0)
         .show(ui, |ui| {
             for item in items {
+                wrapped(ui, egui::RichText::new(&item.path).strong());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(&item.path).strong());
-                    theme::hint(
+                    caption(
                         ui,
                         match item.operation {
                             QueueOperation::Write => tr("Upload"),
@@ -32,9 +44,24 @@ pub(super) fn show(ui: &mut egui::Ui, queue: &QueueStatus, now: u64) -> bool {
                         },
                     );
                     if item.operation == QueueOperation::Write {
-                        theme::hint(ui, &format::bytes(item.size));
+                        caption(ui, &format::bytes(item.size));
                     }
-                    theme::hint(ui, &format::duration(now.saturating_sub(item.since_unix)));
+                    let age = now.checked_sub(item.since_unix);
+                    let at = retry_time(item.since_unix);
+                    if let Some(age) = age {
+                        caption(
+                            ui,
+                            trf(
+                                "Waiting {age} · queued {time}",
+                                &[("age", &format::duration(age)), ("time", &at)],
+                            ),
+                        );
+                    } else {
+                        caption(
+                            ui,
+                            trf("Queued {time} · check the system clock", &[("time", &at)]),
+                        );
+                    }
                 });
                 ui.separator();
             }

@@ -2,6 +2,15 @@
 //! Forced moves, limit repair, read spread, then capacity balance run in that
 //! order. `storage_budget` must independently admit every created output while
 //! originals remain. A logical source credit never authorizes a physical write.
+//!
+//! Staged batches (`plan_batch`): every unit's mandatory departures are
+//! charged before ANY optional move of the batch, so optional balancing sees
+//! the post-departure state instead of refilling a new disk that the pending
+//! departures fill anyway. Optional moves then go first to units that are
+//! already being written; in full-copy mode the remaining units are ordered by
+//! previewed moved bytes per copied byte. Order is the only change: every move
+//! still passes the same `transition` (identity, logical capacity, limits) and
+//! the same gap/no-overshoot rules, and frozen plans are never re-planned.
 use crate::prelude::*;
 use crate::storage::admin::budget::TargetBudget;
 
@@ -37,6 +46,37 @@ pub(crate) struct Rebalancer {
     budgets: Mutex<BTreeMap<String, u64>>,
     initial: BTreeMap<String, u64>,
     tally: Mutex<BTreeMap<String, Tally>>,
+    /// What staged batches did, for the plan notes only.
+    order: Mutex<OrderTally>,
+}
+
+/// One unit (archive or drive file) of a staged rebalance batch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchUnit<'a> {
+    pub manifest: &'a Manifest,
+    /// Shards that must leave their current account (removed remote, outage
+    /// bound). Shards on remotes outside the pool always depart as well.
+    pub forced: &'a BTreeSet<u32>,
+    /// The unit is relocated (written) even without optional moves.
+    pub relocating: bool,
+}
+
+#[derive(Debug, Default)]
+struct OrderTally {
+    batches: usize,
+    departures: usize,
+    rides: usize,
+    optional: usize,
+}
+
+/// Result of the optional stage of one unit (departures included in `moves`).
+#[derive(Debug, Default)]
+struct Settled {
+    moves: Moves,
+    capped: usize,
+    spread: usize,
+    balanced: usize,
+    remaining_limits: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +140,8 @@ impl Rebalancer {
         }
         if accounts.is_empty() { bail!("the pool has no remotes"); }
         Ok(Self { placement: target.placement, accounts, initial: budgets.clone(),
-            budgets: Mutex::new(budgets), tally: Mutex::new(BTreeMap::new()) })
+            budgets: Mutex::new(budgets), tally: Mutex::new(BTreeMap::new()),
+            order: Mutex::new(OrderTally::default()) })
     }
 
     /// Independent bounds. Retain the existing rebalance policy's bounds:
@@ -204,60 +245,99 @@ impl Rebalancer {
         }
     }
 
-    pub(crate) fn plan(&self, manifest: &Manifest, forced: &BTreeSet<u32>) -> (Moves, Vec<String>) {
-        let parity = manifest.coding.as_ref().map_or(0, |c| c.parity_shards);
-        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+    fn lock_budgets(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn groups(manifest: &Manifest) -> BTreeMap<u32, Vec<usize>> {
         let mut groups = BTreeMap::<u32, Vec<usize>>::new();
         for (i, shard) in manifest.shards.iter().enumerate() {
             groups.entry(shard.group).or_default().push(i);
         }
+        groups
+    }
+
+    fn parity(manifest: &Manifest) -> usize {
+        manifest.coding.as_ref().map_or(0, |c| c.parity_shards)
+    }
+
+    /// Current account of each member, with already planned moves applied.
+    fn locate(&self, manifest: &Manifest, members: &[usize], moves: &Moves) -> Locations {
+        members.iter().map(|&i| {
+            let shard = &manifest.shards[i];
+            let remote = moves.get(&shard.index).unwrap_or(&shard.remote);
+            (i, self.accounts.iter().position(|a| &a.remote == remote))
+        }).collect()
+    }
+
+    /// Freest account accepting shard `i` (for `repair`: only if it lowers a
+    /// genuinely over-limit key without introducing another violation).
+    fn best(
+        &self, manifest: &Manifest, at: &Locations, budgets: &BTreeMap<String, u64>,
+        limits: &Counts, i: usize, repair: bool,
+    ) -> Option<usize> {
+        let before = self.counts(at);
+        (0..self.accounts.len()).filter(|&to| {
+            let step = [(i, to)];
+            let Some((next, _)) = self.transition(manifest, at, budgets, limits, &step)
+                else { return false };
+            if !repair { return true; }
+            let after = self.counts(&next);
+            limits.iter().any(|(k, cap)| before.get(k).copied().unwrap_or(0) > *cap
+                && after.get(k).copied().unwrap_or(0) < before[k])
+        }).max_by(|&a, &b| self.ratio(budgets, a)
+            .total_cmp(&self.ratio(budgets, b)).then(b.cmp(&a)))
+    }
+
+    /// Stage 1: mandatory departures only, charged to `budgets`.
+    fn depart_on(
+        &self, manifest: &Manifest, forced: &BTreeSet<u32>, budgets: &mut BTreeMap<String, u64>,
+    ) -> Moves {
+        let parity = Self::parity(manifest);
         let mut moves = Moves::new();
-        let (mut placed, mut capped, mut spread, mut balanced) = (0, 0, 0, 0);
-        let mut remaining_limits = 0;
-        for members in groups.values() {
+        for members in Self::groups(manifest).values() {
             let limits = self.limits(members.len(), parity);
             // Forced shards still count at their source until a move succeeds.
-            let mut at: Locations = members.iter().map(|&i| (i, self.accounts.iter()
-                .position(|a| a.remote == manifest.shards[i].remote))).collect();
-            let best = |at: &Locations, budgets: &BTreeMap<String, u64>, i: usize, repair: bool| {
-                let before = self.counts(at);
-                (0..self.accounts.len()).filter(|&to| {
-                    let step = [(i, to)];
-                    let Some((next, _)) = self.transition(manifest, at, budgets, &limits, &step)
-                        else { return false };
-                    if !repair { return true; }
-                    let after = self.counts(&next);
-                    limits.iter().any(|(k, cap)| before.get(k).copied().unwrap_or(0) > *cap
-                        && after.get(k).copied().unwrap_or(0) < before[k])
-                }).max_by(|&a, &b| self.ratio(budgets, a)
-                    .total_cmp(&self.ratio(budgets, b)).then(b.cmp(&a)))
-            };
-            // 1. Mandatory departures.
+            let mut at = self.locate(manifest, members, &Moves::new());
             for &i in members {
                 if at[&i].is_some() && !forced.contains(&manifest.shards[i].index) { continue; }
-                if let Some(to) = best(&at, &budgets, i, false) {
-                    self.apply_logical(manifest, &mut at, &mut budgets, &mut moves, &limits, &[(i, to)]);
-                    placed += 1;
+                if let Some(to) = self.best(manifest, &at, budgets, &limits, i, false) {
+                    self.apply_logical(manifest, &mut at, budgets, &mut moves, &limits, &[(i, to)]);
                 }
             }
+        }
+        moves
+    }
+
+    /// Stages 2-4 on top of the unit's own departures (kept as pinned moves).
+    fn settle_on(
+        &self, manifest: &Manifest, departed: &Moves, budgets: &mut BTreeMap<String, u64>,
+    ) -> Settled {
+        let parity = Self::parity(manifest);
+        let mut out = Settled { moves: departed.clone(), ..Settled::default() };
+        for members in Self::groups(manifest).values() {
+            let limits = self.limits(members.len(), parity);
+            let mut at = self.locate(manifest, members, &out.moves);
             // 2. Repair a genuinely over-limit axis, without weakening others.
             for &i in members {
-                if moves.contains_key(&manifest.shards[i].index) || at[&i].is_none() { continue; }
-                if let Some(to) = best(&at, &budgets, i, true) {
-                    self.apply_logical(manifest, &mut at, &mut budgets, &mut moves, &limits, &[(i, to)]);
-                    capped += 1;
+                if out.moves.contains_key(&manifest.shards[i].index) || at[&i].is_none() { continue; }
+                if let Some(to) = self.best(manifest, &at, budgets, &limits, i, true) {
+                    self.apply_logical(manifest, &mut at, budgets, &mut out.moves, &limits, &[(i, to)]);
+                    out.capped += 1;
                 }
             }
             // 3. Read spread (simultaneous data/parity swaps preserve limits).
             if self.placement.spreads_data() {
-                spread += self.spread_data(manifest, members, &limits, &mut budgets, &mut at, &mut moves);
+                out.spread += self.spread_data(manifest, members, &limits, budgets, &mut at, &mut out.moves);
             }
             // 4. Whole-shard capacity balance, preserving data spread.
             if self.placement.method() != PlacementMethod::RoundRobin {
                 loop {
                     let data = self.data_by_key(manifest, members, &at);
+                    let view: &BTreeMap<String, u64> = budgets;
+                    let planned = &out.moves;
                     let choice = members.iter().copied()
-                        .filter(|&i| !moves.contains_key(&manifest.shards[i].index))
+                        .filter(|&i| !planned.contains_key(&manifest.shards[i].index))
                         .filter_map(|i| {
                             let from = at[&i]?;
                             let src = &self.accounts[from];
@@ -266,39 +346,107 @@ impl Rebalancer {
                                 let dst = &self.accounts[to];
                                 if is_data && src.spread_key != dst.spread_key
                                     && data[&dst.spread_key] + 1 >= data[&src.spread_key] { return false; }
-                                if self.ratio(&budgets, to) - self.ratio(&budgets, from) <= MIN_GAP { return false; }
-                                let Some((_, next)) = self.transition(manifest, &at, &budgets, &limits, &[(i, to)])
+                                if self.ratio(view, to) - self.ratio(view, from) <= MIN_GAP { return false; }
+                                let Some((_, next)) = self.transition(manifest, &at, view, &limits, &[(i, to)])
                                     else { return false };
                                 self.ratio(&next, to) >= self.ratio(&next, from)
-                            }).max_by(|&a, &b| self.ratio(&budgets, a)
-                                .total_cmp(&self.ratio(&budgets, b)).then(b.cmp(&a)))?;
+                            }).max_by(|&a, &b| self.ratio(view, a)
+                                .total_cmp(&self.ratio(view, b)).then(b.cmp(&a)))?;
                             Some((i, from, to))
-                        }).min_by(|x, y| self.ratio(&budgets, x.1)
-                            .total_cmp(&self.ratio(&budgets, y.1)).then(x.0.cmp(&y.0)));
+                        }).min_by(|x, y| self.ratio(view, x.1)
+                            .total_cmp(&self.ratio(view, y.1)).then(x.0.cmp(&y.0)));
                     let Some((i, _, to)) = choice else { break };
-                    self.apply_logical(manifest, &mut at, &mut budgets, &mut moves, &limits, &[(i, to)]);
-                    balanced += 1;
+                    self.apply_logical(manifest, &mut at, budgets, &mut out.moves, &limits, &[(i, to)]);
+                    out.balanced += 1;
                 }
             }
             let counts = self.counts(&at);
-            remaining_limits += limits.iter().filter(|(k, cap)| counts.get(*k).copied().unwrap_or(0) > **cap).count();
+            out.remaining_limits += limits.iter().filter(|(k, cap)| counts.get(*k).copied().unwrap_or(0) > **cap).count();
         }
+        out
+    }
+
+    fn reasons(&self, manifest: &Manifest, forced: &BTreeSet<u32>, placed: usize, s: &Settled) -> Vec<String> {
         let mut reasons = Vec::new();
         for (n, text) in [(placed, "moving shard(s) placed by free ratio"),
-            (capped, "shard(s) over a per-account shard limit"),
-            (spread, "shard move(s) spreading data shards evenly for read speed"),
-            (balanced, "shard(s) moved to accounts with more free space")] {
+            (s.capped, "shard(s) over a per-account shard limit"),
+            (s.spread, "shard move(s) spreading data shards evenly for read speed"),
+            (s.balanced, "shard(s) moved to accounts with more free space")] {
             if n > 0 { reasons.push(format!("rebalance: {n} {text}")); }
         }
         let unresolved = manifest.shards.iter().filter(|shard| {
             (forced.contains(&shard.index) || !self.accounts.iter().any(|a| a.remote == shard.remote))
-                && !moves.contains_key(&shard.index)
+                && !s.moves.contains_key(&shard.index)
         }).count();
         if unresolved > 0 { reasons.push(format!("rebalance blocked: {unresolved} mandatory shard move(s) have no destination satisfying identity, logical capacity and shard limits")); }
-        if remaining_limits > 0 { reasons.push(format!("rebalance blocked: {remaining_limits} group/domain limit(s) remain above their cap; no non-worsening whole-shard repair found")); }
+        if s.remaining_limits > 0 { reasons.push(format!("rebalance blocked: {} group/domain limit(s) remain above their cap; no non-worsening whole-shard repair found", s.remaining_limits)); }
+        reasons
+    }
+
+    /// One unit on its own: its departures (all groups) before its optional
+    /// moves, atomically against the shared budgets.
+    pub(crate) fn plan(&self, manifest: &Manifest, forced: &BTreeSet<u32>) -> (Moves, Vec<String>) {
+        let mut budgets = self.lock_budgets();
+        let departed = self.depart_on(manifest, forced, &mut budgets);
+        let settled = self.settle_on(manifest, &departed, &mut budgets);
         drop(budgets);
-        self.record(manifest, &moves);
-        (moves, reasons)
+        let reasons = self.reasons(manifest, forced, departed.len(), &settled);
+        self.record(manifest, &settled.moves);
+        (settled.moves, reasons)
+    }
+
+    /// Staged batch over units sharing one budget, results in input order:
+    /// 1. every unit's mandatory departures, in input order;
+    /// 2. optional stages of units already written (relocating or departing);
+    /// 3. optional stages of the other units: input order, or in full-copy
+    ///    mode (where touching a unit rewrites all of its shards) units with
+    ///    policy moves first, then by previewed moved/copied bytes, cheaper
+    ///    first, then input order. Previews run on a scratch budget copy and
+    ///    only choose the order; every committed move is re-validated.
+    pub(crate) fn plan_batch(&self, units: &[BatchUnit<'_>], full_copy: bool) -> Vec<(Moves, Vec<String>)> {
+        let mut budgets = self.lock_budgets();
+        let departed: Vec<Moves> = units.iter()
+            .map(|u| self.depart_on(u.manifest, u.forced, &mut budgets)).collect();
+        let (first, mut rest): (Vec<usize>, Vec<usize>) = (0..units.len())
+            .partition(|&k| units[k].relocating || !departed[k].is_empty());
+        let mut settled: Vec<Option<Settled>> = units.iter().map(|_| None).collect();
+        for &k in &first {
+            settled[k] = Some(self.settle_on(units[k].manifest, &departed[k], &mut budgets));
+        }
+        if full_copy && rest.len() > 1 {
+            let snapshot: BTreeMap<String, u64> = (*budgets).clone();
+            let mut keyed: Vec<(bool, u128, u64, usize)> = rest.iter().map(|&k| {
+                let mut scratch = snapshot.clone();
+                let preview = self.settle_on(units[k].manifest, &departed[k], &mut scratch);
+                let total = shard_bytes(units[k].manifest, |_| true);
+                let moved = shard_bytes(units[k].manifest, |s| preview.moves.contains_key(&s.index));
+                let gain = if total == 0 { 0 } else { u128::from(moved) * 1_000_000 / u128::from(total) };
+                (preview.capped + preview.spread == 0, gain, total, k)
+            }).collect();
+            keyed.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1))
+                .then(x.2.cmp(&y.2)).then(x.3.cmp(&y.3)));
+            rest = keyed.into_iter().map(|(_, _, _, k)| k).collect();
+        }
+        for &k in &rest {
+            settled[k] = Some(self.settle_on(units[k].manifest, &departed[k], &mut budgets));
+        }
+        drop(budgets);
+        let moved_more = |k: usize| settled[k].as_ref().is_some_and(|s| s.moves.len() > departed[k].len());
+        let rides = first.iter().filter(|&&k| moved_more(k)).count();
+        let optional = rest.iter().filter(|&&k| moved_more(k)).count();
+        {
+            let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+            order.batches += 1;
+            order.departures += departed.iter().map(Moves::len).sum::<usize>();
+            order.rides += rides;
+            order.optional += optional;
+        }
+        units.iter().zip(departed).zip(settled).map(|((u, d), s)| {
+            let s = s.unwrap_or_default();
+            let reasons = self.reasons(u.manifest, u.forced, d.len(), &s);
+            self.record(u.manifest, &s.moves);
+            (s.moves, reasons)
+        }).collect()
     }
 
     fn data_by_key(&self, manifest: &Manifest, members: &[usize], at: &Locations) -> Counts {
@@ -394,12 +542,23 @@ impl Rebalancer {
                 a.capacity_domain, t.data_before, t.data_after, t.parity_before, t.parity_after,
                 100.0 * before as f64 / a.total as f64, ratio));
         }
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order.batches > 0 {
+            lines.push(format!("  move order: {} mandatory departure(s) were placed before any optional move; optional moves were added to {} unit(s) already being relocated and to {} otherwise unaffected unit(s)",
+                order.departures, order.rides, order.optional));
+        }
+        drop(order);
         lines.push(format!("  residual logical free-ratio gap: {:.1} percentage points (whole-shard threshold {:.1})", max - min, MIN_GAP * 100.0));
         if max - min > MIN_GAP * 100.0 {
             lines.push("  remaining gap: whole-shard size/no-overshoot, shard limits, read spread or policy order can block further moves; physical admission is checked separately".into());
         }
         lines
     }
+}
+
+/// Sum of the selected shards' sizes (saturating; ordering heuristic only).
+fn shard_bytes(manifest: &Manifest, pick: impl Fn(&Shard) -> bool) -> u64 {
+    manifest.shards.iter().filter(|&s| pick(s)).fold(0u64, |a, s| a.saturating_add(s.size))
 }
 
 #[cfg(test)]

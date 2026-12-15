@@ -75,7 +75,7 @@ pub(crate) struct NativeRun<'a> {
     pub(crate) mountpoint: &'a Path,
     /// Volume name shown by the OS where the frontend supports one (macOS).
     pub(crate) volume_name: &'a str,
-    /// Serve without writes; background maintenance is skipped.
+    /// Serve without writes; only the periodic metadata pull runs.
     pub(crate) read_only: bool,
     /// Do not reclaim an occupied target when attaching after desktop login.
     pub(crate) login_mount: bool,
@@ -137,7 +137,9 @@ pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result
             println!("The drive was unmounted outside RPool (for example ejected in Finder), so this mount stops. Local data is retained; mount again to continue.");
             return Ok(());
         }
-        if !run.read_only {
+        if run.read_only {
+            maintenance.poll_pull(&drive, &run.stop.flag)?;
+        } else {
             maintenance.poll(&drive, &run.report, &run.stop.flag)?;
         }
         std::thread::sleep(Duration::from_millis(250));

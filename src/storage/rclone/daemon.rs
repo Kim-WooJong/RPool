@@ -670,9 +670,9 @@ fn error_failure(status: u16, body: &[u8]) -> Failure {
         return Failure::Fallback;
     };
     if let Some(error) = process::denial(&message) {
-        Failure::Definite(error)
+        Failure::Definite(super::read_signal::annotate(error, &message))
     } else if status == 404 {
-        Failure::Definite(StorageError::not_found("rclone object"))
+        Failure::Definite(super::read_signal::annotate(StorageError::not_found("rclone object"), &message))
     } else if let Some(error) = process::rate_limited(&message) {
         Failure::Definite(error)
     } else {

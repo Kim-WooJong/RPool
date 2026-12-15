@@ -5,7 +5,7 @@ use super::*;
 /// `rpool mount` for a virtual drive: handles `--recover-spool`, picks the
 /// frontend and worker name, opens (or adopts) the workspace and runs the
 /// mount or its offline action. Called by `mount::run`.
-pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
+pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Path>) -> Result<()> {
     let workspace_started = std::time::Instant::now();
     if args.recover_spool {
         let paths = recover_spool(&args.workspace)?;
@@ -64,6 +64,9 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
             VirtualDrive::open_for_mount(rclone, &args.pool, &args.workspace, worker, cache_limit)?
         }
     };
+    if let Some(config) = tracked {
+        crate::mount::additional_workspaces::remember(config, &args.pool, &drive.root)?;
+    }
     durable_json(&drive.root.join("pool-worker.json"), &worker)?;
     drive.cache.set_seek_ranged_only(args.seek_ranged_only);
     if let Some(workers) = args.workers {
@@ -83,6 +86,11 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         ),
     };
     drive.upload.set_files(files);
+    if args.reuse_versions {
+        let cleanup = crate::drive_history::retention::load_cleanup(&args.pool)?;
+        anyhow::ensure!(cleanup.grace_days >= 1, "version reuse requires at least one day of cleanup grace");
+        drive.reuse_versions = true;
+    }
     let drive = Arc::new(drive);
     println!(
         "Virtual workspace opened in {:.3}s",
@@ -124,9 +132,13 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         // Refresh the authoritative namespace, but do not delay mounting for
         // pending uploads, replication or remote collection. Failed metadata
         // discovery remains fatal; durable local work is retained.
-        drive.pull().context(
-            "Cloud metadata required before opening this shared drive; local work is retained",
-        )?;
+        if let Err(error) = drive.pull() {
+            let issue = crate::monitor::reception::Issue::from_error(&error);
+            crate::monitor::reception::startup::report(&args, issue);
+            return Err(error.context(format!(
+                "Cloud metadata required before opening this shared drive; local work is retained. {issue}"
+            )));
+        }
     }
     println!(
         "Cloud pre-mount phase completed in {:.3}s",
@@ -364,33 +376,11 @@ pub(super) fn net_monitor(
     args: &crate::cli::MountArgs,
     frontend: crate::cli::Frontend,
 ) -> crate::monitor::runtime::MountMonitor {
-    use crate::monitor::{model::QueueOperation, runtime, sampler::PendingItem};
-    let queue_drive = drive.clone();
-    let queue: runtime::QueueFn = Box::new(move || {
-        let Ok(state) = queue_drive.state.lock() else {
-            return Vec::new();
-        };
-        state
-            .pending
-            .iter()
-            .map(|intent| PendingItem {
-                id: intent.id.clone(),
-                path: intent.path.clone(),
-                operation: if intent.spool.is_some() {
-                    QueueOperation::Write
-                } else {
-                    QueueOperation::Delete
-                },
-                size: intent.size,
-                spool: intent
-                    .spool
-                    .is_some()
-                    .then(|| queue_drive.spool_path(intent)),
-            })
-            .collect()
-    });
+    use crate::monitor::{model::control_key, runtime};
     runtime::MountMonitor::start(
         runtime::Spec {
+            reception: Some((Arc::clone(&drive.reception), args.interval_seconds)),
+            control_key: args.stop_file.as_deref().map(control_key),
             pool: drive.pool.clone(),
             workspace: args.workspace.clone(),
             mountpoint: args
@@ -402,6 +392,6 @@ pub(super) fn net_monitor(
             remotes: drive.policy.remotes.clone(),
             rclone: drive.rclone.clone(),
         },
-        queue,
+        super::delivery::observer(drive.clone()),
     )
 }

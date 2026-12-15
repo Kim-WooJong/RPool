@@ -156,6 +156,7 @@ mod tests {
             frontend: "fuse".into(),
             pid: 1,
             started_unix: 0,
+            process_identity: None,
         }
     }
 

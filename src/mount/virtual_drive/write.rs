@@ -230,6 +230,13 @@ impl VirtualDrive {
     /// Seal with `intent.size`/`intent.hash` from a `hash_spool` of the
     /// unchanged image: record the intent, then publish it as pending.
     pub(crate) fn seal_hashed(&self, intent: Intent) -> Result<()> {
+        crate::monitor::phase::time(&self.reception, crate::monitor::phase::Kind::LocalSeal, || {
+            self.acknowledge_hashed(intent)
+        })
+    }
+
+    /// The observed durable part excludes frontend buffering and hashing.
+    fn acknowledge_hashed(&self, intent: Intent) -> Result<()> {
         self.record_intent(&intent)?;
         let mut s = self
             .state

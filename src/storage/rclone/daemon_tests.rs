@@ -473,17 +473,32 @@ fn daemon_uploads_equal_subprocess_uploads() {
         )
         .unwrap();
     assert_eq!(read(&f.subprocess, &raw, None).unwrap(), bytes);
-    // A source shorter than announced is refused, exactly like rcat.
-    assert!(f
-        .daemon
-        .write_raw(
-            &ctx,
-            "c:up/short.bin",
-            &mut &sample(10)[..],
-            Some(20),
-            &WriteOptions::default(),
-        )
-        .is_err());
+    // A short or long source cannot silently fall through to an unbounded
+    // subprocess upload, even when only a daemon buffering hint supplied size.
+    for (i, (size, buffered_size)) in [(Some(20), None), (None, Some(20)), (None, Some(5))]
+        .into_iter()
+        .enumerate()
+    {
+        let address = format!("c:up/wrong-size-{i}.bin");
+        let error = f
+            .daemon
+            .write_raw(
+                &ctx,
+                &address,
+                &mut &sample(10)[..],
+                size,
+                &WriteOptions {
+                    buffered_size,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), StorageErrorKind::InvalidInput);
+        assert_eq!(
+            f.subprocess.stat_raw(&ctx, &address).unwrap_err().kind(),
+            StorageErrorKind::NotFound
+        );
+    }
 }
 
 #[test]

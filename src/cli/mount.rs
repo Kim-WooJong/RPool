@@ -168,6 +168,9 @@ pub(crate) struct MountArgs {
     /// Internally dispatched from login; rechecks consent before touching a workspace.
     #[arg(long, hide = true, requires = "mountpoint", conflicts_with_all = ["manifests", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "capacity_domain", "failure_domain"])]
     pub(crate) login_mount: bool,
+    /// Internal additional GUI connection. Keeps destructive pool operations out for its lifetime.
+    #[arg(long, hide = true, requires = "mountpoint", conflicts_with_all = ["login_mount", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "apply_pool_changes", "account_recovery_from", "import_from"])]
+    pub(crate) additional_gui_mount: bool,
     /// Filesystem frontend. `auto` (default) uses the native one where available, else
     /// WebDAV. Native frontends make fsync and the last close the local durability points.
     #[arg(long, value_enum, default_value_t = Frontend::Auto)]
@@ -259,6 +262,9 @@ pub(crate) struct MountArgs {
     /// Delay between background sync passes.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(2..=86400))]
     pub(crate) interval_seconds: u64,
+    /// Opt in to guarded historical group reuse. Requires compatible cleanup on every PC.
+    #[arg(long, conflicts_with = "native_read_only")]
+    pub(crate) reuse_versions: bool,
     /// Files uploaded at the same time. Default: automatic (twice the coding
     /// groups that fit in `--workers`); all files share those shard transfers.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=64))]

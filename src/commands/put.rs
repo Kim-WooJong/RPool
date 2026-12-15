@@ -7,8 +7,11 @@ use crate::erasure::{generate_parity_group, validate_rs_counts};
 use crate::journal::{load_or_create_upload_journal, record_upload_shard, validate_upload_journal};
 use crate::manifest::{content_root_v2, replicate_manifest_with_storage, validate_manifest};
 use crate::planning::shard_from_plan;
-use crate::planning::{build_upload_plan, warn_plan_failure_domains};
+use crate::planning::{
+    build_upload_plan, build_upload_plan_with, validate_fixed_plan, warn_plan_failure_domains,
+};
 use crate::prelude::*;
+use anyhow::ensure;
 use crate::storage::scheduler;
 use crate::storage::{source::UploadSource, upload_one_data_shard, writer::StorageWriter};
 use crate::utils::{
@@ -32,23 +35,27 @@ pub(crate) fn put(
     explicit_id: Option<String>,
     pool_name: Option<String>,
     native_crypt: bool,
+    pricing: Option<(PathBuf, Vec<String>)>,
+    bucket_reuse_only: bool,
 ) -> Result<()> {
     let _traffic = crate::progress::TrafficReporter::start();
     let original = source.canonicalize()?;
-    put_with_storage(
-        &StorageWriter::for_pool(rclone, native_crypt),
-        rclone,
-        &original,
-        remotes,
-        shard_mib,
-        workers,
-        placement,
-        retries,
-        data_shards,
-        parity_shards,
-        explicit_id,
-        pool_name,
-    )?;
+    let storage = if bucket_reuse_only {
+        StorageWriter::for_cli_put(rclone, native_crypt, &remotes)?
+    } else {
+        StorageWriter::for_pool(rclone, native_crypt)
+    };
+    let choose = |targets: &[String], specs: &[PhysicalSpec]| {
+        let (prices, input) = pricing.as_ref().context("missing requested rates")?;
+        crate::placement::cost::assign_new(rclone, input, targets, prices, specs, placement, parity_shards)
+    };
+    if pricing.is_some() {
+        put_source(&storage, rclone, &original, remotes, shard_mib, workers, placement,
+            retries, data_shards, parity_shards, explicit_id, pool_name, false, Some(&choose))?;
+    } else {
+        put_with_storage(&storage, rclone, &original, remotes, shard_mib, workers, placement,
+            retries, data_shards, parity_shards, explicit_id, pool_name)?;
+    }
     let manifest_source = append_suffix(&original, ".rpool.json")
         .to_string_lossy()
         .into_owned();
@@ -90,6 +97,7 @@ pub(crate) fn put_with_storage(
         explicit_id,
         pool_name,
         false,
+        None,
     )
 }
 
@@ -124,6 +132,48 @@ pub(crate) fn put_sealed_with_storage(
         explicit_id,
         pool_name,
         true,
+        None,
+    )
+}
+
+/// Supplies indices into the exact fixed destination list, in shard planning order.
+type FixedAssignment<'a> = dyn Fn(&[String], &[PhysicalSpec]) -> Result<Vec<usize>> + 'a;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_sealed_with_fixed_placement(
+    storage: &StorageWriter,
+    rclone: &str,
+    source: &Path,
+    remotes: Vec<String>,
+    shard_mib: u64,
+    workers: usize,
+    placement: Placement,
+    retries: u32,
+    data_shards: usize,
+    parity_shards: usize,
+    explicit_id: String,
+    pool_name: Option<String>,
+    assign: &FixedAssignment<'_>,
+) -> Result<()> {
+    ensure!(
+        storage.uses_fixed_backup() && placement == Placement::FreeRatioUnbounded,
+        "fixed quota assignment requires a strict free-ratio-unbounded backup"
+    );
+    put_source(
+        storage,
+        rclone,
+        source,
+        remotes,
+        shard_mib,
+        workers,
+        placement,
+        retries,
+        data_shards,
+        parity_shards,
+        Some(explicit_id),
+        pool_name,
+        true,
+        Some(assign),
     )
 }
 
@@ -147,8 +197,17 @@ fn put_source(
     explicit_id: Option<String>,
     pool_name: Option<String>,
     sealed: bool,
+    fixed_assign: Option<&FixedAssignment<'_>>,
 ) -> Result<()> {
     ensure_positive(workers, "workers")?;
+    let fixed = storage.uses_fixed_backup();
+    if fixed {
+        ensure!(
+            (placement == Placement::RoundRobin && fixed_assign.is_none())
+                || (placement == Placement::FreeRatioUnbounded && fixed_assign.is_some()),
+            "strict SFTP backup placement must have its fixed assignment policy"
+        );
+    }
     let shard_size = crate::models::shard_size::shard_bytes(shard_mib)
         .context("invalid --shard-mib")?
         .get();
@@ -218,21 +277,43 @@ fn put_source(
             );
         }
         eprintln!("[resume] using upload plan: {}", plan_path.display());
-        // Config wrappers may have changed since the plan was saved. Never
-        // silently weaken a resumed strict layout or redistribute uploaded data.
-        crate::placement::validate_resilient_plan(rclone, &plan)?;
+        if fixed {
+            validate_fixed_plan(&plan)?;
+        } else {
+            crate::placement::validate_resilient_plan(rclone, &plan)?;
+        }
         plan
     } else {
-        let plan = build_upload_plan(
-            rclone,
-            source_size,
-            shard_size,
-            archive_id.clone(),
-            remotes.clone(),
-            placement,
-            coding.clone(),
-        )?;
-        save_json_atomic(&plan_path, &plan)?;
+        ensure!(
+            (!fixed && fixed_assign.is_none()) || (!journal_path.try_exists()? && !append_suffix(&source, ".rpool.json").try_exists()?),
+            "fixed or priced upload plan is missing after journal creation; refusing to reassign"
+        );
+        let plan = if let Some(assign) = fixed_assign {
+            build_upload_plan_with(
+                source_size,
+                shard_size,
+                archive_id.clone(),
+                remotes.clone(),
+                placement,
+                coding.clone(),
+                assign,
+            )?
+        } else {
+            build_upload_plan(
+                rclone,
+                source_size,
+                shard_size,
+                archive_id.clone(),
+                remotes.clone(),
+                placement,
+                coding.clone(),
+            )?
+        };
+        if storage.tracks_writes() {
+            crate::mount::namespace::durable_json(&plan_path, &plan)?;
+        } else {
+            save_json_atomic(&plan_path, &plan)?;
+        }
         plan
     };
     let shard_size = plan.shard_size;
@@ -420,17 +501,23 @@ fn put_source(
     validate_manifest(&manifest)?;
 
     let local_manifest = append_suffix(&source, ".rpool.json");
-    save_json_atomic(&local_manifest, &manifest)?;
+    if storage.tracks_writes() {
+        crate::mount::namespace::durable_json(&local_manifest, &manifest)?;
+    } else {
+        save_json_atomic(&local_manifest, &manifest)?;
+    }
     let publication = crate::manifest::publication_remotes(&manifest, &remotes, placement);
     for dst in replicate_manifest_with_storage(storage, &manifest, &publication, retries)? {
         eprintln!("[manifest] {dst}");
     }
 
-    if plan_path.exists() {
-        fs::remove_file(&plan_path).ok();
-    }
-    if journal_path.exists() {
-        fs::remove_file(&journal_path).ok();
+    if !storage.tracks_writes() {
+        if plan_path.exists() {
+            fs::remove_file(&plan_path).ok();
+        }
+        if journal_path.exists() {
+            fs::remove_file(&journal_path).ok();
+        }
     }
 
     println!("manifest={}", local_manifest.display());

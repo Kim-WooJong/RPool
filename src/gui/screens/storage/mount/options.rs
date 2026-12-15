@@ -97,6 +97,11 @@ fn frontend(ui: &mut egui::Ui, form: &mut MountForm) {
                         ui.selectable_value(&mut form.frontend, native, name(native));
                     }
                 });
+            // Never silently clear a read-only request when changing frontend.
+            if form.native_read_only && !form.native_selected() {
+                ui.checkbox(&mut form.native_read_only, tr("Mount read-only"));
+                theme::hint(ui, tr("Read-only mounting requires a native frontend."));
+            }
             if Frontend::native_here().is_none() {
                 match Frontend::native_built() {
                     Some(Frontend::Winfsp) => {
@@ -133,7 +138,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
     ui.add_enabled_ui(!form.session.runner.is_running(), |ui| {
         theme::two_up(ui, form, cache, frontend);
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, true, tr("Save settings"))
+            if theme::primary_button(ui, !form.additional, tr("Save settings"))
                 .on_hover_text(tr("Saved per pool on this PC; also saved on every start."))
                 .clicked()
             {

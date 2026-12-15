@@ -199,6 +199,7 @@ fn disabled_malformed_override_and_conditional_writes_fail_closed() {
                     overwrite: false,
                     expected_version: None,
                     defer_hash_check: false,
+                    buffered_size: None,
                 }
             )
             .unwrap_err()

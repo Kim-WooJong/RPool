@@ -36,6 +36,10 @@ pub(crate) struct GuiState {
     pub(crate) status: StatusForm,
     /// Maintenance › Integrity form.
     pub(crate) integrity: IntegrityForm,
+    /// Operator-selected protection reports. Never activate checks on startup.
+    pub(crate) protection: crate::gui::screens::maintenance::protection::Panel,
+    /// Explicitly armed only within this GUI process.
+    pub(crate) routines: crate::gui::screens::maintenance::routines::Panel,
     /// Storage › Providers state.
     pub(crate) providers: ProviderForm,
     /// Storage › Pools editor.
@@ -109,6 +113,8 @@ impl GuiState {
             verify: VerifyForm::default(),
             status: StatusForm::default(),
             integrity: IntegrityForm::default(),
+            protection: Default::default(),
+            routines: Default::default(),
             providers: ProviderForm::default(),
             reprocess: crate::gui::screens::storage::reprocess::ReprocessForm::default(),
             migration: Default::default(),

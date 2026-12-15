@@ -12,14 +12,26 @@ impl RcloneContext {
         ctx: &OperationContext,
         args: &[&str],
     ) -> Result<Vec<u8>, StorageError> {
+        let address = args
+            .iter()
+            .position(|arg| *arg == "--")
+            .and_then(|at| args.get(at + 1))
+            .copied();
+        self.capture_for(ctx, args, address)
+    }
+
+    /// Loopback RC takes JSON rather than a positional `-- <address>`. Charge
+    /// its reads to the same account and enforce the same bounded capture.
+    pub(super) fn capture_for(
+        &self,
+        ctx: &OperationContext,
+        args: &[&str],
+        address: Option<&str>,
+    ) -> Result<Vec<u8>, StorageError> {
         let mut sink = BoundedVec {
             bytes: Vec::new(),
             limit: ADMIN_LIMIT,
         };
-        let address = args
-            .iter()
-            .position(|arg| *arg == "--")
-            .and_then(|at| args.get(at + 1));
         let _permit = match address {
             Some(address) => permit(ctx, address)?,
             None => None,
@@ -30,7 +42,10 @@ impl RcloneContext {
             Some(address) => self.command_for(address, &args, TpsLane::Other),
             None => self.command(&args),
         };
-        let result = process::run_metered(&mut command, ctx, None, &mut sink, false, op.as_ref());
+        let listing = args.first().is_some_and(|arg| arg == "lsjson")
+            && args.iter().take_while(|a| *a != "--").any(|arg| arg == "--files-only");
+        let mut execute = || process::run_metered(&mut command, ctx, None, &mut sink, false, op.as_ref());
+        let result = if listing { route_cost::command(false, execute) } else { execute() };
         if let Some(op) = op {
             op.finish(&result);
         }
@@ -47,7 +62,7 @@ impl RcloneContext {
         if let Some(daemon) = self.daemon_for(address) {
             let _permit = permit(ctx, address)?;
             let op = self.op(address, traffic::Direction::Other);
-            match daemon.list(ctx, address, LIST_LIMIT) {
+            match route_cost::rpc(route_cost::Rpc::List, || daemon.list(ctx, address, LIST_LIMIT)) {
                 Ok(bytes) => {
                     op.received(bytes.len() as u64);
                     op.finish(&Ok::<(), StorageError>(()));
@@ -167,6 +182,22 @@ impl RcloneContext {
             _ => Err(invalid("invalid crypt encryption setting")),
         }
     }
+    /// The strict SFTP route must also agree with the legacy crypt reader.
+    /// rclone-specific overrides may redirect that reader despite a matching dump.
+    pub(crate) fn check_strict_sftp_environment(&self) -> Result<(), StorageError> {
+        self.check_policy_environment(true)?;
+        if self.environment.iter().any(|(key, _)| {
+            key.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("RCLONE_SFTP_")
+        }) {
+            return Err(invalid(
+                "rclone SFTP environment overrides are not supported by fixed backup",
+            ));
+        }
+        Ok(())
+    }
+
     /// Freeze environment for inspection/I/O and fail closed on overrides that
     /// could make effective policy disagree with config dump. Never log values.
     /// Native crypt also refuses every `RCLONE_CRYPT_*` override, because RPool

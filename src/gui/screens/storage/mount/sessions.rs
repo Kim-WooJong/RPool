@@ -2,8 +2,9 @@
 //! (also for other pages), and the conflicts that keep two sessions from
 //! sharing a pool, a workspace or a mountpoint.
 use super::form::MountForm;
-use super::session::{MountSession, SessionSpec};
+use super::session::{MountSession, MountSessionId, SessionSpec};
 use crate::gui::i18n::trf;
+use crate::gui::screens::monitoring::{delivery::DeliveryView, MonitoringState};
 use crate::gui::state::GuiState;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 /// maintenance or recovery run of that pool).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MountedSession {
+    pub(crate) id: MountSessionId,
     /// Pool of the session.
     pub(crate) pool: String,
     /// Workspace of the session.
@@ -126,7 +128,11 @@ fn mount_key(value: &str) -> Option<String> {
 
 /// One workspace inside (or equal to) the other: both would write the
 /// same `.rpool` state or files.
-fn workspaces_overlap(a: &str, b: &str) -> bool {
+pub(super) fn same_workspace(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && !b.trim().is_empty() && path_key(a) == path_key(b)
+}
+
+pub(super) fn workspaces_overlap(a: &str, b: &str) -> bool {
     if a.trim().is_empty() || b.trim().is_empty() {
         return false;
     }
@@ -149,13 +155,16 @@ pub(crate) fn free_drive_letter(taken: &[String]) -> Option<String> {
 pub(crate) fn conflict<'a>(
     wanted: &SessionSpec,
     others: impl IntoIterator<Item = &'a SessionSpec>,
+    check_pool: bool,
 ) -> Option<Conflict> {
     let others: Vec<&SessionSpec> = others.into_iter().collect();
     if others.is_empty() {
         return None;
     }
-    if let Some(other) = others.iter().find(|o| o.pool.trim() == wanted.pool.trim()) {
-        return Some(Conflict::Pool(other.pool.clone()));
+    if check_pool {
+        if let Some(other) = others.iter().find(|o| o.pool.trim() == wanted.pool.trim()) {
+            return Some(Conflict::Pool(other.pool.clone()));
+        }
     }
     let mine: Vec<&String> = std::iter::once(&wanted.workspace)
         .chain(&wanted.reads)
@@ -180,40 +189,118 @@ pub(crate) fn conflict<'a>(
     Some(Conflict::Mountpoint(other.pool.clone(), suggestion))
 }
 
-/// Mounts registered by running mount processes (also ones started from the
-/// CLI or another GUI), read at most every 2 s: conflicts are checked every
-/// frame. This GUI's own sessions appear here too, which is harmless.
-fn external_mounts() -> Vec<SessionSpec> {
+/// Entries registered by independent processes; these never grant stop ownership.
+#[derive(Clone)]
+struct ExternalMount {
+    pid: u32,
+    confirmed: bool,
+    spec: SessionSpec,
+}
+
+fn external_mounts() -> Vec<ExternalMount> {
     if cfg!(test) {
-        return Vec::new(); // Tests never read this machine's mount registry.
+        return Vec::new();
     }
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Vec<SessionSpec>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, Vec<ExternalMount>)>> = Mutex::new(None);
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((read, specs)) = cache.as_ref() {
+    if let Some((read, mounts)) = cache.as_ref() {
         if read.elapsed() < Duration::from_secs(2) {
-            return specs.clone();
+            return mounts.clone();
         }
     }
-    let specs: Vec<SessionSpec> = crate::monitor::active_mounts()
+    let mounts: Vec<_> = crate::monitor::active_mounts()
         .into_iter()
-        .map(|entry| SessionSpec {
-            pool: entry.pool,
-            workspace: entry.workspace,
-            mountpoint: entry.mountpoint,
-            frontend: None,
-            reads: Vec::new(),
+        .map(|entry| {
+            let confirmed = crate::monitor::registry::presence(&entry)
+                == crate::monitor::registry::Presence::Confirmed;
+            ExternalMount {
+                pid: entry.pid,
+                confirmed,
+                spec: SessionSpec {
+                    pool: entry.pool,
+                    workspace: entry.workspace,
+                    mountpoint: entry.mountpoint,
+                    frontend: None,
+                    reads: Vec::new(),
+                },
+            }
         })
         .collect();
-    *cache = Some((Instant::now(), specs.clone()));
-    specs
+    *cache = Some((Instant::now(), mounts.clone()));
+    mounts
+}
+
+fn is_owned_manual(entry: &ExternalMount, running: &[&MountSession]) -> bool {
+    entry.confirmed
+        && running.iter().any(|session| {
+            session.is_mounted()
+                && !session.login
+                && session.runner.child_pid() == Some(entry.pid)
+                && session.spec.as_ref().is_some_and(|spec| {
+                    spec.pool == entry.spec.pool
+                        && same_workspace(&spec.workspace, &entry.spec.workspace)
+                        && mount_key(&spec.mountpoint) == mount_key(&entry.spec.mountpoint)
+                })
+        })
 }
 
 impl MountForm {
-    /// Sessions of other pools that still run.
+    /// Read-only join to the app's existing samples. Never stat a mounted path
+    /// on the UI thread, or infer permission to stop a process from status.
+    pub(super) fn delivery(
+        &self,
+        id: MountSessionId,
+        monitoring: &MonitoringState,
+        now: u64,
+    ) -> Option<DeliveryView> {
+        let session = if id == self.session.id {
+            &self.session
+        } else {
+            self.background.get(&id)?
+        };
+        if !session.is_mounted() {
+            return None;
+        }
+        let pid = session.runner.child_pid()?;
+        let spec = session.spec.as_ref()?;
+        let expected = spec.frontend?.cli_value();
+        // The CLI can fall back from native to DAV on auto startup. Do not
+        // widen explicit frontend or read-only requests, or reuse another run.
+        let auto_dav = session
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.frontend == crate::cli::Frontend::Auto && !p.native_read_only);
+        // Same lexical normalization as MountMonitor::start, never canonicalize.
+        if !Path::new(&spec.workspace).is_absolute() {
+            return None;
+        }
+        let workspace = std::path::absolute(&spec.workspace).ok()?;
+        let target = mount_key(&spec.mountpoint)?;
+        let mut candidates = monitoring.mounts.iter().filter(|m| {
+            let e = &m.entry;
+            e.pid == pid
+                && e.pool == spec.pool
+                && Path::new(&e.workspace) == workspace
+                && mount_key(&e.mountpoint).as_ref() == Some(&target)
+        });
+        let mount = candidates.next()?;
+        let actual = mount.entry.frontend.as_str();
+        if candidates.next().is_some() || !(actual == expected || (auto_dav && actual == "dav")) {
+            return None;
+        }
+        let status = mount.status.as_ref()?;
+        let key = status.publication.as_ref()?.control_key.as_deref()?;
+        if key != crate::monitor::model::control_key(&session.control.as_ref()?.path().join("stop"))
+        {
+            return None;
+        }
+        DeliveryView::for_mount(&mount.entry, status, now)
+    }
+
     pub(super) fn other_running(&self) -> impl Iterator<Item = &SessionSpec> {
         self.background
             .values()
@@ -221,38 +308,60 @@ impl MountForm {
             .filter_map(|s| s.spec.as_ref())
     }
 
-    /// Why `action` (see `action_args`) cannot start for the selected pool now.
     pub(crate) fn conflict(&self, action: u8) -> Option<Conflict> {
+        self.conflict_for(action, false)
+    }
+
+    pub(super) fn conflict_for(&self, action: u8, login: bool) -> Option<Conflict> {
+        self.conflict_with(action, login, &external_mounts())
+    }
+
+    fn conflict_with(
+        &self,
+        action: u8,
+        login: bool,
+        external: &[ExternalMount],
+    ) -> Option<Conflict> {
         if self.session.is_running() {
             return Some(Conflict::Pool(self.pool.clone()));
         }
-        let spec = self.spec_for(action);
-        let external = external_mounts();
-        conflict(&spec, self.other_running().chain(external.iter()))
+        let wanted = self.spec_for(action);
+        let manual = action == 0 && !login;
+        let specs = self.other_running().chain(external.iter().map(|m| &m.spec));
+        if let Some(blocked) = conflict(&wanted, specs, !manual) {
+            return Some(blocked);
+        }
+        if manual {
+            let running: Vec<_> = self
+                .background
+                .values()
+                .filter(|s| s.is_running())
+                .collect();
+            let same_pool = |p: &str| p.trim() == wanted.pool.trim();
+            // The extra-mount feature is for manual mounts owned by this GUI.
+            if running.iter().any(|s| {
+                s.spec.as_ref().is_some_and(|spec| same_pool(&spec.pool))
+                    && (!s.is_mounted() || s.login)
+            }) || external
+                .iter()
+                .any(|m| same_pool(&m.spec.pool) && !is_owned_manual(m, &running))
+            {
+                return Some(Conflict::Pool(wanted.pool));
+            }
+        }
+        None
     }
 
-    /// The selected pool's session followed by all others, sorted by pool.
-    fn all_sessions(&self) -> Vec<(&str, &MountSession)> {
-        let mut all: Vec<(&str, &MountSession)> = self
-            .background
-            .iter()
-            .map(|(pool, s)| (pool.as_str(), s))
-            .collect();
-        all.push((self.pool.as_str(), &self.session));
-        all.sort_by(|a, b| a.0.cmp(b.0));
-        all
-    }
-
-    /// Every running session (selected and background), sorted by pool.
     pub(crate) fn mounted_sessions(&self) -> Vec<MountedSession> {
-        self.all_sessions()
-            .into_iter()
-            .filter(|(_, s)| s.is_running())
-            .filter_map(|(pool, s)| {
+        let mut sessions: Vec<_> = std::iter::once(&self.session)
+            .chain(self.background.values())
+            .filter(|s| s.is_running())
+            .filter_map(|s| {
                 let spec = s.spec.as_ref()?;
                 let mounted = s.is_mounted();
                 Some(MountedSession {
-                    pool: pool.to_string(),
+                    id: s.id,
+                    pool: spec.pool.clone(),
                     workspace: PathBuf::from(spec.workspace.trim()),
                     mountpoint: if mounted {
                         spec.mountpoint.trim().to_string()
@@ -266,38 +375,54 @@ impl MountForm {
                         .unwrap_or(""),
                     mounted,
                     stopping: s.stopping,
-                    selected: pool == self.pool,
+                    selected: s.id == self.session.id,
                 })
             })
-            .collect()
+            .collect();
+        sessions
+            .sort_by(|a, b| (&a.pool, &a.mountpoint, a.id).cmp(&(&b.pool, &b.mountpoint, b.id)));
+        sessions
     }
 
-    /// Finished sessions of other pools, whose result is still unread.
-    pub(super) fn finished_background(&self) -> Vec<&str> {
+    pub(super) fn finished_background(&self) -> Vec<(MountSessionId, SessionSpec)> {
         self.background
             .iter()
             .filter(|(_, s)| !s.is_running())
-            .map(|(pool, _)| pool.as_str())
+            .filter_map(|(&id, s)| s.spec.clone().map(|spec| (id, spec)))
             .collect()
     }
 
-    /// Whether any pool's session is running.
     pub(crate) fn any_running(&self) -> bool {
         self.session.is_running() || self.background.values().any(MountSession::is_running)
     }
 
-    /// Requests a graceful unmount of `pool`'s session.
-    pub(super) fn stop_pool(&mut self, pool: &str) -> Result<(), String> {
-        if pool == self.pool {
-            return self.session.request_stop();
-        }
-        match self.background.get_mut(pool) {
-            Some(session) => session.request_stop(),
-            None => Ok(()),
-        }
+    /// A pool-only view cannot guess which workspace owns its unpublished files.
+    pub(crate) fn has_multiple_workspaces(&self, pool: &str) -> bool {
+        let external = external_mounts();
+        let owned = std::iter::once(&self.session)
+            .chain(self.background.values())
+            .filter(|session| session.is_mounted())
+            .filter_map(|session| session.spec.as_ref());
+        let mut paths = owned
+            .chain(external.iter().map(|m| &m.spec))
+            .filter(|spec| spec.pool == pool && !spec.workspace.trim().is_empty());
+        let Some(first) = paths.next() else {
+            return false;
+        };
+        paths.any(|other| !same_workspace(&first.workspace, &other.workspace))
     }
 
-    /// Requests a graceful stop of every running session (window closing).
+    /// Only a GUI-owned live session may receive its own stop-file request.
+    pub(super) fn stop_session(&mut self, id: MountSessionId) -> Result<(), String> {
+        if id == self.session.id {
+            return self.request_stop();
+        }
+        self.background
+            .get_mut(&id)
+            .ok_or_else(|| crate::gui::i18n::tr("This mount session has ended.").to_string())?
+            .request_stop()
+    }
+
     pub(crate) fn stop_all(&mut self) {
         let sessions = std::iter::once(&mut self.session).chain(self.background.values_mut());
         for session in sessions.filter(|s| s.is_running() && !s.stopping) {
@@ -305,10 +430,81 @@ impl MountForm {
         }
     }
 
-    /// Replaces an unedited default drive letter another session uses.
     pub(super) fn avoid_taken_drive_letter(&mut self) {
         if let Some(Conflict::Mountpoint(_, Some(free))) = self.conflict(0) {
             self.mountpoint = free;
         }
+    }
+
+    pub(super) fn suggest_extra_mountpoint(&mut self) {
+        if cfg!(windows) {
+            let taken: Vec<_> = self
+                .other_running()
+                .map(|s| s.mountpoint.clone())
+                .chain(external_mounts().into_iter().map(|m| m.spec.mountpoint))
+                .collect();
+            self.mountpoint = free_drive_letter(&taken).unwrap_or_default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn an_external_record_only_matches_the_verified_exact_manual_child() {
+        let root = tempfile::tempdir().unwrap();
+        let mut form = MountForm::default();
+        form.pool = "P".into();
+        form.workspace = root.path().join("second").display().to_string();
+        form.mountpoint = "S:".into();
+        let spec = SessionSpec {
+            pool: "P".into(),
+            workspace: root.path().join("first").display().to_string(),
+            mountpoint: "R:".into(),
+            frontend: Some(crate::cli::Frontend::Winfsp),
+            reads: vec![],
+        };
+        let mut owned = MountSession::fake_running(spec.clone(), None);
+        owned.runner.fake_child_started(4321);
+        let id = owned.id;
+        form.background.insert(id, owned);
+        let mut observed = ExternalMount {
+            pid: 4321,
+            confirmed: true,
+            spec,
+        };
+        assert_eq!(
+            form.conflict_with(0, false, std::slice::from_ref(&observed)),
+            None
+        );
+        let blocked = Some(Conflict::Pool("P".into()));
+        observed.pid = 4322;
+        assert_eq!(
+            form.conflict_with(0, false, std::slice::from_ref(&observed)),
+            blocked
+        );
+        observed.pid = 4321;
+        observed.confirmed = false;
+        assert_eq!(
+            form.conflict_with(0, false, std::slice::from_ref(&observed)),
+            blocked
+        );
+        observed.confirmed = true;
+        observed.spec.mountpoint = "T:".into();
+        assert_eq!(
+            form.conflict_with(0, false, std::slice::from_ref(&observed)),
+            blocked
+        );
+        observed.spec.mountpoint = "R:".into();
+        form.background.get_mut(&id).unwrap().login = true;
+        assert_eq!(
+            form.conflict_with(0, false, std::slice::from_ref(&observed)),
+            blocked
+        );
+        form.background.get_mut(&id).unwrap().login = false;
+        form.background.get_mut(&id).unwrap().last_action = 1;
+        assert_eq!(form.conflict_with(0, false, &[]), blocked);
     }
 }

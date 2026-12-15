@@ -3,6 +3,8 @@
 
 /// Placement policies and relocation slot assignment.
 mod assign;
+/// Opt-in read-only cost comparison of protected upload plans.
+pub(crate) mod cost;
 /// Quota-driven capped/unbounded free-ratio, proportional and capacity-first allocation.
 mod free_ratio;
 

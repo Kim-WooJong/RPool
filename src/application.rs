@@ -35,6 +35,12 @@ pub(crate) fn run() -> Result<()> {
         })
     })) { return dispatch(cli); }
 
+    // Offline inspection/reading needs no live configuration. Network-enabled
+    // preparation acquires a location-use lease itself before remote access.
+    if matches!(command, Commands::Offline(_)) {
+        return dispatch(cli);
+    }
+
     // Inventory deliberately bypasses lease/history/identity creation.
     if matches!(command, Commands::Provider(crate::cli::ProviderArgs { command: ProviderCommands::EncodingInventory(_) })) {
         return dispatch(cli);
@@ -71,6 +77,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     {
         Commands::Gui => gui::launch(&cli.rclone, cli.login_auto_mount),
         Commands::Backup(args) => crate::backup::run(&cli.rclone, args),
+        Commands::Offline(args) => crate::mount::offline::run(&cli.rclone, args),
+        Commands::Protection(args) => crate::protection::run(&cli.rclone, args),
+        Commands::CostPlan(args) => crate::placement::cost::run(&cli.rclone, args),
+        Commands::ReuseScan(args) => crate::mount::version_reuse::run(&cli.rclone, args),
         Commands::Mount(args) => crate::mount::run(&cli.rclone, args),
         Commands::Put {
             source,
@@ -84,7 +94,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             data_shards,
             parity_shards,
             id,
+            prices,
+            bucket_reuse_only,
         } => {
+            let pricing = prices.map(|path| (path, remotes.clone()));
             let mut resolved = pool::resolve_put_options(
                 pool.as_deref(),
                 remotes,
@@ -111,6 +124,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 id,
                 resolved.pool_name,
                 resolved.native_crypt,
+                pricing,
+                bucket_reuse_only,
             )
         }
         Commands::Get {

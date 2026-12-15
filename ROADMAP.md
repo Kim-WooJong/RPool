@@ -43,26 +43,76 @@ The working plan for rpool. Update it when scope changes. Release history is in
   - network monitoring of mounted pools, storage speed test, diagnostics
     bundle, rclone version check.
 
-## Open
+## Development checkout: implemented, not a release declaration
+
+- [Task-oriented console](docs/GUI_WORKFLOWS.md): per-workspace home and
+  connection controls, [offline Explorer](docs/EXPLORER_OFFLINE_GUI.md),
+  comparative disk-change wizard, protection center, account filters,
+  phase histograms and separate CLI/daemon observations.
+
+- Independent manual GUI mounts, per-run stop, transfer vs publication status,
+  and [incoming list freshness and read diagnostics](docs/MOUNT.md#reading-the-status-before-unmounting).
+- Same-path conflict resolution with preview and confirmation, and guarded
+  drive-history payload cleanup with a preview. They are not automatic merges
+  or a guarantee that all offline PCs released their references.
+- [Opt-in cache rules](docs/CACHE_POLICY.md), [failure estimates](docs/FAILURE_SCENARIOS.md),
+  [backup cycles](docs/BACKUP_CYCLE.md) and [verification](docs/BACKUP_AUDIT.md),
+  [shared collections](docs/SHARED_COLLECTIONS.md) and [search](docs/LIBRARY_SEARCH.md).
+- [Session-only GUI scheduling](docs/SESSION_MAINTENANCE.md), [verified restore drills](docs/RECOVERY_DRILL.md),
+  [file-level exposure and 7/30-day forecasts](docs/PROTECTION.md). Writable mounts also have periodic metadata compaction.
+- [Per-drive automatic read cooldown](docs/READ_COOLDOWN.md) and [bounded phase timings](docs/PHASE_TIMING.md).
+- [Offline pins and read-only browser](docs/OFFLINE.md), foreground-first
+  readahead, verified local duplicate restore and [parity scheduling](docs/PARITY_DOWNLOAD.md).
+- [Disk-change wizard](docs/DISK_CHANGE.md) and [mandatory-first planning](docs/REBALANCE_SAFETY.md).
+- [Native time evidence](docs/DRIVE_TIMESTAMPS.md), [protected price choices](docs/COST_PLACEMENT.md),
+  [optional historical group reuse](docs/VERSION_REUSE.md) and [AWS crypt object reuse](docs/BUCKET_PUT.md).
+
+## Open — ordered by evidence needed
+
+### 1. Reliability and field qualification
+
+- **Next GUI validation:** qualify narrow windows and both themes, native
+  folder selection, stale-result handling, explicit local/network consent,
+  cancellation and same-pool multi-session selection on both desktop OSes.
+- **Architecture decision:** first compare resident non-recursive metadata
+  listing with the existing files-only CLI, then qualify one read-only
+  provider adapter if justified. No direct driver rollout or implicit backend
+  switch; keep real drive semantics separate from sync-root alternatives.
+- **Timing:** qualify client writeback, foreground seek latency, stutter and
+  true peer visibility with two machines. Measure equivalent workloads both
+  ways. A phase histogram is not an end-to-end trace or a throughput claim.
 
 - **Windows runtime:** WinFsp frontend (listing, reads, stop, small writes,
   remount, recovery, 4 GiB 9+3 round trip), Windows seal/flush fix, Windows
   rclone daemon path.
-- **Drive data reclamation:** free payloads of purged/expired trash entries and
-  old versions safely across PCs (`rpool drive cleanup`, see
-  [DRIVE_HISTORY_DESIGN.md](docs/DRIVE_HISTORY_DESIGN.md)).
-- **macOS native frontend** (M6 in
-  [NATIVE_MOUNT_CRYPT_PLAN.md](docs/NATIVE_MOUNT_CRYPT_PLAN.md)), after the
-  stuck NFS test host is recovered; WebDAV write-trace gates in
+- **macOS native frontend:** the macFUSE kernel backend has local-remote
+  evidence; qualify FSKit and long-running real-provider behavior separately.
+  Keep the WebDAV write-trace gates in
   [MOUNT_WRITE_ROADMAP.md](docs/MOUNT_WRITE_ROADMAP.md).
 - **Real multi-PC validation** of drive migration adoption and long-running
-  pool sync on real providers.
-- **Bucket backends:** `put` to crypt over S3-like buckets (missing key stats as
-  a directory).
-- **Drive features:** one-click conflict resolution, modification times in the
-  drive, cross-version deduplication beyond the parent revision.
-- **Automation:** cost-aware placement, storage growth analytics, scheduled
-  maintenance (scrub, compaction policy).
+  pool sync on real providers. Include reconnect, shared collections, conflicts
+  and cleanup previews with an offline peer. Validate strict backup routes
+  separately; synthetic SFTP success does not qualify real servers.
+
+### 2. Data protection and everyday use
+
+- **Offline readiness:** support parity reconstruction during pinning,
+  encrypted local pins and a separately qualified read-only OS frontend.
+  The existing browser is not a Finder/Explorer mount.
+- **Recovery and capacity:** fresh-profile drills, authenticated local receipts,
+  scheduling across app restarts and disk/network budgets. Never arm on update.
+- **Backup and cache controls:** expose existing CLI or local policy functions
+  in the GUI before adding new engines. Keep retention previews non-destructive.
+- **Drive features:** exact cross-PC modification times need a compatible
+  metadata design. For complex conflicts, offer side-by-side recovery copies
+  before considering a merge. Keep shared classifications revision-bound.
+
+### 3. Compatibility and efficiency
+
+- **Bucket backends:** new object publication needs both atomic create-only
+  support and coordination with concurrent immutable-namespace fences.
+- **Efficiency:** qualify reuse under cleanup races, compare archive and drive
+  moves in one budget, and consolidate checkpoint chunks only with verified rollback.
 
 Metadata migrations must be added before format changes that require them.
 Choose the next bounded task from user priorities; assign its version only

@@ -5,9 +5,9 @@ use eframe::egui;
 use egui::Color32;
 
 /// Width of the left navigation panel with labels, in points.
-pub(crate) const NAVIGATION_WIDTH: f32 = 196.0;
+pub(crate) const NAVIGATION_WIDTH: f32 = 209.0;
 /// Width of the icon-only navigation (below [`NAV_COMPACT_BELOW`]).
-pub(crate) const NAVIGATION_COMPACT_WIDTH: f32 = 60.0;
+pub(crate) const NAVIGATION_COMPACT_WIDTH: f32 = 64.0;
 /// Height of the expanded operation console at the bottom.
 pub(crate) const TASK_CONSOLE_HEIGHT: f32 = 180.0;
 /// Height of the collapsed (one-line) operation console.
@@ -38,7 +38,7 @@ pub(crate) const STATUS_TEXT_SIZE: f32 = 11.0;
 pub(crate) const PROGRESS_BAR_HEIGHT: f32 = 22.0;
 
 /// Window narrower than this: the navigation shows icons only.
-pub(crate) const NAV_COMPACT_BELOW: f32 = 960.0;
+pub(crate) const NAV_COMPACT_BELOW: f32 = 990.0;
 /// Content at least this wide: cards sit in two columns.
 pub(crate) const TWO_COLUMN_MIN: f32 = 1060.0;
 /// Window lower than this: the operation console starts collapsed.
@@ -82,33 +82,33 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 pub(crate) fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            bg: rgb(17, 21, 30),
-            nav: rgb(13, 17, 25),
-            surface: rgb(25, 31, 43),
-            surface_alt: rgb(32, 40, 55),
-            border: rgb(45, 55, 73),
-            text: rgb(226, 231, 240),
-            muted: rgb(142, 153, 172),
-            accent: rgb(76, 141, 246),
-            accent_soft: rgb(33, 55, 92),
-            accent_fg: Color32::WHITE,
-            danger: rgb(214, 84, 84),
+            bg: rgb(14, 22, 31),
+            nav: rgb(18, 30, 40),
+            surface: rgb(24, 37, 49),
+            surface_alt: rgb(33, 49, 62),
+            border: rgb(54, 74, 86),
+            text: rgb(232, 240, 244),
+            muted: rgb(162, 181, 193),
+            accent: rgb(89, 215, 191),
+            accent_soft: rgb(21, 67, 67),
+            accent_fg: rgb(6, 39, 40),
+            danger: rgb(236, 109, 108),
             shadow: Color32::from_black_alpha(80),
         }
     } else {
         Palette {
-            bg: rgb(243, 245, 250),
-            nav: rgb(233, 237, 245),
+            bg: rgb(244, 247, 249),
+            nav: rgb(250, 252, 253),
             surface: Color32::WHITE,
-            surface_alt: rgb(238, 242, 248),
-            border: rgb(218, 224, 234),
-            text: rgb(28, 34, 46),
-            muted: rgb(96, 106, 124),
-            accent: rgb(37, 99, 235),
-            accent_soft: rgb(219, 232, 254),
+            surface_alt: rgb(237, 243, 245),
+            border: rgb(212, 224, 229),
+            text: rgb(21, 42, 61),
+            muted: rgb(78, 100, 115),
+            accent: rgb(4, 108, 99),
+            accent_soft: rgb(218, 242, 237),
             accent_fg: Color32::WHITE,
             danger: rgb(190, 45, 45),
-            shadow: Color32::from_black_alpha(20),
+            shadow: Color32::from_black_alpha(12),
         }
     }
 }
@@ -218,7 +218,7 @@ pub(crate) fn info_colors(dark: bool) -> (Color32, Color32) {
     let p = palette(dark);
     (
         p.accent_soft,
-        if dark { rgb(160, 196, 255) } else { p.accent },
+        p.accent,
     )
 }
 
@@ -303,7 +303,7 @@ pub(crate) fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, current: &mut T, item
                     1.0,
                     if selected { p.accent } else { p.border },
                 ))
-                .corner_radius(egui::CornerRadius::same(255))
+                .corner_radius(egui::CornerRadius::same(8))
                 .min_size(egui::vec2(0.0, 28.0));
             if ui.add(button).clicked() {
                 *current = value;

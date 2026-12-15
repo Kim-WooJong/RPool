@@ -27,7 +27,7 @@ pub(super) struct Snapshot {
 }
 
 /// Only regular files and real directories are supported in v1.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Entry {
     Directory,
@@ -59,7 +59,7 @@ pub(super) fn check_job(job: &str) -> Result<()> {
     Ok(())
 }
 
-/// Snapshot id with a sortable completion timestamp and 128 bits of randomness.
+/// Snapshot id with a sortable ID allocation timestamp and 128 bits of randomness.
 pub(super) fn new_snapshot_id(job: &str) -> Result<String> {
     let ms = u64::try_from(
         std::time::SystemTime::now()

@@ -155,6 +155,7 @@ fn live_explorer_exports_an_exact_peer_revision_while_the_old_file_is_open() {
             frontend: "fixture".into(),
             pid: std::process::id(),
             started_unix: crate::utils::now_unix(),
+            process_identity: None,
         },
     )
     .unwrap();
@@ -333,6 +334,7 @@ fn v6_trash_versions_rollback_and_mount_requests_end_to_end() {
         frontend: "dav".into(),
         pid: std::process::id(),
         started_unix: 1,
+        process_identity: None,
     };
     let registered = crate::monitor::registry::register(&registry, &entry).unwrap();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

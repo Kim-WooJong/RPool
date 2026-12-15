@@ -2,6 +2,11 @@
 
 use super::*;
 
+// An isolated integration test can enable the production transport for its own
+// disposable config only. Ordinary tests, including fake rclones, stay off.
+#[cfg(test)]
+static TEST_DAEMON_CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
 impl RcloneContext {
     /// Context for `executable` with `config`, snapshotting the current process
     /// environment. The read daemon is disabled under `cfg(test)`.
@@ -98,7 +103,25 @@ impl RcloneContext {
     }
     /// Context using the rclone config selected by the environment (no `--config`).
     pub(crate) fn inherited(executable: &str) -> Self {
-        Self::new(executable.into(), ConfigSelection::Inherited)
+        let context = Self::new(executable.into(), ConfigSelection::Inherited);
+        #[cfg(test)]
+        if let Some(config) = TEST_DAEMON_CONFIG.get() {
+            if context
+                .environment
+                .iter()
+                .any(|(k, v)| k == "RCLONE_CONFIG" && v == config.as_os_str())
+            {
+                let mut enabled = context;
+                enabled.allow_daemon_for_test();
+                return enabled;
+            }
+        }
+        context
+    }
+    #[cfg(test)]
+    pub(crate) fn enable_fixture_daemons(config: &std::path::Path) {
+        assert!(config.is_absolute() && config.is_file());
+        TEST_DAEMON_CONFIG.set(config.to_owned()).unwrap();
     }
     /// The executable to start: a bare name (`rclone`) resolved through this
     /// context's `PATH` (Unix). A bare name with an explicit `PATH` makes Rust

@@ -1,10 +1,13 @@
 //! Name and listing caches for frontends, keyed by a view token.
 //!
-//! What `readdir` returns is a function of two things only: the drive's
+//! What `readdir` returns is a function of three things only: the drive's
 //! visible namespace, fixed by the namespace revision (`StateLock::revision`,
-//! advanced by every local change, upload commit and peer pull), and this
-//! core's unsealed generations (path, id, size, intent). [`ViewToken`] holds
-//! the revision, each linked unsealed generation's summary stamp (which
+//! advanced by every local change, upload commit and peer pull), this
+//! core's unsealed generations (path, id, size, intent), and the times this
+//! core keeps in memory (`file_times::Book::epoch`, advanced by every write,
+//! truncate, time change and commit carry-over; archive and sealed spool
+//! times are fixed per version). [`ViewToken`] holds the epoch, the
+//! revision, each linked unsealed generation's summary stamp (which
 //! changes on every size or intent change and is never reused in this core)
 //! and the core's generation presence counter (which catches a generation
 //! that appears and disappears between two readings), so equal tokens read
@@ -36,7 +39,10 @@ const LISTED_ENTRIES: usize = 1 << 17;
 /// Everything `readdir` depends on (see the module comment).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ViewToken {
-    /// This core's generation presence counter, read first.
+    /// This core's in-memory time epoch, read first. Names never depend on
+    /// it, so [`Self::same_names`] ignores it.
+    times: u64,
+    /// This core's generation presence counter.
     presence: u64,
     /// Namespace revision of the drive.
     revision: u64,
@@ -68,7 +74,10 @@ impl FsCore {
         if self.drive.pool_sync_roots.is_empty() && pinned {
             return Ok(None);
         }
-        // Presence first: a generation that appears after this reading, even
+        // A time changed after this reading advances the epoch before the
+        // changed time can be read.
+        let times = self.times.epoch();
+        // Presence next: a generation that appears after this reading, even
         // in a slot not yet in the map, advances it before it can be read.
         let presence = self.counters.presence();
         let Some(revision) = self.drive.state.revision() else {
@@ -89,6 +98,7 @@ impl FsCore {
             }
         }
         Ok(Some(ViewToken {
+            times,
             presence,
             revision,
             unsealed,

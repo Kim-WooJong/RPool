@@ -1,5 +1,6 @@
 //! State of the pool change migration wizard: the selected pool, the step,
 //! background planning / status work, and the task argv the steps start.
+use super::disk_change::{ChangeIntent, PlanBrief, PlanFacts, PlanSnapshot};
 use crate::gui::i18n::{tr, trf};
 use crate::migration::drive_model::{DrivePlan, DriveStatus};
 use crate::migration::model::{Entry, LostFile, MigrationStatus, Plan};
@@ -62,6 +63,18 @@ pub(crate) struct StatusOutcome {
     /// Drive part per migration id (migrations with a drive part only).
     pub(crate) drive: std::collections::BTreeMap<String, DriveStatus>,
 }
+
+/// Result of the background load of recorded plans (frozen plan facts).
+#[derive(Debug)]
+pub(crate) struct BriefOutcome {
+    /// Pool the plans belong to; stale results for another pool are dropped.
+    pub(crate) pool: String,
+    /// Facts per migration id, or the load error.
+    pub(crate) results: Vec<(String, Result<PlanBrief, String>)>,
+}
+
+/// Plans read per background load; the rest follow in the next round.
+const BRIEFS_PER_ROUND: usize = 6;
 
 /// `--parallel` of the run step; defaults to the CLI default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +184,24 @@ pub(crate) struct MigrationForm {
     control: Option<tempfile::TempDir>,
     /// Live controls of the run this window started.
     pub(crate) live: super::live_controls::LiveView,
+    /// What the user says they changed: a preset of the plan options only.
+    pub(crate) intent: ChangeIntent,
+    /// The intent that was set when the plan under review was made.
+    pub(crate) plan_intent: ChangeIntent,
+    /// Findings of the plan under review (computed once per plan).
+    pub(crate) plan_facts: Option<PlanFacts>,
+    /// The plan reviewed before the current one: compared with it and
+    /// selectable again. Memory only; its migration stays recorded in the cloud.
+    pub(crate) previous: Option<PlanSnapshot>,
+    /// Facts of the recorded migrations (read from the frozen plan), by id;
+    /// a failed load is kept as its message.
+    pub(crate) briefs: std::collections::BTreeMap<String, Result<PlanBrief, String>>,
+    /// Migration whose skipped files the user acknowledged before starting.
+    pub(crate) ack_skipped: Option<String>,
+    /// Migration whose later pool changes the user acknowledged before resuming.
+    pub(crate) ack_drift: Option<String>,
+    /// Channel of a plan-facts load in progress, with the ids it covers.
+    brief_pending: Option<(Receiver<BriefOutcome>, Vec<String>)>,
 }
 
 impl MigrationForm {
@@ -183,6 +214,11 @@ impl MigrationForm {
             self.drive_statuses.clear();
             self.status_pool = None;
             self.status_error = None;
+            self.previous = None;
+            self.briefs.clear();
+            self.brief_pending = None;
+            self.ack_skipped = None;
+            self.ack_drift = None;
         }
     }
 
@@ -190,9 +226,132 @@ impl MigrationForm {
     pub(crate) fn reset_to_plan(&mut self) {
         self.step = Step::Plan;
         self.plan = None;
+        self.plan_facts = None;
         self.drive_plan = None;
         self.active_id = None;
         self.error = None;
+    }
+
+    /// Shows `plan` in the review step with the intent it was made for.
+    pub(crate) fn install_plan(&mut self, plan: Plan, drive: Option<DrivePlan>) {
+        self.active_id = Some(plan.migration_id.clone());
+        let facts = PlanFacts::from_plan(&plan);
+        // The resume checks of this new migration need no cloud read.
+        self.briefs.insert(
+            plan.migration_id.clone(),
+            Ok(PlanBrief::with_facts(&plan, facts.clone())),
+        );
+        self.plan_facts = Some(facts);
+        self.plan_intent = self.intent;
+        self.drive_plan = drive.filter(|d| d.migration_id == plan.migration_id);
+        self.plan = Some(plan);
+        self.step = Step::Review;
+        self.error = None;
+    }
+
+    /// Moves the plan under review (with its drive part) into `previous`.
+    fn stash_current_plan(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            let facts = self
+                .plan_facts
+                .take()
+                .unwrap_or_else(|| PlanFacts::from_plan(&plan));
+            self.previous = Some(PlanSnapshot {
+                plan,
+                drive: self.drive_plan.take(),
+                facts,
+                intent: self.plan_intent,
+            });
+        }
+    }
+
+    /// Back to the plan step, keeping the plan under review to compare with
+    /// the next one. The plan stays recorded in the cloud; nothing is deleted.
+    pub(crate) fn back_to_plan_keeping(&mut self) {
+        self.stash_current_plan();
+        self.reset_to_plan();
+    }
+
+    /// Reviews the previous plan again; the plan under review takes its place.
+    pub(crate) fn use_previous_plan(&mut self) {
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        self.stash_current_plan();
+        self.active_id = Some(previous.plan.migration_id.clone());
+        self.plan_facts = Some(previous.facts);
+        self.plan_intent = previous.intent;
+        self.drive_plan = previous.drive;
+        self.plan = Some(previous.plan);
+        self.step = Step::Review;
+        self.error = None;
+    }
+
+    /// Findings of the plan under review.
+    pub(crate) fn review_facts(&self) -> Option<PlanFacts> {
+        self.plan_facts
+            .clone()
+            .or_else(|| self.plan.as_ref().map(PlanFacts::from_plan))
+    }
+
+    /// Findings of the migration shown in the run steps: the plan under
+    /// review, else the recorded plan once loaded.
+    pub(crate) fn active_facts(&self) -> Option<PlanFacts> {
+        let id = self.active_id.as_deref()?;
+        if self.plan.as_ref().is_some_and(|p| p.migration_id == id) {
+            return self.review_facts();
+        }
+        match self.briefs.get(id) {
+            Some(Ok(brief)) => Some(brief.facts.clone()),
+            _ => None,
+        }
+    }
+
+    /// Forgets plan loads that failed, so the next round tries them again.
+    pub(crate) fn forget_failed_briefs(&mut self) {
+        self.briefs.retain(|_, brief| brief.is_ok());
+    }
+
+    /// Starts reading the frozen plan of recorded migrations that have no
+    /// facts yet (once each; read-only), for the resume checks.
+    pub(crate) fn start_briefs_if_needed(&mut self, rclone: &str) {
+        if self.brief_pending.is_some()
+            || self.pool.is_empty()
+            || self.status_pool.as_deref() != Some(self.pool.as_str())
+        {
+            return;
+        }
+        let wanted: Vec<String> = self
+            .statuses
+            .iter()
+            .filter(|s| !s.abandoned && !self.briefs.contains_key(&s.migration_id))
+            .map(|s| s.migration_id.clone())
+            .take(BRIEFS_PER_ROUND)
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (rclone, pool, ids) = (rclone.to_string(), self.pool.clone(), wanted.clone());
+        std::thread::spawn(move || {
+            let results = ids
+                .into_iter()
+                .map(|id| {
+                    let brief = crate::migration::journal::Journal::open(&rclone, &pool, &id)
+                        .and_then(|journal| journal.load_plan())
+                        .map_err(|error| format!("{error:#}"))
+                        .and_then(|plan| {
+                            plan.ok_or_else(|| {
+                                tr("The plan is not in the cloud journal.").to_string()
+                            })
+                        })
+                        .map(|plan| PlanBrief::from_plan(&plan));
+                    (id, brief)
+                })
+                .collect();
+            let _ = tx.send(BriefOutcome { pool, results });
+        });
+        self.brief_pending = Some((rx, wanted));
     }
 
     /// True while a planning thread is running.
@@ -347,7 +506,28 @@ impl MigrationForm {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        self.planning.is_some() || self.status_pending.is_some()
+        if let Some((rx, ids)) = &self.brief_pending {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.brief_pending = None;
+                    if outcome.pool == self.pool {
+                        self.briefs.extend(outcome.results);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let ids = ids.clone();
+                    self.brief_pending = None;
+                    for id in ids {
+                        self.briefs.insert(
+                            id,
+                            Err(tr("Reading the plan stopped unexpectedly.").to_string()),
+                        );
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.planning.is_some() || self.status_pending.is_some() || self.brief_pending.is_some()
     }
 
     /// Applies a finished plan: opens the review step for it, or reports a
@@ -356,13 +536,7 @@ impl MigrationForm {
         self.notice = outcome.speed_note;
         match outcome.plan {
             Ok(plan) if plan.pool == self.pool => {
-                self.active_id = Some(plan.migration_id.clone());
-                self.drive_plan = outcome
-                    .drive
-                    .filter(|d| d.migration_id == plan.migration_id);
-                self.plan = Some(plan);
-                self.step = Step::Review;
-                self.error = None;
+                self.install_plan(plan, outcome.drive);
                 // The new migration shows up in the list on the next load.
                 self.status_pool = None;
                 self.last_status_at = None;
@@ -445,6 +619,21 @@ impl MigrationForm {
         rclone: &str,
         id: &str,
     ) -> Result<(), String> {
+        // All GUI routes (including the interrupted banner) converge here.
+        // A matching account name cannot attest to the directory on a new disk.
+        // Re-read settings on click, not on every frame, and never rewrite a plan.
+        let changed = || tr("The saved pool or its storage paths do not match this plan. Review the original destinations before continuing.").to_owned();
+        let brief = self.briefs.get(id).and_then(|b| b.as_ref().ok()).ok_or_else(changed)?;
+        let mut current = crate::pool::load_pool_store().map_err(|_| changed())?
+            .pools.remove(&self.pool).ok_or_else(changed)?;
+        current.remotes = crate::remote_root::apply_remote_roots(current.remotes).map_err(|_| changed())?;
+        if brief.target.remotes.iter().any(|r| !current.remotes.contains(r)) {
+            return Err(changed());
+        }
+        if super::disk_change::drift(&current, &brief.target).iter().any(super::disk_change::Drift::blocking)
+            && self.ack_drift.as_deref() != Some(id) {
+            return Err(changed());
+        }
         let control = tempfile::Builder::new()
             .prefix("rpool-migration-control-")
             .tempdir()
@@ -621,6 +810,14 @@ impl MigrationForm {
             }
             Watched::Abandon(id) => {
                 if ok {
+                    if self
+                        .previous
+                        .as_ref()
+                        .is_some_and(|p| p.plan.migration_id == id)
+                    {
+                        self.previous = None;
+                    }
+                    self.briefs.remove(&id);
                     self.notice = Some(trf("Migration {id} discarded.", &[("id", &short_id(&id))]));
                     if self.active_id.as_deref() == Some(id.as_str()) {
                         self.reset_to_plan();

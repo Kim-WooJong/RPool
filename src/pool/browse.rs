@@ -47,6 +47,28 @@ pub(crate) struct FileVersion {
     pub(crate) visible: Option<ObservedRevision>,
     pub(crate) conflict: Option<Arc<Conflict>>,
     pub(crate) pending: Option<LocalChange>,
+    /// Metadata of `visible`, not necessarily the overlay shown by a mount.
+    pub(crate) stored: Option<StoredContent>,
+}
+
+/// The manifest dates the stored copy, not the original file's last edit.
+/// Only the member's own content hash and size identify a file within a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredContent {
+    pub(crate) hash: blake3::Hash,
+    pub(crate) size: u64,
+    pub(crate) created_unix: u64,
+}
+
+impl FileVersion {
+    /// A local overlay can have exactly the old file's size. Never borrow its
+    /// predecessor's date or identity, nor guess which conflict copy to use.
+    pub(crate) fn published_content(&self, size: u64) -> Option<StoredContent> {
+        if self.pending.is_some() || self.conflict.is_some() || self.visible.as_ref()?.id.is_empty() {
+            return None;
+        }
+        self.stored.filter(|content| content.size == size)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +100,13 @@ pub(crate) fn file_versions(
                         id: r.event_id.clone(),
                         worker: r.event.worker.clone(),
                     }),
+                    stored: r.event.content.as_ref().and_then(|content| {
+                        Some(StoredContent {
+                            hash: blake3::Hash::from_hex(&content.hash).ok()?,
+                            size: content.size,
+                            created_unix: content.manifest.created_unix,
+                        })
+                    }),
                     ..Default::default()
                 },
             )
@@ -103,8 +132,18 @@ pub(crate) fn file_versions(
 /// Events read before (the Library cache) are not read again: every replica
 /// is listed and only new records are fetched.
 pub(crate) fn browse(rclone: &str, pool: &str) -> anyhow::Result<PoolBrowse> {
+    browse_observed(rclone, pool, |_, _, _| {})
+}
+
+/// Capture only the cloud generation actually projected by this scan. Local
+/// mount listings, caches, older fallbacks and unknown migrations grant no pin.
+pub(crate) fn browse_observed(
+    rclone: &str,
+    pool: &str,
+    mut observe: impl FnMut(&[String], Option<&str>, &crate::mount::folders::Records),
+) -> anyhow::Result<PoolBrowse> {
     // A pool mounted here is listed from its workspace: instant, and current.
-    if let Some(local) = super::browse_local::browse_mounted(pool) {
+    if let Some(local) = super::browse_local::browse_mounted(pool)? {
         return Ok(local);
     }
     use crate::mount::metadata_browse::{Snapshot, Source};
@@ -203,6 +242,9 @@ pub(crate) fn browse(rclone: &str, pool: &str) -> anyhow::Result<PoolBrowse> {
                     usize::from(epoch.is_some()),
                     format!("{older} older metadata generation(s) are not shown"),
                 );
+            }
+            if migration_note.is_none() && index == 0 {
+                observe(&policy.remotes, epoch, &outcome.snapshot.folders);
             }
             result.notes.extend(migration_note);
             return Ok(result);
@@ -360,3 +402,45 @@ fn listing(
 #[cfg(test)]
 #[path = "browse_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn browse_search_uses_member_hash_and_length_but_pack_creation_time() {
+    use crate::mount::{PackSlice, TestContent, TestEvent};
+
+    let member = |path: &str, offset: u64| {
+        let event = TestEvent {
+            version: 3,
+            worker: "pc".into(),
+            device: "pc".into(),
+            path: path.into(),
+            parents: vec![],
+            moved: None,
+            content: Some(TestContent {
+                hash: blake3::hash(path.as_bytes()).to_hex().to_string(),
+                size: 1,
+                pack: Some(PackSlice { offset }),
+                manifest: crate::models::Manifest {
+                    version: 2,
+                    archive_id: "pack".into(),
+                    original_name: "pack".into(),
+                    original_size: 2,
+                    shard_size: 2,
+                    created_unix: 123,
+                    content_root_blake3: blake3::hash(b"ab").to_hex().to_string(),
+                    coding: None,
+                    shards: vec![],
+                    shared: None,
+                },
+            }),
+        };
+        let event_id = event.id().unwrap();
+        (path.to_owned(), Resolved { event_id, event })
+    };
+    let versions = file_versions(&[member("a", 0), member("b", 1)].into(), &[]);
+    let first = versions["a"].published_content(1).unwrap();
+    assert_eq!(first.hash, blake3::hash(b"a"));
+    assert_eq!(first.created_unix, 123);
+    assert_ne!(first.hash, versions["b"].published_content(1).unwrap().hash);
+    assert!(versions["a"].published_content(2).is_none());
+}

@@ -103,9 +103,15 @@ pub(crate) fn kept_contents(drive: &VirtualDrive) -> Vec<(String, Content)> {
         .values()
         .cloned()
         .collect();
-    let state = drive.state.lock().unwrap();
+    // Clone only the COW snapshot. Historical route I/O never holds the drive lock.
+    let state = drive.state.lock().unwrap().clone();
     let mut ids: BTreeSet<String> = peer.into_iter().collect();
     for intent in &state.pending {
+        if let Some(id) = super::version_reuse::recorded_past_base(
+            &drive.root.join("spool").join(&intent.id),
+        ) {
+            ids.insert(id);
+        }
         ids.extend(intent.parents.iter().cloned());
         if let Some(previous) = intent
             .depends_on

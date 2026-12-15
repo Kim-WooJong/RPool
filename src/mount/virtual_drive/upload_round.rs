@@ -15,6 +15,7 @@
 use super::upload_queue::next_ready;
 use super::upload_retry::RetryBook;
 use super::*;
+use crate::monitor::phase::{self, Kind, Outcome};
 use crate::storage::transfer_budget::{scoped, TransferBudget};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Condvar;
@@ -113,7 +114,11 @@ impl VirtualDrive {
                 if !self.packable(&intent) {
                     return Some(vec![intent]);
                 }
-                return Some(self.gather_pack(intent, guard, changed, cancelled));
+                let (batch, elapsed) = self.gather_pack(intent, guard, changed, cancelled);
+                if let Some(meter) = phase::meter(&self.reception) {
+                    meter.note(Kind::PackGather, elapsed, Outcome::Ok);
+                }
+                return Some(batch);
             }
             if guard.running.is_empty() {
                 // Nothing runs and nothing may start: the round is over.
@@ -137,7 +142,7 @@ impl VirtualDrive {
         mut guard: std::sync::MutexGuard<'_, Shared<'_>>,
         changed: &Condvar,
         cancelled: &AtomicBool,
-    ) -> Vec<Intent> {
+    ) -> (Vec<Intent>, Duration) {
         use super::pack::{BATCH_WAIT, PACK_MAX_MEMBERS, PACK_TARGET_BYTES};
         let started = Instant::now();
         let mut total = first.size;
@@ -166,7 +171,7 @@ impl VirtualDrive {
             }
             let full = batch.len() >= PACK_MAX_MEMBERS || total >= PACK_TARGET_BYTES;
             if full || started.elapsed() >= BATCH_WAIT || cancelled.load(Ordering::Acquire) {
-                return batch;
+                return (batch, started.elapsed());
             }
             guard = changed
                 .wait_timeout(guard, POLL)

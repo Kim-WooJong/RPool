@@ -14,6 +14,14 @@ pub(crate) const REGISTRY_DIR: &str = "mounts";
 /// Default: pending uploads but no upload traffic for this long = stalled.
 pub(crate) const STALL_SECONDS: u64 = 180;
 
+/// The Windows process registered by the mount, not just its reusable PID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountProcessIdentity {
+    pub creation_ticks: u64,
+    /// Fingerprint of the OS-reported UTF-16 image path; no path is persisted.
+    pub image_key: String,
+}
+
 /// One running mount, registered while its process lives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MountEntry {
@@ -31,6 +39,8 @@ pub(crate) struct MountEntry {
     pub pid: u32,
     /// Mount start, Unix seconds.
     pub started_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<MountProcessIdentity>,
 }
 
 /// Live traffic of one mount; rewritten about once per second.
@@ -49,10 +59,65 @@ pub(crate) struct NetStatus {
     pub remotes: Vec<RemoteTraffic>,
     /// Pending local changes.
     pub queue: QueueStatus,
-    /// Last successful publish of this pool's metadata to the cloud.
+    /// Receipt backlog for this exact run. Missing in older live samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
+    /// This PC's incoming metadata only. Shares the run binding in publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reception: Option<super::reception::Reception>,
+    /// Numeric latency observations of the registered drive; absent on older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_timing: Option<super::phase::Snapshot>,
+    /// Last successful uploader pass, not a publication or peer acknowledgement.
     pub last_sync_unix: Option<u64>,
     /// Active alerts (stall, errors, unreachable, metadata, upload limit).
     pub alerts: Vec<Alert>,
+}
+
+/// Counts of locally authored changes, not paths. Read in the same namespace
+/// snapshot as the queue. No field attests to another PC seeing the changes.
+/// Unsealed writes and OS/WebDAV cache contents are outside both counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Backlog {
+    pub file_changes: u64,
+    pub folder_changes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Publication {
+    pub mount_id: String,
+    /// Correlate an owned GUI run without exposing its temporary control path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_key: Option<String>,
+    pub unpublished: Backlog,
+}
+
+/// Join key for observations only, never authority to stop or modify a mount.
+pub(crate) fn control_key(path: &std::path::Path) -> String {
+    blake3::hash(path.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string()
+}
+
+impl NetStatus {
+    pub(super) fn is_fresh(&self, now: u64) -> bool {
+        self.version == STATUS_VERSION
+            && now
+                .checked_sub(self.updated_unix)
+                .is_some_and(|age| age <= super::files::STATUS_STALE_SECONDS)
+    }
+
+    pub(crate) fn matches_mount(&self, entry: &MountEntry, now: u64) -> bool {
+        self.is_fresh(now)
+            && self.pool == entry.pool
+            && self.updated_unix >= entry.started_unix
+            && ((self.reception.is_none() && self.phase_timing.is_none())
+                || self.publication.is_some())
+            && self
+                .publication
+                .as_ref()
+                .is_none_or(|p| !p.mount_id.is_empty() && p.mount_id == entry.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

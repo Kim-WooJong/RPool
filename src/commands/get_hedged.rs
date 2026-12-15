@@ -30,14 +30,21 @@ impl Default for Policy {
 impl Policy {
     /// Stall threshold: `delay`, or twice the median of the last samples
     /// (normalized per full shard) clamped to 250 ms..30 s once 4 samples exist.
-    fn threshold(&self, samples: &VecDeque<Duration>) -> Duration {
+    fn threshold(&self, samples: &VecDeque<Sample>) -> Duration {
         if !self.adaptive || samples.len() < 4 {
             return self.delay;
         }
-        let mut sorted: Vec<_> = samples.iter().copied().collect();
+        let mut sorted: Vec<_> = samples.iter().map(|s| s.elapsed).collect();
         sorted.sort();
         (sorted[sorted.len() / 2] * 2).clamp(Duration::from_millis(250), Duration::from_secs(30))
     }
+}
+
+/// The same 16 verified timings drive both stall detection and parity selection.
+/// Never keep an unbounded table of aliases or persist observations across gets.
+struct Sample {
+    remote: String,
+    elapsed: Duration,
 }
 
 #[derive(Clone)]
@@ -62,6 +69,16 @@ struct Active {
     cancel: Arc<AtomicBool>,
     /// Byte progress used to detect stalled or slow reads.
     progress: Arc<ReadProgress>,
+    /// A result waiting behind a local commit is not a remote stall.
+    finished: Arc<AtomicBool>,
+}
+impl Active {
+    fn lagging(&self, threshold: Duration, warmed: bool) -> bool {
+        !self.cancel.load(Ordering::Acquire)
+            && !self.finished.load(Ordering::Acquire)
+            && (self.progress.stalled(threshold)
+                || (warmed && self.progress.slow(self.task.shard.size, threshold)))
+    }
 }
 /// Restore state of one Reed-Solomon coding group (at most two are open).
 struct Group {
@@ -98,6 +115,8 @@ struct Work {
     cancel: Arc<AtomicBool>,
     /// Progress counter shared with the coordinator.
     progress: Arc<ReadProgress>,
+    /// Advisory only; the coordinator must still consume and classify the result.
+    finished: Arc<AtomicBool>,
 }
 
 /// Restores an erasure-coded archive into `output`. Workers only download into
@@ -160,7 +179,9 @@ pub(super) fn restore(
                     reader.download_staged(&work.shard, &work.path, &context, &work.progress)
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("hedged read worker panicked")));
-                if tx.send((work.id, result)).is_err() {
+                let elapsed = work.progress.elapsed();
+                work.finished.store(true, Ordering::Release);
+                if tx.send((work.id, result, elapsed)).is_err() {
                     break;
                 }
             });
@@ -210,6 +231,8 @@ pub(super) fn restore(
                             },
                         );
                     }
+                    let threshold = policy.threshold(&samples);
+                    let warmed = samples.len() >= 4;
                     for (id, group) in groups.iter_mut().filter(|(_, g)| !g.done) {
                         let missing: Vec<_> = group
                             .data
@@ -246,16 +269,12 @@ pub(super) fn restore(
                         // data input, freeing a normal slot for queued useful data.
                         // Retain the data candidate for a final required retry if
                         // other inputs later fail: slow never means permanently lost.
-                        let threshold = policy.threshold(&samples);
                         for a in active.values().filter(|a| {
                             a.task.shard.group == *id && a.task.shard.kind == ShardKind::Data
                         }) {
                             if group.parity.len() > group.failed.len()
                                 && !group.protected.contains(&a.task.shard.index)
-                                && !a.cancel.load(Ordering::Acquire)
-                                && (a.progress.stalled(threshold)
-                                    || (samples.len() >= 4
-                                        && a.progress.slow(a.task.shard.size, threshold)))
+                                && a.lagging(threshold, warmed)
                             {
                                 group.failed.insert(a.task.shard.index);
                                 group.deferred_data.push_back(a.task.shard.clone());
@@ -274,12 +293,15 @@ pub(super) fn restore(
                                     t.shard.group == *id && t.shard.kind == ShardKind::Parity
                                 })
                                 .count();
-                        let required = group
-                            .failed
-                            .len()
-                            .saturating_sub(group.parity.len() + parity_inflight);
+                        let mut covered = group.parity.len() + parity_inflight;
+                        let required = group.failed.len().saturating_sub(covered);
                         for _ in 0..required {
-                            if let Some(shard) = take_required(group) {
+                            if let Some(shard) = take_candidate(
+                                &mut group.candidates, &active, &pending, &samples, threshold,
+                            )
+                            .or_else(|| take_deferred(group))
+                            {
+                                covered += 1;
                                 pending.push_back(Task {
                                     shard,
                                     attempt: 1,
@@ -288,7 +310,6 @@ pub(super) fn restore(
                                 });
                             }
                         }
-                        let threshold = policy.threshold(&samples);
                         // Replace a stalled speculative candidate, but only
                         // after its cooperative worker acknowledges cancellation.
                         if !group.candidates.is_empty()
@@ -302,20 +323,27 @@ pub(super) fn restore(
                                     && !group.protected_parity.contains(&a.task.shard.index)
                             }) {
                                 if a.progress.elapsed() >= threshold * 2
-                                    && (a.progress.stalled(threshold)
-                                        || (samples.len() >= 4
-                                            && a.progress.slow(a.task.shard.size, threshold)))
+                                    && a.lagging(threshold, warmed)
                                 {
                                     a.cancel.store(true, Ordering::Release);
                                 }
                             }
                         }
-                        let slow = active.values().any(|a| {
-                            a.task.shard.group == *id
-                                && (a.progress.stalled(threshold)
-                                    || (samples.len() >= 4
-                                        && a.progress.slow(a.task.shard.size, threshold)))
-                        });
+                        // Only speculate for an uncovered input. A cancelled data
+                        // read is already in `failed`; a slow required parity read
+                        // is not reliable coverage. Queued results still go through
+                        // normal verification/error handling, never into `parity` here.
+                        let mut demand = group.failed.len();
+                        for a in active.values().filter(|a| a.task.shard.group == *id) {
+                            if a.lagging(threshold, warmed) {
+                                if a.task.shard.kind == ShardKind::Data {
+                                    demand += 1;
+                                } else {
+                                    covered = covered.saturating_sub(1);
+                                }
+                            }
+                        }
+                        let slow = demand > covered;
                         let spec_count = active.values().filter(|a| a.task.speculative).count()
                             + pending.iter().filter(|t| t.speculative).count();
                         let group_spec = active
@@ -325,7 +353,9 @@ pub(super) fn restore(
                                 .iter()
                                 .any(|t| t.shard.group == *id && t.speculative);
                         if hedge_budget > 0 && slow && !group_spec && spec_count < hedge_budget {
-                            if let Some(shard) = take_candidate(&mut group.candidates, &active) {
+                            if let Some(shard) = take_candidate(
+                                &mut group.candidates, &active, &pending, &samples, threshold,
+                            ) {
                                 eprintln!("[hedge] requesting parity for slow group {id}");
                                 pending.push_front(Task {
                                     shard,
@@ -337,7 +367,8 @@ pub(super) fn restore(
                         }
                         // A slow candidate is not lost. Once alternatives are
                         // exhausted, retry it once without speculative retirement.
-                        if group.candidates.is_empty()
+                        if slow
+                            && group.candidates.is_empty()
                             && !group.deferred.is_empty()
                             && !active.values().any(|a| {
                                 a.task.shard.group == *id && a.task.shard.kind == ShardKind::Parity
@@ -346,8 +377,7 @@ pub(super) fn restore(
                                 .iter()
                                 .any(|t| t.shard.group == *id && t.shard.kind == ShardKind::Parity)
                         {
-                            let shard = group.deferred.pop_front().unwrap();
-                            group.protected_parity.insert(shard.index);
+                            let shard = take_deferred(group).expect("deferred parity available");
                             pending.push_back(Task {
                                 shard,
                                 attempt: 1,
@@ -465,12 +495,14 @@ pub(super) fn restore(
                             .join(format!("{}-{}", task.shard.index, task.attempt));
                         let cancel = Arc::new(AtomicBool::new(false));
                         let progress = Arc::new(ReadProgress::new());
+                        let finished = Arc::new(AtomicBool::new(false));
                         let work = Work {
                             id: task.shard.index,
                             shard: task.shard.clone(),
                             path: path.clone(),
                             cancel: cancel.clone(),
                             progress: progress.clone(),
+                            finished: finished.clone(),
                         };
                         active.insert(
                             work.id,
@@ -479,6 +511,7 @@ pub(super) fn restore(
                                 path,
                                 cancel,
                                 progress,
+                                finished,
                             },
                         );
                         work_tx
@@ -502,7 +535,17 @@ pub(super) fn restore(
             {
                 break;
             }
-            let Ok((id, result)) = done_rx.recv_timeout(policy.tick) else {
+            // Refill a newly released window slot before sleeping for a tick or
+            // waiting on an unrelated group. Never retire a live staging dir.
+            if fatal.is_none()
+                && !exhausted
+                && groups.iter().any(|(id, g)| {
+                    g.done && !active.values().any(|a| a.task.shard.group == *id)
+                })
+            {
+                continue;
+            }
+            let Ok((id, result, elapsed)) = done_rx.recv_timeout(policy.tick) else {
                 continue;
             };
             let a = active.remove(&id).expect("registered read completion");
@@ -554,11 +597,14 @@ pub(super) fn restore(
                 }
                 match result {
                     Ok(()) => {
-                        samples.push_back(Duration::from_secs_f64(
-                            (a.progress.elapsed().as_secs_f64() * manifest.shard_size as f64
-                                / a.task.shard.size.max(1) as f64)
-                                .min(600.0),
-                        ));
+                        samples.push_back(Sample {
+                            remote: scheduler::remote_key(&a.task.shard.remote),
+                            elapsed: Duration::from_secs_f64(
+                                (elapsed.as_secs_f64() * manifest.shard_size as f64
+                                    / a.task.shard.size.max(1) as f64)
+                                    .min(600.0),
+                            ),
+                        });
                         if samples.len() > 16 {
                             samples.pop_front();
                         }
@@ -636,31 +682,62 @@ fn commit_data(shard: &Shard, staged: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes and returns the parity candidate whose remote has the fewest active reads.
+/// Use the recent pool mean for an unobserved alias, not zero or infinity.
+/// Durations are capped at 600 s and the window at 16 samples.
+fn expected_time(samples: &VecDeque<Sample>, key: &str) -> Duration {
+    if samples.len() < 4 {
+        return Duration::ZERO;
+    }
+    let mut total = Duration::ZERO;
+    let mut count = 0u32;
+    for sample in samples.iter().filter(|s| s.remote == key) {
+        total += sample.elapsed;
+        count += 1;
+    }
+    if count == 0 {
+        samples.iter().map(|s| s.elapsed).sum::<Duration>() / samples.len() as u32
+    } else {
+        total / count
+    }
+}
+
+/// Prefer non-stalling aliases, spread concurrent requests, then prefer fast
+/// verified reads. Preserve manifest order on ties. No candidate is excluded.
 fn take_candidate(
     candidates: &mut VecDeque<Shard>,
     active: &BTreeMap<u32, Active>,
+    pending: &VecDeque<Task>,
+    samples: &VecDeque<Sample>,
+    threshold: Duration,
 ) -> Option<Shard> {
     let index = candidates
         .iter()
         .enumerate()
         .min_by_key(|(_, shard)| {
             let key = scheduler::remote_key(&shard.remote);
-            active
+            let mut lagging = false;
+            let mut load = pending
+                .iter()
+                .filter(|t| {
+                    t.shard.kind == ShardKind::Parity
+                        && scheduler::remote_key(&t.shard.remote) == key
+                })
+                .count();
+            for a in active
                 .values()
                 .filter(|a| scheduler::remote_key(&a.task.shard.remote) == key)
-                .count()
+            {
+                lagging |= a.lagging(threshold, samples.len() >= 4);
+                load += 1;
+            }
+            (lagging, load, expected_time(samples, &key))
         })
         .map(|(i, _)| i)?;
     candidates.remove(index)
 }
 
-/// Next parity input needed to cover a failure: an untried candidate first,
-/// else a deferred one, which is then protected from further slow-cancellation.
-fn take_required(group: &mut Group) -> Option<Shard> {
-    if let Some(shard) = group.candidates.pop_front() {
-        return Some(shard);
-    }
+/// Retry a previously retired candidate only after fresh alternatives run out.
+fn take_deferred(group: &mut Group) -> Option<Shard> {
     let shard = group.deferred.pop_front()?;
     group.protected_parity.insert(shard.index);
     Some(shard)

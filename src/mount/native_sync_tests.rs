@@ -541,3 +541,5 @@ fn small_files_upload_as_one_pack_and_read_back() {
         );
     }
 }
+
+mod publication;

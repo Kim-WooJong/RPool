@@ -58,6 +58,18 @@ fn run_with(
     request: &Request,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<CleanupReport> {
+    let _additional_guard = if request.confirm && !request.cancel {
+        let config = crate::config::app_config_dir()?;
+        let gate = crate::login_mount::additional_mount_gate(&config, pool, true)?;
+        let workspaces = crate::mount::additional_workspaces::protect_inactive(
+            &config,
+            pool,
+            local.map(|drive| drive.root.as_path()),
+        )?;
+        Some((gate, workspaces))
+    } else {
+        None
+    };
     let mut options = execute::Options::new(
         super::retention::load(pool)?,
         super::retention::load_cleanup(pool)?,

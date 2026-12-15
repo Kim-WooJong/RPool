@@ -1,11 +1,11 @@
 //! Free space of the local filesystem that holds the clean cache and spool.
-//! `None` means "unknown": callers then apply no disk-pressure policy and rely
-//! on their byte budgets and on the operating system's own ENOSPC.
+//! `None` means "unknown": normal relief relies on byte budgets and ENOSPC;
+//! clean-cache reservations with keep protections require a known margin.
 use crate::prelude::*;
 
 /// Free space that disk-pressure relief tries to keep, beyond the bytes that
 /// are about to be written. Relief only evicts clean, re-downloadable cache
-/// entries; it never refuses a write by itself.
+/// entries; it never refuses a spool write by itself.
 pub(crate) const DISK_FLOOR: u64 = 1024 * 1024 * 1024;
 
 /// Free bytes available to unprivileged users on the filesystem holding

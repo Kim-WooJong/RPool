@@ -1,5 +1,6 @@
 //! What one mount card shows, computed from its registry entry and live
 //! status at a given time (no egui, so it is unit tested).
+use super::delivery::DeliveryView;
 use super::format;
 use crate::gui::i18n::{relative_age_at, tr, trf};
 use crate::monitor::model::{Alert, AlertKind, MountEntry, NetStatus, RemoteTraffic};
@@ -125,14 +126,12 @@ pub(crate) struct MountView {
 pub(crate) struct LiveView {
     /// "Up …" uptime text.
     pub uptime: String,
-    /// Time since the last metadata sync.
-    pub last_sync: String,
-    /// Upload queue text (files and bytes waiting).
-    pub queue: String,
+    /// An uploader pass may merely wake the background publisher.
+    pub last_uploader_pass: String,
+    pub delivery: DeliveryView,
+    pub phase_timing: Option<crate::monitor::phase::Snapshot>,
     /// Oldest waiting change, when any.
     pub queue_oldest: Option<String>,
-    /// Whether anything waits to upload (highlights the queue line).
-    pub queue_waiting: bool,
     /// Alert kinds with their translated banner texts.
     pub alerts: Vec<(AlertKind, String)>,
     /// Overall activity: uploading if any account uploads, else downloading, else idle.
@@ -207,13 +206,16 @@ pub(crate) fn mount_view(entry: &MountEntry, status: Option<&NetStatus>, now: u6
         pool: entry.pool.clone(),
         mountpoint: entry.mountpoint.clone(),
         frontend: frontend_label(&entry.frontend),
-        live: status.map(|status| live_view(status, now)),
+        live: status.and_then(|s| {
+            let delivery = DeliveryView::for_mount(entry, s, now)?;
+            Some(live_view(s, now, delivery))
+        }),
     }
 }
 
 /// Live part of a card: per-account views with upload-limit details, overall
 /// activity, uptime, sync, queue and translated alerts.
-fn live_view(status: &NetStatus, now: u64) -> LiveView {
+fn live_view(status: &NetStatus, now: u64, delivery: DeliveryView) -> LiveView {
     let remotes: Vec<RemoteView> = status
         .remotes
         .iter()
@@ -239,31 +241,24 @@ fn live_view(status: &NetStatus, now: u64) -> LiveView {
             "Up {duration}",
             &[("duration", &format::duration(status.uptime_seconds))],
         ),
-        last_sync: match status.last_sync_unix {
-            Some(at) => trf("Last sync {age}", &[("age", &relative_age_at(now, at))]),
-            None => tr("Not synced yet").into(),
+        last_uploader_pass: match status.last_sync_unix.filter(|at| *at <= now) {
+            Some(at) => trf(
+                "Last successful uploader pass: {age}",
+                &[("age", &relative_age_at(now, at))],
+            ),
+            None => tr("No successful uploader pass recorded").into(),
         },
-        queue: if queue.pending_files == 0 {
-            tr("Nothing waiting to upload").into()
-        } else {
-            trf(
-                "{changes} changes, {bytes} waiting",
-                &[
-                    ("changes", &queue.pending_files),
-                    ("bytes", &format::bytes(queue.pending_bytes)),
-                ],
-            )
-        },
+        delivery,
+        phase_timing: status.phase_timing.clone(),
         queue_oldest: queue
             .oldest_pending_unix
-            .filter(|_| queue.pending_files > 0)
+            .filter(|&at| queue.pending_files > 0 && at <= now)
             .map(|at| {
                 trf(
                     "oldest since {age}",
-                    &[("age", &format::duration(now.saturating_sub(at)))],
+                    &[("age", &format::duration(now - at))],
                 )
             }),
-        queue_waiting: queue.pending_files > 0,
         alerts: status
             .alerts
             .iter()

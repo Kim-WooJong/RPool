@@ -173,6 +173,9 @@ impl Sampler {
             uptime_seconds: now.saturating_sub(self.started_unix),
             remotes,
             queue,
+            publication: None,
+            reception: None,
+            phase_timing: None,
             last_sync_unix,
             alerts,
         };

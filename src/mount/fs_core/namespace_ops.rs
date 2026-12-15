@@ -77,7 +77,7 @@ impl FsCore {
         Ok(result)
     }
     /// The file at `path` as this core sees it: an unsealed generation, else
-    /// the visible revision.
+    /// the visible revision, with its version time (see `times`).
     fn file_attr(
         &self,
         view: &VisibleView,
@@ -90,16 +90,21 @@ impl FsCore {
                 size: *size,
                 directory: false,
                 tag: tag.clone(),
+                modified: self.unsealed_time(Some(path), tag),
             }));
         }
         let Some((tag, size)) = view.file(path) else {
             return Ok(None);
         };
+        let modified = view
+            .file_time(path)
+            .and_then(|evidence| self.sealed_time(Some(path), evidence));
         Ok(Some(Attr {
             id: lock(&self.ids)?.get(path),
             size,
             directory: false,
             tag: tag.into(),
+            modified,
         }))
     }
     /// True for the root, any path with visible or unsealed descendants, and explicit directories.
@@ -131,6 +136,7 @@ impl FsCore {
                 size: 0,
                 directory: true,
                 tag: String::new(),
+                modified: None,
             });
         }
         Err(FsError::NotFound)
@@ -157,6 +163,7 @@ impl FsCore {
             size: 0,
             directory: true,
             tag: String::new(),
+            modified: None,
         };
         // As in a full listing, a subdirectory wins over a same-named file.
         let mut entries = BTreeMap::new();
@@ -188,6 +195,7 @@ impl FsCore {
                             size: *size,
                             directory: false,
                             tag: tag.clone(),
+                            modified: self.unsealed_time(Some(path.as_str()), tag),
                         };
                         entries.insert(relative.to_owned(), attr);
                     }

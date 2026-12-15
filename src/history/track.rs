@@ -26,7 +26,9 @@ pub(crate) struct PendingTaskRecord {
 /// recorded (GUI, history, config).
 pub(crate) fn describe_command(command: &Commands) -> Option<PendingTaskRecord> {
     let (operation, target) = match command {
-        Commands::Gui | Commands::History(_) | Commands::Backup(_) => return None,
+        Commands::Gui | Commands::History(_) | Commands::Backup(_)
+        | Commands::Offline(_) | Commands::Protection(_) | Commands::CostPlan(_)
+        | Commands::ReuseScan(_) => return None,
         Commands::Mount(args) => ("mount-workspace".into(), Some(args.pool.clone())),
         Commands::Put { source, pool, .. } => (
             "put".to_string(),

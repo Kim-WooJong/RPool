@@ -114,6 +114,14 @@ pub(crate) enum StorageErrorKind {
     Other,
 }
 
+/// Read-only evidence, independent of the policy deciding whether to retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadSignal {
+    Http403,
+    RequestLimit,
+    ExpiredToken,
+}
+
 /// Typed storage error. Carries only non-secret, non-command detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorageError {
@@ -131,6 +139,13 @@ pub(crate) enum StorageError {
     PermissionDenied {
         /// Path that was refused.
         path: String,
+    },
+    /// Read-only evidence, preserving the classifier's existing scheduler kind.
+    ReadRefusal {
+        signal: ReadSignal,
+        class: StorageErrorKind,
+        /// Diagnostic only; never consumed by the general transfer scheduler.
+        read_wait: Option<Duration>,
     },
     /// Credentials missing, expired or rejected.
     Authentication {
@@ -218,6 +233,7 @@ impl StorageError {
             Self::NotFound { .. } => StorageErrorKind::NotFound,
             Self::AlreadyExists { .. } => StorageErrorKind::AlreadyExists,
             Self::PermissionDenied { .. } => StorageErrorKind::PermissionDenied,
+            Self::ReadRefusal { class, .. } => *class,
             Self::Authentication { .. } => StorageErrorKind::Authentication,
             Self::ReadExcluded { .. } => StorageErrorKind::ReadExcluded,
             Self::RateLimited { .. } => StorageErrorKind::RateLimited,
@@ -293,6 +309,11 @@ impl fmt::Display for StorageError {
             Self::NotFound { path } => write!(f, "not found: {path}"),
             Self::AlreadyExists { path } => write!(f, "already exists: {path}"),
             Self::PermissionDenied { path } => write!(f, "permission denied: {path}"),
+            Self::ReadRefusal { signal, .. } => f.write_str(match signal {
+                ReadSignal::Http403 => "read refused (HTTP 403; cause unconfirmed)",
+                ReadSignal::RequestLimit => "read refused (request limit reported)",
+                ReadSignal::ExpiredToken => "read refused (expired credential reported)",
+            }),
             Self::Authentication { detail } => write!(f, "authentication failed: {detail}"),
             Self::ReadExcluded { remote } => write!(
                 f,

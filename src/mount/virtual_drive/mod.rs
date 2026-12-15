@@ -13,6 +13,7 @@ use crate::prelude::*;
 
 mod add_accounts;
 mod capacity;
+mod delivery;
 /// How long a capacity snapshot serves the free-space report (tests).
 #[cfg(test)]
 pub(crate) use capacity::SNAPSHOT_MAX_AGE;
@@ -163,7 +164,11 @@ pub(crate) struct VirtualDrive {
     pub cache: ShardCache,
     /// Last capacity snapshot (`None` until measured or after expiry).
     pub capacity: Mutex<Option<CapacityStatus>>,
-    /// Serializes pull/sync rounds and metadata compaction.
+    /// Observes pulls for this open drive only, including the pre-mount pull.
+    pub(super) reception: Arc<crate::monitor::reception::Tracker>,
+    /// Off by default: older clients do not understand pending historical routes.
+    pub(super) reuse_versions: bool,
+    /// Serializes sync rounds and metadata compaction, not standalone pulls.
     pub sync_gate: Mutex<()>,
     /// Serializes uploader projection preparation/install only; foreground
     /// mutation never takes it. Lock order: commit_gate, state, then pins.
@@ -226,6 +231,8 @@ fn fixture_with(root: &Path, state: Namespace) -> VirtualDrive {
         rclone: "nonexistent-rclone".into(),
         cache: ShardCache::new(root.join("clean-cache"), 1024).unwrap(),
         capacity: Mutex::new(None),
+        reception: Default::default(),
+        reuse_versions: false,
         sync_gate: Mutex::new(()),
         commit_gate: Mutex::new(()),
         pins: Mutex::new(BTreeMap::new()),

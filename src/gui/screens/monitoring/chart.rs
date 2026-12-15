@@ -2,7 +2,7 @@
 //! sparkline and the mirrored history bars (upload above the axis, download
 //! below).
 use super::history::RemoteHistory;
-use super::ring::{unit_points, Ring};
+use super::ring::{Ring, unit_points};
 use crate::gui::theme;
 use eframe::egui;
 
@@ -21,7 +21,7 @@ pub(crate) fn colors(ui: &egui::Ui) -> (egui::Color32, egui::Color32) {
 /// and border; returns the rectangle to draw into.
 fn frame(ui: &mut egui::Ui, height: f32) -> egui::Rect {
     let p = theme::pal(ui);
-    let width = ui.available_width().max(40.0);
+    let width = ui.available_width().max(0.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     ui.painter().rect(
         rect,
@@ -36,6 +36,9 @@ fn frame(ui: &mut egui::Ui, height: f32) -> egui::Rect {
 /// Upload and download rates of the last minutes, scaled to their peak.
 pub(crate) fn sparkline(ui: &mut egui::Ui, ring: Option<&Ring>, now: u64) {
     let rect = frame(ui, SPARKLINE_HEIGHT);
+    if rect.width() <= 12.0 {
+        return;
+    }
     let Some(ring) = ring.filter(|ring| ring.len() > 1) else {
         return;
     };
@@ -64,6 +67,9 @@ pub(crate) fn sparkline(ui: &mut egui::Ui, ring: Option<&Ring>, now: u64) {
 /// download bars down, both scaled to the account's busiest bucket.
 pub(crate) fn history_bars(ui: &mut egui::Ui, history: &RemoteHistory) {
     let rect = frame(ui, BARS_HEIGHT);
+    if rect.width() <= 12.0 {
+        return;
+    }
     let p = theme::pal(ui);
     let (up_color, down_color) = colors(ui);
     let inner = rect.shrink2(egui::vec2(6.0, 4.0));
@@ -81,7 +87,7 @@ pub(crate) fn history_bars(ui: &mut egui::Ui, history: &RemoteHistory) {
         return;
     }
     let step = inner.width() / count as f32;
-    let width = (step - 1.0).max(1.0);
+    let width = (step - 1.0).max(1.0).min(step);
     let half = inner.height() / 2.0 - 1.0;
     for (index, bucket) in history.buckets.iter().enumerate() {
         let left = inner.left() + index as f32 * step;
@@ -100,7 +106,10 @@ pub(crate) fn history_bars(ui: &mut egui::Ui, history: &RemoteHistory) {
                 (middle, middle + height)
             };
             ui.painter().rect_filled(
-                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + width, bottom)),
+                egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2((left + width).min(inner.right()), bottom),
+                ),
                 egui::CornerRadius::ZERO,
                 color,
             );

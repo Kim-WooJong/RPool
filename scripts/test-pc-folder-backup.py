@@ -94,6 +94,15 @@ def main():
         second = create(2, 1)
         assert len(blob_ids()) == 5
         assert run(backup + ["list"], env).splitlines() == [second, first]
+        # Read-only checks never change either snapshot or create a new one.
+        assert f"snapshot={second} payloads_readable=true" in run(backup + ["verify", "latest"], env)
+        preview = run(backup + ["retention-preview", "--keep-last", "1", "--max-logical-bytes", "1"], env)
+        assert "review_count=1 deleted=0" in preview and f"review_snapshot={first}" in preview
+        assert f"review_snapshot={second}" not in preview
+        run(backup + ["run-due", source, "--since-unix", "1"], env, expect=False,
+            failure_contains="run-due requires --sftp-routes")
+        assert run(backup + ["list"], env).splitlines() == [second, first]
+        print("PASS: latest payload verification, non-destructive retention and strict scheduling boundary")
         assert not list(source.rglob("*.rpool*"))
         print("PASS: same-size/same-mtime edit and additions upload; rename reuses; delete is not mirrored")
 

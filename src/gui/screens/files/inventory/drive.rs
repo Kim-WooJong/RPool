@@ -82,18 +82,45 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, form: &mut DriveForm, rclone: &str) {
     } else {
         tr("Search this folder…")
     };
-    ui.add(
-        egui::TextEdit::singleline(&mut form.query)
-            .hint_text(hint)
-            .desired_width(200.0),
-    );
+    let mut changed = ui
+        .add(
+            egui::TextEdit::singleline(&mut form.query)
+                .hint_text(hint)
+                .desired_width(200.0),
+        )
+        .changed();
     if !form.query.is_empty() && ui.button(tr("Clear")).clicked() {
         form.query.clear();
+        changed = true;
     }
-    ui.checkbox(&mut form.explorer.search_all, tr("Search all folders"))
+    changed |= ui
+        .checkbox(&mut form.explorer.search_all, tr("Search all folders"))
         .on_hover_text(tr(
             "Search the whole drive by name instead of the current folder.",
-        ));
+        ))
+        .changed();
+    super::filters::search_help(ui, true);
+    match super::query::Query::parse(&form.query) {
+        None => {
+            ui.label(tr("Invalid search filter or range. See Search tips."));
+        }
+        Some(q) if !q.duplicates => {
+            if ui.button(tr("Find duplicates")).clicked() {
+                if !form.query.is_empty() {
+                    form.query.push(' ');
+                }
+                form.query.push_str("dup:yes");
+                changed = true;
+            }
+        }
+        Some(_) => {}
+    }
+    if changed {
+        let parts = form.parts();
+        if let Some(DriveLoad::Ready(tree)) = parts.load {
+            parts.explorer.filter_selection(tree, parts.query);
+        }
+    }
     let view = &mut form.explorer.view;
     ui.selectable_value(view, ViewMode::List, format!("☰ {}", tr("List")));
     ui.selectable_value(view, ViewMode::Icons, format!("▦ {}", tr("Icons")));
@@ -104,6 +131,11 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, form: &mut DriveForm, rclone: &str) {
             ui.label(tr("Loading…"));
             return;
         }
+    }
+    // Frame-based badges do not reserve their padded width before wrapping.
+    // Leave room for the longest localized state after a populated search box.
+    if form.current().is_some() && ui.available_rect_before_wrap().width() < 128.0 {
+        ui.end_row();
     }
     match form.current() {
         Some(DriveLoad::Ready(tree)) if tree.mode == "none" => {
@@ -263,7 +295,10 @@ fn drive_view(
             });
     }
     if tree.nodes.is_empty() && history.versions.is_none() {
-        theme::hint(ui, tr("The drive is empty."));
+        theme::card(ui).show(ui, |ui| {
+            ui.strong(tr("The drive is empty."));
+            theme::hint(ui, tr("Add files in the mounted drive, finish syncing, then refresh this list."));
+        });
         return;
     }
     let width = ui.available_width();

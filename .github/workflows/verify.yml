@@ -51,7 +51,25 @@ jobs:
       - name: Local crypt compatibility
         run: cargo test --locked --bin rpool crypt::oracle -- --ignored --test-threads=1
       - name: Local encrypted core sync
-        run: cargo test --locked --bin rpool mount::native_sync_tests -- --ignored --test-threads=1
+        # These two fixtures each bind a process-wide daemon to their own config.
+        # Both are mandatory in fresh processes in the step below.
+        run: >-
+          cargo test --locked --bin rpool mount::native_sync_tests -- --ignored --test-threads=1
+          --skip mount::native_sync_tests::publication::packed_small_file_publication_benchmark
+          --skip mount::native_sync_tests::publication::native_publication_batch_refuses_corrupt_replica_before_children
+      - name: Isolated publication and shared collections
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in \
+            mount::native_sync_tests::publication::packed_small_file_publication_benchmark \
+            mount::native_sync_tests::publication::native_publication_batch_refuses_corrupt_replica_before_children \
+            collections::tests::two_classifications_share_one_original_across_independent_pcs \
+            collections::tests::a_record_on_one_replica_blocks_changes_until_repaired
+          do
+            cargo test --locked --bin rpool "$test" -- --exact --ignored --test-threads=1 | tee target/isolated-test.log
+            grep -F 'test result: ok. 1 passed; 0 failed;' target/isolated-test.log
+          done
       - name: Local encrypted conflict resolution
         run: cargo test --locked --bin rpool drive_history::rclone_tests::conflict_resolution_publishes_a_verified_choice_to_a_second_workspace -- --exact --ignored --test-threads=1
       - name: Native release binaries

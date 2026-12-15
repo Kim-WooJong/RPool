@@ -20,6 +20,10 @@ pub(crate) mod reference;
 pub(crate) mod registry;
 mod remote_config;
 pub(crate) mod scheduler;
+/// Candidate strict create-only SFTP backend and transport.
+pub(crate) mod sftp_atomic;
+mod sftp_publish;
+pub(crate) mod sftp_ssh;
 pub(crate) mod source;
 pub(crate) mod stored_hash;
 pub(crate) mod traits;

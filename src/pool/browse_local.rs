@@ -32,6 +32,7 @@ impl MountedStamp {
 
 pub(crate) enum MountedRead {
     Absent,
+    Ambiguous,
     Unchanged,
     Busy,
     Changed(PoolBrowse, MountedStamp),
@@ -61,11 +62,10 @@ pub(crate) fn refresh_mounted(
 ) -> anyhow::Result<MountedRead> {
     use crate::monitor::registry;
     let dir = registry::registry_dir()?;
-    let Some(mount) = registry::list_read_only(&dir, registry::pid_alive)
-        .into_iter()
-        .find(|mount| mount.pool == pool)
-    else {
-        return Ok(MountedRead::Absent);
+    let mount = match unique_mount(pool, registry::list_read_only(&dir, registry::presence)) {
+        Ok(Some(mount)) => mount,
+        Ok(None) => return Ok(MountedRead::Absent),
+        Err(()) => return Ok(MountedRead::Ambiguous),
     };
     read_consistent(&mount, previous, || list_mount(&mount))
 }
@@ -107,11 +107,23 @@ fn read_consistent(
 /// The listing of `pool` from a running mount's workspace, or None when no
 /// mount of it runs here or its namespace cannot be read (the caller then
 /// lists the cloud).
-pub(crate) fn browse_mounted(pool: &str) -> Option<PoolBrowse> {
-    let mount = crate::monitor::active_mounts()
-        .into_iter()
-        .find(|m| m.pool == pool)?;
-    list_mount(&mount).map(|(browse, _)| browse)
+pub(crate) fn browse_mounted(pool: &str) -> anyhow::Result<Option<PoolBrowse>> {
+    let mount = unique_mount(pool, crate::monitor::active_mounts())
+        .map_err(|()| anyhow::anyhow!("Multiple workspaces for this pool are mounted; unmount the others before browsing this view"))?;
+    Ok(mount.and_then(|mount| list_mount(&mount).map(|(browse, _)| browse)))
+}
+
+fn unique_mount(
+    pool: &str,
+    mounts: Vec<crate::monitor::model::MountEntry>,
+) -> Result<Option<crate::monitor::model::MountEntry>, ()> {
+    let mut selected = mounts.into_iter().filter(|mount| mount.pool == pool);
+    let first = selected.next();
+    if selected.next().is_some() {
+        Err(())
+    } else {
+        Ok(first)
+    }
 }
 
 fn list_mount(mount: &crate::monitor::model::MountEntry) -> Option<(PoolBrowse, u64)> {
@@ -251,6 +263,7 @@ mod tests {
             frontend: "test".into(),
             pid: 1,
             started_unix: 0,
+            process_identity: None,
         };
         let mut attempts = 0;
         let result = read_consistent(&mount, None, || {

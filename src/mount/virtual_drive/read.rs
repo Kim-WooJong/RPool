@@ -1,6 +1,7 @@
 //! Visible namespace view, local revision leases and revision reads/pins.
 
 use super::*;
+use crate::monitor::phase::{self, Kind};
 
 /// An expected namespace race, not a storage or disk error.
 #[derive(Debug)]
@@ -133,20 +134,29 @@ impl VirtualDrive {
         match revision {
             // Background shard downloads may outlive this call, so they share
             // the reader instead of borrowing it.
-            Revision::Cloud { content, .. } => {
+            Revision::Cloud { id, content } => {
                 if offset >= content.size {
                     return Ok(vec![]);
                 }
                 // A pack member is a window of its archive.
                 let count = (count as u64).min(content.size - offset) as usize;
-                self.cache.read_shared(
+                let timing = (count != 0)
+                    .then(|| phase::meter(&self.reception))
+                    .flatten()
+                    .filter(|meter| meter.claim_first_read(id))
+                    .map(|meter| (meter, std::time::Instant::now()));
+                let result = self.cache.read_shared(
                     &Arc::new(crate::storage::reader::StorageReader::rclone(&self.rclone)),
                     &content.manifest,
                     content.offset() + offset,
                     count,
                     self.policy.workers,
                     self.policy.retries,
-                )
+                );
+                if let Some((meter, start)) = timing {
+                    meter.note(Kind::FirstCloudRead, start.elapsed(), phase::outcome(&result));
+                }
+                result
             }
             Revision::Local { path, size, .. } => {
                 if offset >= *size {
@@ -165,6 +175,10 @@ impl VirtualDrive {
     /// differs from one already served for `path` (DAV range reads never mix
     /// revisions). Called by the DAV filesystem on open.
     pub(crate) fn pin_read(&self, path: &str, revision: &Revision) -> Result<()> {
+        phase::time(&self.reception, Kind::VfsReadPin, || self.pin_read_inner(path, revision))
+    }
+
+    fn pin_read_inner(&self, path: &str, revision: &Revision) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         if !self.pool_sync_roots.is_empty() {
             // Native DAV clients may make independent unconditioned range requests.

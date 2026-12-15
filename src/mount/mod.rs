@@ -5,13 +5,15 @@
 
 mod account_recovery;
 pub(crate) mod adapter;
+pub(crate) mod additional_workspaces;
 pub(crate) mod adoption_fence;
 pub(crate) mod adoption_workspace;
 pub(crate) mod cache_recovery;
 pub(crate) mod capacity;
 pub(crate) mod capacity_balance;
-mod crash;
+pub(crate) mod crash;
 mod dav;
+pub(crate) mod file_times;
 pub(crate) mod drive_generation_read;
 pub(crate) mod drive_generation_write;
 pub(crate) mod drive_references;
@@ -24,25 +26,27 @@ mod add_accounts_tests;
 pub(crate) mod folders;
 pub(crate) mod history_bridge;
 mod incremental;
+pub(crate) mod version_reuse;
+pub(crate) mod offline;
 pub(crate) mod layout_refresh;
 mod lifecycle;
 mod maintenance;
 pub(crate) mod metadata_backfill;
 pub(crate) mod metadata_browse;
 mod metadata_cache;
-mod metadata_checkpoint;
-mod metadata_checkpoint_model;
+pub(crate) mod metadata_checkpoint;
+pub(crate) mod metadata_checkpoint_model;
 pub(crate) mod metadata_compaction;
 mod metadata_dir;
 pub(crate) mod metadata_limits;
 pub(crate) mod metadata_pool;
 #[cfg(test)]
 mod metadata_tests;
+pub(crate) mod move_lineage;
 pub(crate) mod namespace;
 mod native_ancestry;
-pub(crate) mod peer_projection;
 mod path_projection;
-pub(crate) mod move_lineage;
+pub(crate) mod peer_projection;
 pub(crate) mod pool_sync;
 mod pool_transition;
 pub(crate) mod rclone_import;
@@ -60,7 +64,7 @@ pub(crate) use shared_model::PackSlice;
 #[cfg(test)]
 pub(crate) use shared_model::{Content as TestContent, Event as TestEvent};
 mod publisher;
-mod shared_transport;
+pub(crate) mod shared_transport;
 mod upload;
 mod upload_worker;
 /// The mounted drive itself (`VirtualDrive`): open/read/write/rename,
@@ -83,8 +87,24 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         anyhow::bail!("--recovery-skip-remote requires --account-recovery-from");
     }
     if args.apply_pool_changes {
+        let config = crate::config::app_config_dir()?;
+        let _additional_gate =
+            crate::login_mount::additional_mount_gate(&config, &args.pool, true)?;
+        let _additional_workspaces =
+            additional_workspaces::protect_inactive(&config, &args.pool, Some(&args.workspace))?;
+        if additional_workspaces::is_tracked(&config, &args.pool, &args.workspace)? {
+            additional_workspaces::remember(&config, &args.pool, &args.workspace)?;
+        }
         return pool_transition::run(rclone, &args);
     }
+    let config = crate::config::app_config_dir()?;
+    let _additional_gate = if args.additional_gui_mount {
+        Some(crate::login_mount::additional_mount_gate(
+            &config, &args.pool, false,
+        )?)
+    } else {
+        None
+    };
     // Manual mounts can coexist across different workspaces. An automatic
     // mount excludes all other mounts of the same pool for its lifetime.
     let _login_gate = if args.mountpoint.is_some()
@@ -105,6 +125,17 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         anyhow::bail!("Login mount cannot create a workspace");
     }
     let _transition_lock = pool_transition::lock_workspace_transition(&args.workspace)?;
+    let tracked = args.additional_gui_mount
+        || additional_workspaces::is_tracked(&config, &args.pool, &args.workspace)?;
+    // Check under the workspace lock: an extra run might have registered this
+    // workspace since the command began. Both lock acquisitions are nonblocking.
+    let _reopen_gate = if tracked && !args.additional_gui_mount {
+        Some(crate::login_mount::additional_mount_gate(
+            &config, &args.pool, false,
+        )?)
+    } else {
+        None
+    };
     if args.login_mount {
         crate::login_mount::authorize(&args, rclone)?;
     }
@@ -113,7 +144,17 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         return account_recovery::run(rclone, &args);
     }
     crate::storage::admin::domains::update(&args.capacity_domain, &args.failure_domain)?;
-    virtual_drive::run(rclone, args)
+    let target = tracked.then(|| (args.pool.clone(), args.workspace.clone()));
+    let result = virtual_drive::run(rclone, args, tracked.then_some(config.as_path()));
+    if result.is_ok() {
+        if let Some((pool, workspace)) = target {
+            match additional_workspaces::settle(&config, &pool, &workspace) {
+                Ok(()) => println!("Additional workspace checked: no unprotected local changes; safe to retire this workspace."),
+                Err(error) => eprintln!("Additional workspace still protects local data; cleanup is deferred: {error:#}"),
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@ pub(crate) mod integrity;
 /// Metadata tab: manifest tools and the inventory.
 #[path = "metadata/mod.rs"]
 pub(crate) mod metadata;
+pub(crate) mod routines;
+pub(crate) mod protection;
 
 pub(crate) use diagnostics::SystemForm;
 pub(crate) use integrity::IntegrityForm;
@@ -27,6 +29,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         ui,
         &mut state.maintenance_section,
         &[
+            (MaintenanceSection::Protection, tr("Protection center")),
             (MaintenanceSection::Archive, tr("Archive check")),
             (MaintenanceSection::Integrity, tr("Integrity")),
             (MaintenanceSection::Metadata, tr("Metadata")),
@@ -34,6 +37,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
         ],
     );
     match state.maintenance_section {
+        MaintenanceSection::Protection => protection::show(ui, state, task),
         MaintenanceSection::Archive => {
             crate::gui::theme::page_body(ui, "health-archive", |ui| {
                 crate::gui::screens::files::verify::show(ui, state, task);
@@ -51,6 +55,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
 /// and the inventory after an inventory rebuild, and sets the section's notice.
 /// Called by the app when the task runner reports a finished job.
 pub(crate) fn handle_task_completion(state: &mut GuiState, task: &TaskRunner, status: JobStatus) {
+    state.routines.complete(task, status);
     let Some(last) = task.last_task() else {
         return;
     };

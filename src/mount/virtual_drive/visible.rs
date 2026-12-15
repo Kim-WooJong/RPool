@@ -195,6 +195,19 @@ pub(crate) struct VisibleView {
 }
 
 impl VisibleView {
+    /// Preserve the same pending overlay and pins as `file` for timestamp evidence.
+    pub(crate) fn file_time(&self, path: &str) -> Option<crate::mount::file_times::Evidence<'_>> {
+        use crate::mount::file_times::Evidence;
+        if let Some(pinned) = &self.pinned {
+            return pinned.get(path).map(Evidence::of);
+        }
+        match self.pending.last.get(path) {
+            Some(Some(entry)) => Some(Evidence::Spool { id: &entry.id, image: &entry.path }),
+            Some(None) => None,
+            None => self.projection.files.get(path).map(Evidence::of),
+        }
+    }
+
     pub(in crate::mount) fn event_path<'a>(&'a self, path: &'a str) -> Option<&'a str> {
         if let Some(pending) = self.pending.last.get(path) {
             return pending.as_ref().map(|entry| entry.event_path.as_str());

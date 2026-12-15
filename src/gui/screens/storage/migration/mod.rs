@@ -1,21 +1,28 @@
 //! Storage › Account changes › Pool change migration: plan what moves when
 //! a pool's accounts or coding change, review it, run it (pause / resume
 //! from any PC), adopt the migrated drive, clean up replaced data and list the
-//! files that cannot be recovered. Mirrors
+//! files that cannot be recovered. A single workflow strip (flow_view) shows
+//! where the migration is and what is next; the review step compares
+//! strategies (review_panel, strategy_view) and folds the technical details. Mirrors
 //! `rpool pool migrate plan|run|status|adopt|lost|abandon|retire|restore`.
 mod adopt_step;
 pub(crate) mod cleanup_state;
 mod cleanup_step;
 #[cfg(test)]
 pub(crate) mod cleanup_tests;
+mod disk_change;
 mod drive_part;
 mod discard_copies;
+mod flow_view;
+mod intent_view;
 mod live_controls;
 mod lost;
 mod plan_step;
+mod review_panel;
 mod review_step;
 mod run_step;
 pub(crate) mod state;
+mod strategy_view;
 #[cfg(test)]
 pub(crate) mod tests;
 mod transfer_view;
@@ -44,6 +51,8 @@ pub(crate) fn card(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
     if form.status_due(std::time::Instant::now()) {
         form.start_status(&state.settings.rclone);
     }
+    // Frozen plan facts of the recorded migrations, for the resume checks.
+    form.start_briefs_if_needed(&state.settings.rclone);
     if busy || matches!(form.step, Step::Run | Step::Adopt) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(250));
@@ -52,10 +61,14 @@ pub(crate) fn card(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
     theme::card_section(
         ui,
         tr("Pool change migration"),
-        Some(tr("After accounts leave or join a pool, or K / M / shard size / native crypt change: see what moves and how long it takes, then move it. Progress is kept in the cloud so any PC can resume. Nothing is deleted until you clean up in the last step.")),
+        Some(tr("Choose what moves, copy and verify, adopt the drive, then clean up. Progress is kept in the cloud so any PC can resume. Nothing is deleted until you clean up.")),
         |_| {},
         |ui| {
-            steps_bar(ui, state.migration.step);
+            // One strip: where you are in the safe order, what is next and why
+            // something is blocked (replaces the old seven step labels).
+            if state.migration.step != Step::DiscardCopies {
+                flow_view::show(ui, state, task.is_running());
+            }
             if let Some(error) = &state.migration.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -77,33 +90,4 @@ pub(crate) fn card(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunne
             }
         },
     );
-}
-
-/// Numbered step strip "1. Plan › 2. Review › …" with the current step highlighted.
-fn steps_bar(ui: &mut egui::Ui, step: Step) {
-    let p = theme::pal(ui);
-    ui.horizontal_wrapped(|ui| {
-        for (index, (value, label)) in [
-            (Step::Plan, tr("Plan")),
-            (Step::Review, tr("Review")),
-            (Step::Run, tr("Run")),
-            (Step::Adopt, tr("Adopt drive")),
-            (Step::Lost, tr("Lost files")),
-            (Step::Cleanup, tr("Clean up")),
-            (Step::DiscardCopies, tr("Discard unused NEW copies")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index > 0 {
-                ui.label(egui::RichText::new("›").color(p.muted));
-            }
-            let text = egui::RichText::new(format!("{}. {label}", index + 1));
-            ui.label(if value == step {
-                text.strong().color(p.accent)
-            } else {
-                text.color(p.muted)
-            });
-        }
-    });
 }

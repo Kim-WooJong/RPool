@@ -51,6 +51,7 @@ mod application;
 mod backup;
 /// clap definitions of all subcommands and options.
 mod cli;
+mod collections;
 /// Implementations of the CLI subcommands (`put`, `get`, `verify`, …).
 mod commands;
 /// Config directory paths and constants.
@@ -95,6 +96,7 @@ mod prelude;
 mod presentation;
 /// Progress protocol between CLI child processes and the GUI.
 mod progress;
+mod protection;
 /// Provider (cloud account) operations and limits.
 mod provider;
 /// Per-remote default paths ("remote roots").

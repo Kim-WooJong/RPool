@@ -131,6 +131,44 @@ fn verify(
     Ok(Some(Verified::Image(stamp)))
 }
 
+/// Read-only proof of the obsolete local images in a closed workspace.
+pub(crate) fn only_verified_published_images(spool: &Path, state: &Namespace) -> Result<()> {
+    ensure!(
+        spool.symlink_metadata()?.is_dir(),
+        "workspace spool is not a real directory"
+    );
+    for entry in fs::read_dir(spool)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let id = name
+            .to_str()
+            .context("unrecognized workspace spool entry")?;
+        let dir = entry.path();
+        ensure!(
+            entry.file_type()?.is_dir()
+                && id.len() == 64
+                && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "unrecognized workspace spool entry"
+        );
+        let receipt = receipt(state, id, true)
+            .context("workspace spool has no verified published receipt")?;
+        // Recoverable move/staging data is not part of the committed image.
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            ensure!(
+                item.file_type()?.is_file()
+                    && matches!(item.file_name().to_str(), Some("content" | "intent.json")),
+                "additional workspace still has unverified staged spool data"
+            );
+        }
+        ensure!(
+            verify(&dir, id, &receipt, &AtomicBool::new(false))?.is_some(),
+            "additional workspace spool bytes do not match the published receipt"
+        );
+    }
+    Ok(())
+}
+
 /// Drop staging first. A failure on locked staging or content leaves the
 /// receipt for the next attempt, rather than orphaning an image on Windows.
 fn remove_verified(dir: &Path, verified: &Verified) -> Result<()> {

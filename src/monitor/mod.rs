@@ -15,6 +15,10 @@ pub(crate) mod files;
 pub(crate) mod format;
 pub(crate) mod history;
 pub(crate) mod model;
+#[cfg(any(windows, test))]
+mod process_identity;
+pub(crate) mod reception;
+pub(crate) mod phase;
 pub(crate) mod registry;
 pub(crate) mod runtime;
 pub(crate) mod sampler;
@@ -27,7 +31,7 @@ use std::path::Path;
 /// processes are left out and removed), sorted by pool.
 pub(crate) fn active_mounts() -> Vec<MountEntry> {
     match registry::registry_dir() {
-        Ok(dir) => registry::list(&dir, registry::pid_alive),
+        Ok(dir) => registry::list(&dir, registry::presence),
         Err(_) => Vec::new(),
     }
 }
@@ -35,8 +39,8 @@ pub(crate) fn active_mounts() -> Vec<MountEntry> {
 /// The live status of one mount, `None` when missing, unreadable or stale
 /// (not rewritten for [`files::STATUS_STALE_SECONDS`]).
 pub(crate) fn read_status(entry: &MountEntry) -> Option<NetStatus> {
-    let now = crate::storage::rclone::traffic::now_unix();
-    files::read_status_at(Path::new(&entry.workspace), now).filter(|s| s.pool == entry.pool)
+    files::load_status(Path::new(&entry.workspace))
+        .filter(|s| s.matches_mount(entry, crate::storage::rclone::traffic::now_unix()))
 }
 
 /// History points of `workspace` with `minute_unix >= since_unix`, oldest

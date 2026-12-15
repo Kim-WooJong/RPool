@@ -24,10 +24,8 @@ pub(crate) fn show(
         .count();
     let pool_attention = pools_needing_attention(&data.pools, crypt_remotes);
 
-    // Keep Health next to capacity even inside the compact overview pane.
-    // The enclosing overview scroll area provides horizontal overflow if needed.
-    ui.set_min_width(320.0);
-    ui.columns(2, |columns| {
+    let wide = ui.available_width() >= 790.0;
+    ui.columns(if wide { 3 } else { 2 }, |columns| {
         metric(
             &mut columns[0],
             tr("Reported capacity"),
@@ -61,11 +59,17 @@ pub(crate) fn show(
             pool_attention,
             data,
         );
+        if wide { inventory(&mut columns[2], data); }
     });
-    ui.add_space(4.0);
+    if !wide { inventory(ui, data); }
+    theme::hint(ui, tr("Reported totals may include shared quotas. These are not usable pool space or recovery guarantees."));
+    ui.add_space(6.0);
+}
+
+fn inventory(ui: &mut egui::Ui, data: &DashboardData) {
     metric(
         ui,
-        tr("Files"),
+        tr("Stored archives"),
         data.file_count.to_string(),
         Some(trf(
             "{size} logical data",
@@ -73,8 +77,6 @@ pub(crate) fn show(
         )),
     );
 
-    ui.add_space(theme::SECTION_GAP);
-    ui.separator();
 }
 
 /// Health card: Refreshing, Attention (any error or pool needing attention),
@@ -89,8 +91,9 @@ fn health_card(
     data: &DashboardData,
 ) {
     theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.set_min_height(92.0);
-        ui.label(egui::RichText::new(tr("Health")).weak());
+        ui.label(egui::RichText::new(tr("Capacity reports")).weak());
         ui.add_space(4.0);
         if refreshing && reports.is_empty() {
             status_badge(ui, tr("Refreshing"), StatusTone::Neutral);
@@ -103,7 +106,7 @@ fn health_card(
         } else if reports.is_empty() {
             status_badge(ui, tr("Unknown"), StatusTone::Neutral);
         } else {
-            status_badge(ui, tr("Healthy"), StatusTone::Success);
+            status_badge(ui, tr("Reports available"), StatusTone::Info);
         }
         ui.add_space(4.0);
         let reporting = reports.len().saturating_sub(unavailable);
@@ -118,10 +121,12 @@ fn health_card(
 /// A card with a label, a large value and an optional detail line.
 fn metric(ui: &mut egui::Ui, label: &str, value: String, detail: Option<String>) {
     theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.set_min_height(92.0);
         ui.label(egui::RichText::new(label).weak());
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(value).size(20.0).strong());
+        let size = if ui.available_width() < 245.0 { 15.0 } else { 19.0 };
+        ui.add(egui::Label::new(egui::RichText::new(&value).size(size).strong()).truncate()).on_hover_text(value);
         if let Some(detail) = detail {
             ui.small(detail);
         }
