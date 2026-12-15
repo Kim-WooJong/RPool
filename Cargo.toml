@@ -1,6 +1,6 @@
 [package]
 name = "rpool"
-version = "2.26.0-rc.1"
+version = "2.26.0"
 edition = "2021"
 description = "Parallel sharded storage with Reed-Solomon erasure coding over rclone remotes"
 license = "MIT"
@@ -24,6 +24,8 @@ path = "src/launcher/main.rs"
 # On a Windows build machine without WinFsp (SDK import library), build with
 # `--no-default-features`: that binary mounts through WebDAV only.
 default = ["winfsp"]
+# Not shipped: requires separate pinned destination qualification.
+strict-sftp-candidate = []
 # Native WinFsp frontend (mount milestone M4), default on Windows. Building it
 # needs WinFsp with its SDK import library (MSVC toolchain) on the Windows build
 # machine; the DLL is delay-loaded, so PCs without WinFsp fall back to WebDAV.

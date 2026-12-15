@@ -242,13 +242,15 @@ fn resume_of_a_never_started_plan_has_the_guards_start_has() {
         "no facts yet: blocked"
     );
 
+    let plan = sample_plan("p");
     let failed: Result<PlanBrief, String> = Err("offline".into());
-    let gate_failed = gate(&status, Some(&failed), None, false);
+    // An absent pool is itself a block. Isolate the journal failure here.
+    let gate_failed = gate(&status, Some(&failed), Some(&plan.target), false);
     assert!(!gate_failed.allowed);
     assert!(gate_failed.blocked.unwrap().contains("offline"));
 
-    let plan = sample_plan("p");
     let ok: Result<PlanBrief, String> = Ok(PlanBrief::from_plan(&plan));
+    assert!(!gate(&status, Some(&ok), None, false).allowed);
     assert!(gate(&status, Some(&ok), Some(&plan.target), false).allowed);
 
     let mut stale_plan = plan.clone();
@@ -299,9 +301,13 @@ fn resume_of_a_started_migration_needs_an_acknowledgement_after_a_pool_change() 
     assert!(changed.allowed, "an in-progress run is never stranded");
     assert!(changed.needs_ack);
     let same = gate(&status, Some(&brief), Some(&plan.target), false);
-    assert!(!same.needs_ack);
-    // Without facts a started migration is not blocked (only the ack is skipped).
-    assert!(gate(&status, None, None, false).allowed);
+    assert!(same.allowed && !same.needs_ack);
+    // A missing pool or missing plan cannot establish that destinations match.
+    assert!(!gate(&status, None, None, false).allowed);
+    assert!(!gate(&status, Some(&brief), None, false).allowed);
+    assert!(!gate(&status, None, Some(&plan.target), false).allowed);
+    let failed = Err("offline".to_owned());
+    assert!(!gate(&status, Some(&failed), Some(&plan.target), false).allowed);
 }
 
 #[test]

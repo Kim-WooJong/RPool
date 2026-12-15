@@ -9,7 +9,7 @@
   "Another task is running ({name}). These queries are read-only but share the network; hash checks wait until it ends.": "另一项任务正在运行 ({name})。这些查询只读，但共用网络；哈希校验将在该任务结束后开始。",
   "Archive {n} in this report · {kind}": "本报告中的归档 {n} · {kind}",
   "Armed in this session": "本次会话中已启用",
-  "Arrange periodic backup, verification and restore drills. Schedules run only while this app stays open.": "安排定期备份、验证和恢复演练。计划仅在此应用保持打开时执行。",
+  "Schedule backup verification, integrity checks and restore drills. Schedules run only while this app stays open.": "安排备份验证、完整性检查和恢复演练。计划仅在此应用保持打开时执行。",
   "Backup check receipts": "备份检查凭据",
   "Backup checks and restore drills": "备份检查和恢复演练",
   "Backup name": "备份名称",

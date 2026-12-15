@@ -347,7 +347,7 @@ fn open_config(path: &Path) -> Result<LocalRoot> {
 
 fn create_child(parent: &LocalRoot, name: &str) -> Result<LocalRoot> {
     let dir = parent.create_child(name)?;
-    disk::verify_private(dir.directory(), true)?;
+    disk::verify_private(dir.directory(), Access::Directory)?;
     disk::sync_dir(parent)?;
     Ok(dir)
 }
@@ -372,7 +372,7 @@ fn set_child(parent: &LocalRoot, name: &str, resume: bool) -> Result<LocalRoot> 
             ensure!(!resume, "no backup run to resume");
             match parent.create_child(name) {
                 Ok(dir) => {
-                    disk::verify_private(dir.directory(), true)?;
+                    disk::verify_private(dir.directory(), Access::Directory)?;
                     dir
                 }
                 Err(error) if io_kind(&error) == Some(io::ErrorKind::AlreadyExists) => {
@@ -398,7 +398,7 @@ enum Access {
 fn open_optional(parent: &LocalRoot, name: &str, access: Access) -> Result<Option<File>> {
     match disk::open(parent, name, access) {
         Ok(file) => {
-            disk::verify_private(&file, matches!(access, Access::Directory))?;
+            disk::verify_private(&file, access)?;
             ensure!(
                 identity(&file)?.0 == identity(parent.directory())?.0,
                 "backup run entry crosses a filesystem boundary"
@@ -425,7 +425,7 @@ fn lock_set(set: &LocalRoot, resume: bool) -> Result<File> {
             if open_optional(set, CURRENT, Access::Read)?.is_none() {
                 match disk::open(set, LOCK, Access::New) {
                     Ok(file) => {
-                        disk::verify_private(&file, false)?;
+                        disk::verify_private(&file, Access::New)?;
                         file
                     }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -482,7 +482,7 @@ fn write_bytes(dir: &LocalRoot, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = disk::open(dir, &temporary, Access::New)
         .context("create private backup journal temporary")?;
     let result = (|| -> Result<()> {
-        disk::verify_private(&file, false)?;
+        disk::verify_private(&file, Access::New)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(windows)]
@@ -544,9 +544,9 @@ mod disk {
         metadata.file_type().is_symlink()
     }
 
-    pub(super) fn verify_private(file: &File, directory: bool) -> Result<()> {
+    pub(super) fn verify_private(file: &File, access: Access) -> Result<()> {
         let md = file.metadata()?;
-        let kind = if directory {
+        let kind = if matches!(access, Access::Directory) {
             md.is_dir()
         } else {
             md.is_file() && md.nlink() == 1
@@ -629,6 +629,7 @@ mod disk {
 #[cfg(windows)]
 mod disk {
     use super::*;
+    use crate::drive_history::export_local::{create_windows_private_file_at, process_user_sid};
     use std::fs::OpenOptions;
     use std::os::windows::{
         ffi::OsStrExt,
@@ -636,7 +637,7 @@ mod disk {
         io::AsRawHandle,
     };
     use std::ptr::{addr_of_mut, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         *,
@@ -646,25 +647,23 @@ mod disk {
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub(super) fn open(dir: &LocalRoot, name: &str, access: Access) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        match access {
-            Access::Lock => {
-                options.write(true);
-            }
-            Access::New => {
-                options.write(true).create_new(true);
-            }
-            Access::Directory | Access::Read => (),
-        }
         // No FILE_SHARE_DELETE: keep the lock name and every open directory pinned.
-        options.open(dir.path().join(name))
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        let path = dir.path().join(name);
+        let write = match access {
+            Access::New => return create_windows_private_file_at(&path, share_mode, flags),
+            Access::Lock => true,
+            Access::Directory | Access::Read => false,
+        };
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .share_mode(share_mode)
+            .custom_flags(flags)
+            .open(path)
     }
 
     pub(super) fn is_link(metadata: &Metadata) -> bool {
@@ -672,8 +671,9 @@ mod disk {
             || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    pub(super) fn verify_private(file: &File, directory: bool) -> Result<()> {
+    pub(super) fn verify_private(file: &File, access: Access) -> Result<()> {
         let md = file.metadata()?;
+        let directory = matches!(access, Access::Directory);
         let kind = if directory { md.is_dir() } else { md.is_file() };
         ensure!(
             kind && !is_link(&md),
@@ -687,7 +687,7 @@ mod disk {
             }
             ensure!(info.nNumberOfLinks == 1, "backup run file has hard links");
         }
-        verify_acl(file, directory)
+        verify_acl(file, access)
     }
 
     struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -695,14 +695,6 @@ mod disk {
         fn drop(&mut self) {
             // SAFETY: released exactly once with the required allocator.
             unsafe { LocalFree(self.0.cast()) };
-        }
-    }
-
-    struct Token(HANDLE);
-    impl Drop for Token {
-        fn drop(&mut self) {
-            // SAFETY: successful OpenProcessToken returned an owned handle.
-            unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -717,7 +709,7 @@ mod disk {
         Ok(sid)
     }
 
-    fn verify_acl(file: &File, directory: bool) -> Result<()> {
+    fn verify_acl(file: &File, access: Access) -> Result<()> {
         let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: outputs borrow the descriptor allocation, owned here on success.
         let status = unsafe {
@@ -740,7 +732,9 @@ mod disk {
             !owner.is_null() && !dacl.is_null(),
             "backup run entry lacks an owner-only ACL"
         );
-        if directory {
+        // Older files may inherit the protected parent ACL. Newly created
+        // files must have their own protected DACL before first use.
+        if matches!(access, Access::Directory | Access::New) {
             let (mut control, mut revision) = (0, 0);
             // SAFETY: the descriptor and both outputs are valid.
             if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) }
@@ -750,35 +744,13 @@ mod disk {
             }
             ensure!(
                 control & SE_DACL_PROTECTED != 0,
-                "backup run directory inherits an untrusted ACL"
+                "backup run entry inherits an untrusted ACL"
             );
         }
-        let mut token = null_mut();
-        // SAFETY: the pseudo handle is valid and token is a writable out pointer.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let token = Token(token);
-        let mut user = [0_usize; 32]; // TOKEN_USER plus a maximum-length SID.
-        let mut size = 0;
-        // SAFETY: user is suitably aligned, writable, and sized as passed.
-        if unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                user.as_mut_ptr().cast(),
-                std::mem::size_of_val(&user) as u32,
-                &mut size,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: success initialized TOKEN_USER with a SID in the buffer.
-        let current = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut current = process_user_sid()?;
         // SAFETY: owner and current are valid SIDs for their owning buffers' lifetimes.
         ensure!(
-            unsafe { EqualSid(owner, current) } != 0,
+            unsafe { EqualSid(owner, current.as_mut_ptr().cast()) } != 0,
             "backup run entry belongs to another user"
         );
         let mut system = known_sid(WinLocalSystemSid)?;
@@ -809,7 +781,7 @@ mod disk {
                 header.AceType == 0 && usize::from(header.AceSize) >= sid_offset + 8,
                 "backup run entry has an unexpected ACL entry"
             ); // ACCESS_ALLOWED_ACE_TYPE
-            if directory {
+            if matches!(access, Access::Directory) {
                 let inherited = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
                 ensure!(
                     u32::from(header.AceFlags) & inherited == inherited,
@@ -882,7 +854,7 @@ mod disk {
     pub(super) fn is_link(md: &Metadata) -> bool {
         md.file_type().is_symlink()
     }
-    pub(super) fn verify_private(_: &File, _: bool) -> Result<()> {
+    pub(super) fn verify_private(_: &File, _: Access) -> Result<()> {
         bail!("backup journal unsupported")
     }
     pub(super) fn sync_dir(_: &LocalRoot) -> io::Result<()> {

@@ -62,6 +62,7 @@ impl<'a> Store<'a> {
 
     /// Resolve explicit SFTP routes. Neither object reads nor writes fall back to rclone.
     pub fn strict(rclone: &'a str, pool: &str, path: &Path) -> Result<Self> {
+        ensure!(super::STRICT_ROUTES, "strict SFTP routes are disabled in this build");
         ensure!(
             cfg!(any(target_os = "linux", target_os = "macos")),
             "fixed SFTP backup routes are supported only on Linux and macOS"

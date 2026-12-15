@@ -9,7 +9,7 @@
   "Another task is running ({name}). These queries are read-only but share the network; hash checks wait until it ends.": "다른 작업({name})이 실행 중이에요. 이 조회는 읽기 전용이지만 네트워크를 함께 쓰므로, 그 작업이 끝난 뒤 해시 검사를 시작해요.",
   "Archive {n} in this report · {kind}": "이 보고서의 아카이브 {n} · {kind}",
   "Armed in this session": "이 세션에서 예약 활성화됨",
-  "Arrange periodic backup, verification and restore drills. Schedules run only while this app stays open.": "정기 백업, 검증, 복원 훈련을 예약해요. 예약 작업은 이 앱이 열려 있을 때만 실행돼요.",
+  "Schedule backup verification, integrity checks and restore drills. Schedules run only while this app stays open.": "백업 검증, 무결성 검사, 복원 훈련을 예약해요. 예약 작업은 이 앱이 열려 있을 때만 실행돼요.",
   "Backup check receipts": "백업 검사 기록",
   "Backup checks and restore drills": "백업 검사 및 복원 훈련",
   "Backup name": "백업 이름",

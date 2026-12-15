@@ -397,7 +397,10 @@ mod tests {
             spool_image(root, INTENT),
             Some(root.join("spool").join(INTENT).join("content"))
         );
-        let upper = INTENT.to_uppercase();
+        // The numeric fixture is unchanged by uppercasing. Exercise a hex letter.
+        let lower = format!("a{}", &INTENT[1..]);
+        assert_eq!(spool_image(root, &lower), Some(root.join("spool").join(&lower).join("content")));
+        let upper = lower.to_ascii_uppercase();
         for bad in ["", "../x", upper.as_str(), &INTENT[1..]] {
             assert_eq!(spool_image(root, bad), None, "{bad:?}");
         }

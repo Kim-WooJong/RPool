@@ -1,6 +1,6 @@
 # Check a backup without overwriting anything
 
-Use a dedicated backup name for each source. For a one-shot external scheduler entry see [the cycle contract](BACKUP_CYCLE.md). A successful cycle is not an integrity check.
+Use a dedicated backup name for each source. See [verification schedules](SESSION_MAINTENANCE.md). The separate [write cycle](BACKUP_CYCLE.md) is for developer builds only. A successful backup is not an integrity check.
 
 ```text
 rpool backup --pool POOL --name NAME list

@@ -535,24 +535,85 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
+pub(crate) fn process_user_sid() -> io::Result<[u32; 17]> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::{
+        CopySid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = null_mut();
+    // SAFETY: the pseudo handle is valid and token is a writable out pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful OpenProcessToken returned an owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.cast()) };
+    let mut user = [0_usize; 32]; // TOKEN_USER plus a maximum-length SID.
+    let mut size = 0;
+    // SAFETY: user is suitably aligned, writable, and sized as passed.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle().cast(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            std::mem::size_of_val(&user) as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut sid = [0_u32; 17]; // SECURITY_MAX_SID_SIZE, suitably aligned.
+    // SAFETY: TOKEN_USER points into user. Copy before that buffer goes away.
+    if unsafe {
+        CopySid(
+            std::mem::size_of_val(&sid) as u32,
+            sid.as_mut_ptr().cast(),
+            (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sid)
+}
+
+#[cfg(windows)]
 fn private_acl<T>(
     text: &str,
-    create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> Result<T>,
-) -> Result<T> {
+    create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::ffi::CStr;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    struct Descriptor(*mut std::ffi::c_void);
-    impl Drop for Descriptor {
+    struct LocalAllocation(*mut std::ffi::c_void);
+    impl Drop for LocalAllocation {
         fn drop(&mut self) {
-            // SAFETY: descriptor was allocated by ConvertStringSecurityDescriptor.
-            unsafe { LocalFree(self.0.cast()) };
+            // SAFETY: both conversion APIs return allocations released by LocalFree.
+            unsafe { LocalFree(self.0) };
         }
     }
-    let acl: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // OW grants rights to the owner but does not select one. The token's
+    // default owner need not be TokenUser, so specify it at creation time.
+    let mut user = process_user_sid()?;
+    let mut owner = null_mut();
+    // SAFETY: user contains a valid SID and owner is a writable out pointer.
+    if unsafe { ConvertSidToStringSidA(user.as_mut_ptr().cast(), &mut owner) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owner = LocalAllocation(owner.cast());
+    // SAFETY: the returned SID string is NUL-terminated ASCII and still owned here.
+    let sid = unsafe { CStr::from_ptr(owner.0.cast()) }
+        .to_str()
+        .map_err(io::Error::other)?;
+    let acl: Vec<u16> = format!("O:{sid}{text}").encode_utf16().chain([0]).collect();
     let mut descriptor = null_mut();
     // SAFETY: ACL is NUL-terminated; descriptor is a writable out pointer.
     if unsafe {
@@ -564,9 +625,9 @@ fn private_acl<T>(
         )
     } == 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
-    let descriptor = Descriptor(descriptor);
+    let descriptor = LocalAllocation(descriptor);
     let security = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -595,48 +656,66 @@ fn create_windows_private_dir_at(path: &Path) -> Result<()> {
     private_acl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", |security| {
         // SAFETY: wide and security descriptor are valid for this entire call.
         if unsafe { CreateDirectoryW(wide.as_ptr(), security) } == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 #[cfg(windows)]
 fn create_windows_private_file(root: &Path) -> Result<tempfile::NamedTempFile> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let path = root.join("payload.tmp");
+    let file = create_windows_private_file_at(
+        &path,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_ATTRIBUTE_NORMAL,
+    )?;
+    Ok(tempfile::NamedTempFile::from_parts(
+        file,
+        tempfile::TempPath::try_from_path(path)?,
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn create_windows_private_file_at(
+    path: &Path,
+    share_mode: u32,
+    flags: u32,
+) -> io::Result<File> {
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
-    };
-    let path = root.join("payload.tmp");
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW};
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
     // Protection belongs to the file itself and is not inherited; moving
     // the file to another directory on this volume preserves that protection.
-    let file = private_acl("D:P(A;;FA;;;OW)(A;;FA;;;SY)", |security| {
+    private_acl("D:P(A;;FA;;;OW)(A;;FA;;;SY)", |security| {
         // SAFETY: wide and security descriptor are valid for this call.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                share_mode,
                 security,
                 CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
+                flags,
                 null_mut(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: successful CreateFileW returns an owned file handle.
         Ok(unsafe { File::from_raw_handle(handle.cast()) })
-    })?;
-    Ok(tempfile::NamedTempFile::from_parts(
-        file,
-        tempfile::TempPath::try_from_path(path)?,
-    ))
+    })
 }
 
 #[cfg(windows)]

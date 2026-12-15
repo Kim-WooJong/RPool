@@ -1,5 +1,8 @@
 # Maintenance → Integrity → Scheduled maintenance
 
+Release builds offer verification, scrubs and restore drills. The strict backup
+schedule and all pinned route fields below are **developer-build only**.
+
 Schedules are opt-in and live only for this running GUI session. No service, OS login task or portable schedule is installed. A review is not an authorization. After **Enable for this session and run when idle**, the first period is due immediately when the GUI task runner is idle. Later periods are aligned to multiples of the interval since the Unix epoch (UTC; 168 hours is not a local Monday). There is no replay of missed periods. Pause stops future starts, not a job already in progress.
 
 - **Strict folder backup** runs `backup run-due` with an absolute source path, a dedicated set and a pinned SFTP routes file. Use only on supported macOS/Linux destinations. Reconciliation of an older ID is not a receipt for the present period. After a successful older resume a subsequent check is due after five minutes. Errors or missing evidence pause this schedule, not a blind retry.

@@ -30,6 +30,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// No runtime switch can activate unqualified routes in a release binary.
+pub(crate) const STRICT_ROUTES: bool = cfg!(all(
+    feature = "strict-sftp-candidate",
+    any(target_os = "macos", target_os = "linux")
+));
+
 /// Command line entry independent from drive versions and workspace backups.
 #[derive(Args, Debug)]
 pub(crate) struct BackupArgs {
@@ -40,7 +46,7 @@ pub(crate) struct BackupArgs {
     #[arg(long)]
     name: String,
     /// Opt in to pinned SFTP publication (required for resume, optional for create).
-    #[arg(long)]
+    #[arg(long, hide = !STRICT_ROUTES)]
     sftp_routes: Option<PathBuf>,
     #[command(subcommand)]
     /// One explicitly requested backup or recovery operation.
@@ -56,11 +62,13 @@ enum BackupCommand {
         source: PathBuf,
     },
     /// Reconcile an interrupted snapshot on the original PC without blind retries.
+    #[command(hide = !STRICT_ROUTES)]
     Resume {
         /// The same local source folder passed to create.
         source: PathBuf,
     },
     /// For a scheduler: reconcile unfinished work or ensure a snapshot since a UTC boundary.
+    #[command(hide = !STRICT_ROUTES)]
     RunDue {
         /// Same dedicated source and strict route set for each invocation.
         source: PathBuf,
@@ -147,6 +155,10 @@ pub(crate) fn is_backup_archive_name(name: &str) -> bool {
 /// Dispatch and print the observed result (an uncertain commit includes its id).
 pub(crate) fn run(rclone: &str, args: BackupArgs) -> Result<()> {
     model::check_job(&args.name)?;
+    ensure!(
+        args.sftp_routes.is_none() || STRICT_ROUTES,
+        "strict SFTP routes are disabled in this build; no legacy fallback"
+    );
     if let BackupCommand::Receipts { limit, last_attempt } = &args.command {
         // Local files only: needs neither rclone nor the pool configuration.
         return check::print_receipts(&args.pool, &args.name, *limit, *last_attempt);

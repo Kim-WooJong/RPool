@@ -101,6 +101,13 @@ def main():
         assert f"review_snapshot={second}" not in preview
         run(backup + ["run-due", source, "--since-unix", "1"], env, expect=False,
             failure_contains="run-due requires --sftp-routes")
+        # The release binary must reject candidate routes before opening them,
+        # without falling through to the legacy writer or creating a snapshot.
+        for action in (["create", source], ["resume", source],
+                       ["run-due", source, "--since-unix", "1"], ["list"]):
+            run(backup + ["--sftp-routes", source / "absent-routes.json"] + action,
+                env, expect=False, failure_contains="strict SFTP routes are disabled in this build")
+        print("PASS: release rejects strict routes without legacy fallback")
         assert run(backup + ["list"], env).splitlines() == [second, first]
         print("PASS: latest payload verification, non-destructive retention and strict scheduling boundary")
         assert not list(source.rglob("*.rpool*"))

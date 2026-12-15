@@ -1,5 +1,8 @@
 # Recovery drill and periodic read-only verification
 
+Release builds use the commands below **without** `--sftp-routes`. The optional
+route argument and `run-due` references apply only to strict development builds.
+
 Two one-shot commands for an external scheduler or the GUI. They never write to
 the pool, delete, prune, scrub, repair, fall back to an older snapshot, or store
 a secret. They are separate from `rpool scrub`, which works on archive manifests

@@ -2,15 +2,15 @@
 
 ## Unreleased
 
-## 2.26.0-rc.1 — 2026-12-16
+## 2.26.0 — 2026-12-16
 
-**Development prerelease. Use a disposable pool and the same RC on all test PCs. The stable release remains v2.25.1.** Do not switch clients with pending writes or treat a test drive as your only backup.
+**Upgrade together:** finish pending writes, check publication and close mounts before upgrading PCs that share a pool. Keep existing workspaces, keys and independent backups.
 
 - **Drive and GUI:** A task-oriented home, independent manual mount sessions with separate workspaces and targets, per-session disconnect, and a protection center. Check upload, metadata publication and reception separately: an empty queue does not confirm delivery to another PC.
 - **Files:** Shared labels and favorites reference an exact published revision without copying or retaining it. Search and inspect duplicates. Offline preparation creates an explicit **plaintext** copy for the app, not an offline OS volume.
 - **Storage:** Updated foreground reads, sequential prefetch and parity downloads, account cooldowns and timing diagnostics. Compare disk-change plans, required transfers and remaining space before rebalancing. Cost-aware placement and historical reuse are opt-in; reuse requires compatible cleanup rules and reliable listings across clients. Bucket reuse does not enable new S3 object creation.
-- **Protection:** Backup verification, restore drills, retention previews and opt-in GUI schedules that last only for the session. The existing flagless backup path is non-resumable. Strict resumable writes require explicit pinned SFTP routes on macOS or Linux, with no legacy fallback. Windows has no strict writer. Qualify every destination separately before use; there is no blanket provider qualification.
-- **Test scope:** CI exercises legacy backups, not end-to-end strict SFTP recovery. Never mix strict and legacy job names: omitting the routes option on `create` selects the legacy writer even for a previously used name. Native CI and local fixtures do not certify real multi-PC delivery, provider performance, interactive GUI behavior or production recovery. See the [GUI guide](https://github.com/Kim-WooJong/RPool/blob/v2.26.0-rc.1/docs/GUI_WORKFLOWS.md), [backup requirements](https://github.com/Kim-WooJong/RPool/blob/v2.26.0-rc.1/docs/PC_FOLDER_BACKUP.md) and [version reuse precautions](https://github.com/Kim-WooJong/RPool/blob/v2.26.0-rc.1/docs/VERSION_REUSE.md).
+- **Protection:** Verify backups, preview retention and rehearse restores. Verification, scrubs and restore drills can be scheduled for the current GUI session. Manual folder backup remains available and is not resumable. Strict SFTP routes, backup `resume` and scheduled backup writes are disabled in the release binaries pending destination qualification. Never reuse a development strict job name for manual backup.
+- **Scope:** Native CI and local fixtures do not certify every provider, interactive GUI behavior, or multi-PC delivery. See the [GUI guide](https://github.com/Kim-WooJong/RPool/blob/v2.26.0/docs/GUI_WORKFLOWS.md), [backup requirements](https://github.com/Kim-WooJong/RPool/blob/v2.26.0/docs/PC_FOLDER_BACKUP.md) and [version reuse precautions](https://github.com/Kim-WooJong/RPool/blob/v2.26.0/docs/VERSION_REUSE.md).
 
 ## 2.25.1 — 2026-12-15
 

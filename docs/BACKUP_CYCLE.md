@@ -1,5 +1,9 @@
 # Periodic PC folder backup with `run-due`
 
+**Development only.** This command requires `strict-sftp-candidate` and is
+disabled in the release binaries. Use manual [folder backup](PC_FOLDER_BACKUP.md)
+and the [verification schedule](SESSION_MAINTENANCE.md) in released builds.
+
 An external scheduler or the [opt-in GUI session](SESSION_MAINTENANCE.md) can
 invoke this one-shot command periodically. RPool does not install an OS
 scheduler, run a background service or persist an armed calendar.

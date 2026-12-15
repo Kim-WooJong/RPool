@@ -9,7 +9,7 @@
   "Another task is running ({name}). These queries are read-only but share the network; hash checks wait until it ends.": "別のタスク ({name}) が実行中です。これらの照会は読み取り専用ですが、同じネットワークを使用するため、ハッシュ検証はタスクの終了を待ちます。",
   "Archive {n} in this report · {kind}": "このレポートのアーカイブ {n} · {kind}",
   "Armed in this session": "このセッションで有効",
-  "Arrange periodic backup, verification and restore drills. Schedules run only while this app stays open.": "バックアップ、検証、復元テストを定期的に実行するよう設定します。スケジュールはこのアプリを開いている間だけ実行されます。",
+  "Schedule backup verification, integrity checks and restore drills. Schedules run only while this app stays open.": "バックアップの検証、整合性チェック、復元テストを予約します。スケジュールはこのアプリを開いている間だけ実行されます。",
   "Backup check receipts": "バックアップ検証の実行記録",
   "Backup checks and restore drills": "バックアップ検証と復元テスト",
   "Backup name": "バックアップ名",

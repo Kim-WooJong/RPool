@@ -535,7 +535,7 @@ impl Panel {
         theme::card_section(
             ui,
             tr("Schedule checks"),
-            Some(tr("Arrange periodic backup, verification and restore drills. Schedules run only while this app stays open.")),
+            Some(tr("Schedule backup verification, integrity checks and restore drills. Schedules run only while this app stays open.")),
             |_| {},
             |ui| {
                 ui.horizontal_wrapped(|ui| {

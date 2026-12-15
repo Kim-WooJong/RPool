@@ -205,6 +205,11 @@ fn inputs(pool: &str) -> Inputs {
     Inputs { pool: pool.into(), ..Inputs::default() }
 }
 
+/// A path that is absolute on the running OS (a drive letter is required on Windows).
+fn abs(unix: &str) -> String {
+    if cfg!(windows) { format!("C:{}", unix.replace('/', "\\")) } else { unix.to_string() }
+}
+
 fn strings(args: &[OsString]) -> Vec<String> {
     args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
 }
@@ -221,9 +226,10 @@ fn requests_cannot_turn_user_text_into_options() {
     let scan = strings(&request::scan_spec(&i).unwrap().args);
     assert_eq!(scan, ["protection", "files", "--check=size", "--", "-odd"]);
 
-    i.history = "/tmp/q.jsonl".into();
+    let history = abs("/tmp/q.jsonl");
+    i.history = history.clone();
     let observe = strings(&request::trend_spec(&i, true).unwrap().args);
-    assert_eq!(observe, ["protection", "trend", "--history=/tmp/q.jsonl", "--observe", "--", "-odd"]);
+    assert_eq!(observe, ["protection".to_string(), "trend".into(), format!("--history={history}"), "--observe".into(), "--".into(), "-odd".into()]);
     let offline = strings(&request::trend_spec(&i, false).unwrap().args);
     assert!(!offline.contains(&"--observe".to_string()));
 }
@@ -235,8 +241,14 @@ fn invalid_inputs_are_rejected_before_any_child_exists() {
     assert!(request::trend_spec(&i, false).is_err());
     i.history = "relative/history.jsonl".into();
     assert!(request::trend_spec(&i, false).is_err());
-    i.history = "/ok/history.jsonl".into();
+    i.history = abs("/ok/history.jsonl");
     assert!(request::trend_spec(&i, false).is_ok());
+    if cfg!(windows) {
+        // rooted but without a drive is not an absolute local path
+        i.history = "/ok/history.jsonl".into();
+        assert!(request::trend_spec(&i, false).is_err());
+        i.history = abs("/ok/history.jsonl");
+    }
     i.workspace = "relative".into();
     assert!(request::scan_spec(&i).is_err());
     i.deep_path = "bad\npath".into();
@@ -257,10 +269,13 @@ fn a_result_belongs_to_exactly_one_selection() {
     let first = Keys::new(&i, "fp1");
     assert_ne!(first.scan, Keys::new(&inputs("b"), "fp1").scan);
     assert_ne!(first.scan, Keys::new(&i, "fp2").scan);
-    // the scan does not depend on the history file, the trend does not depend on the definition
+    // the scan does not depend on the history file; the trend and receipts do depend on the
+    // saved definition (an edited pool must not inherit the old pool's result)
     i.history = "/h".into();
     assert_eq!(first.scan, Keys::new(&i, "fp1").scan);
-    assert_eq!(Keys::new(&i, "fp1").trend, Keys::new(&i, "fp2").trend);
+    assert_ne!(Keys::new(&i, "fp1").trend, Keys::new(&i, "fp2").trend);
+    assert_ne!(Keys::new(&i, "fp1").receipts, Keys::new(&i, "fp2").receipts);
+    assert_ne!(first.trend, Keys::new(&i, "fp1").trend, "the trend is bound to its history file");
     assert_eq!(
         request::mismatch_reason(&first.scan, &Keys::new(&i, "fp2").scan),
         tr("an earlier definition of this pool")

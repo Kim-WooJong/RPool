@@ -5,23 +5,22 @@ remotes. Choose a distinct backup name per PC folder within the pool (1–32
 lowercase ASCII letters, digits or hyphens). Use the same name and folder for
 subsequent runs. No drive mount is needed.
 
-Existing `create`, `list`, and `restore` commands without a route file still use
-the legacy encrypted rclone path on Windows, macOS, and Linux. Legacy `create`
-cannot be resumed. On macOS or Linux, pass a protected SFTP route file to opt
-into resumable strict publication. A failed strict operation never falls back
-to the legacy path. Use a dedicated name for each mode. Omitting the route
-file on `create` explicitly selects the legacy writer, even if a strict run
-under that name is unfinished. Do not mix writers or schedule them together.
+Release binaries support manual `create`, `list`, `restore` and [read-only
+checks](BACKUP_AUDIT.md) through encrypted rclone remotes on Windows, macOS and
+Linux. These writes are not resumable. `--sftp-routes`, `resume` and `run-due`
+are unavailable in this release. Do not reuse a strict development job name
+for manual backup; omitting the route file selects the normal writer.
 
 ```text
 rpool backup --pool MyPool --name pc-documents create "C:\Users\me\Documents\Work"
-rpool backup --pool MyPool --name pc-documents --sftp-routes /path/to/routes.json create /path/to/source
-rpool backup --pool MyPool --name pc-documents --sftp-routes /path/to/routes.json resume /path/to/source
 rpool backup --pool MyPool --name pc-documents list
 rpool backup --pool MyPool --name pc-documents restore SNAPSHOT_ID --to /path/to/new-folder
 ```
 
-### Explicit SFTP support (candidate)
+### Explicit SFTP support (developer builds only)
+
+The `strict-sftp-candidate` build feature is off by default. The following
+protocol notes are for isolated qualification, not released functionality.
 
 The strict writer currently requires macOS or Linux with a pinned OpenSSH
 client, round-robin or free-ratio-unbounded placement, and a complete one-to-one mapping of the pool's
@@ -54,6 +53,8 @@ does not add an outage bound. An archive whose plan is already saved does not
 query quota or change targets on resume; an archive not yet planned uses the
 current verified quota under the original policy.
 
+### Incremental snapshots
+
 The first run stores the regular files and folder tree. Later runs read and
 hash the source files, but reuse identical content from the preceding snapshot
 instead of uploading that file again (even after a rename). Before reusing
@@ -66,7 +67,7 @@ deleting a file from the PC removes it only from future snapshots. Drive trash,
 drive version retention, and drive cleanup do not control these archives.
 
 A snapshot's index is published last, after the referenced file uploads.
-If a run started with explicit `--sftp-routes` is interrupted, use `resume` on
+In **developer builds only**, if a run started with explicit `--sftp-routes` is interrupted, use `resume` on
 the **same PC** with the same `--pool`, `--name`, `--sftp-routes`, source folder,
 route/trust inputs, and encryption configuration.
 Do not delete the protected `backup-runs-v1` folder from RPool's configuration
