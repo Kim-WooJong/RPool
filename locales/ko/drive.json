@@ -1,4 +1,7 @@
 {
+  "Smart read": "스마트 읽기",
+  "Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first.": "스마트 읽기는 다른 저장소에서 조각 전체를 받을 수 있어 요금과 탐색 시간이 늘어날 수 있어요. 사용하려면 ‘필요한 부분만 받기’를 먼저 꺼 주세요.",
+  "Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount.": "동등한 데이터 조각과 패리티 조각의 읽기 원본에 우선순위를 매기고, 선읽기 범위를 자동 조정해요. 다음 마운트부터 적용돼요.",
   "Connections": "연결 현황",
   "Connection settings": "연결 설정",
   "Selected connection": "선택한 연결",

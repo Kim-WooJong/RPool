@@ -176,6 +176,7 @@ impl Sampler {
             publication: None,
             reception: None,
             phase_timing: None,
+            performance: None,
             last_sync_unix,
             alerts,
         };

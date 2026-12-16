@@ -105,6 +105,7 @@ pub(crate) fn family_status(now: u64) -> NetStatus {
             unpublished: Backlog { file_changes: 3, folder_changes: 1 },
         }),
         reception: None,
+        performance: None,
         phase_timing: Some(crate::monitor::phase::Snapshot {
             routes: None,
             rows: vec![
@@ -177,6 +178,7 @@ pub(crate) fn photos_status(now: u64) -> NetStatus {
         publication: None,
         reception: None,
         phase_timing: None,
+        performance: None,
         last_sync_unix: Some(now - 7_200),
         alerts: vec![Alert {
             kind: AlertKind::Stalled,

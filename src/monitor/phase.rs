@@ -134,7 +134,12 @@ pub(crate) fn cli_text(snapshot: Option<&Snapshot>) -> String {
         for (name, row) in [("CLI spawn",r.spawn), ("CLI files-only",r.files_only),
             ("rcd stat",r.rc_stat), ("rcd read",r.rc_read), ("rcd list",r.rc_list), ("rcd upload",r.rc_upload)] {
             if row.calls > 0 {
-                let _ = writeln!(out,"    {name}: {} calls, {} errors, {} fallback, p95 {}",row.calls,row.errors,row.fallback,row.p95());
+                if let Some(o) = row.outcomes {
+                    let _ = writeln!(out, "    {name}: {} calls, {} OK, {} not found, {} existing, {} cancelled, {} denied, {} limited, {} timeout, {} I/O, {} uncertain, {} other, {} fallback, p95 {}", row.calls, o.ok, o.missing, o.existing, o.cancelled, o.denied, o.limited, o.timeout, o.transient, o.unknown, o.other, row.fallback, row.p95());
+                } else {
+                    let note = if name.starts_with("rcd") && row.errors > 0 { " (legacy: includes not found and cancelled)" } else { "" };
+                    let _ = writeln!(out,"    {name}: {} calls, {} errors{note}, {} fallback, p95 {}",row.calls,row.errors,row.fallback,row.p95());
+                }
             }
         }
     }

@@ -1,7 +1,6 @@
 //! Foreground admission and bounded overlap for verified and interactive reads.
 use super::fetch::Job;
 use super::flight::{Outcome, Ready};
-use super::prefetch::Motion;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -19,6 +18,7 @@ impl<'a> Source<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Request<'a> {
     source: Source<'a>,
     manifest: &'a Manifest,
@@ -27,6 +27,29 @@ struct Request<'a> {
     /// Never enabled for a borrowed/verified reader.
     interactive: bool,
     chunks: usize,
+}
+
+/// Remember misses even if admission was deferred or another reader
+/// published the shard between our first lookup and the copy.
+#[derive(Default)]
+struct Demand {
+    flight: Option<Arc<Flight>>,
+    missed: bool,
+}
+
+impl Demand {
+    fn missed() -> Self {
+        Self { flight: None, missed: true }
+    }
+
+    fn record(self, reader: &StorageReader, name: &str, verified: bool) {
+        if let Some(meter) = reader.performance() {
+            meter.cache(verified && !self.missed);
+            if verified {
+                meter.consumed(name);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,8 +115,13 @@ impl ShardCache {
             interactive: false, chunks: 0,
         };
         match source {
-            Source::Inline(_) => self.inner.inline(&request, range, offset, &mut result)?,
-            Source::Shared(_) => {
+            Source::Inline(reader) => {
+                if let Some(meter) = reader.performance() {
+                    meter.window(0, 0);
+                }
+                self.inner.inline(&request, range, offset, &mut result)?;
+            }
+            Source::Shared(reader) => {
                 // VirtualDrive supplies archive offsets, not the PackSlice or
                 // member id. A pack prefix can only restrict speculation; it
                 // never authorizes a read or changes physical cache identity.
@@ -104,22 +132,20 @@ impl ShardCache {
                 };
                 request.interactive = self.inner.serve_prefix && (!pack
                     || self.inner.ranged_only.load(std::sync::atomic::Ordering::Relaxed));
-                let (motion, due) = if policy != Ahead::Off {
-                    self.inner.lock()?.sequential.observe(&key, offset, end, last)
+                let smart = reader.performance().is_some_and(|meter| meter.smart());
+                let window = if policy != Ahead::Off {
+                    self.inner.lock()?.sequential.observe(&key, offset, end, last, smart)
                 } else {
-                    (Motion::Random, false)
+                    prefetch::Window::default()
                 };
                 if policy == Ahead::Normal {
-                    request.chunks = match motion {
-                        Motion::Cold => 1,
-                        Motion::Forward => 2,
-                        Motion::Random => 0,
-                    }.min(request.workers);
+                    request.chunks = window.chunks.min(request.workers);
                 }
-                let width = if !due { 0 } else if policy == Ahead::One { 1 } else {
-                    request.workers.min(MAX_PREFETCH)
-                };
-                self.inner.shared(&request, range, offset, &mut result, &data[last..], width)?;
+                let cap = if policy == Ahead::One { 1 } else { request.workers.min(MAX_PREFETCH) };
+                let following = &data[last..];
+                let width = prefetch::window(following, window.shards.min(cap),
+                    self.inner.limit / PREFETCH_SHARE).count();
+                self.inner.shared(&request, range, offset, &mut result, &following[..width], window.due)?;
             }
         }
         check_read_context(context)?;
@@ -134,8 +160,9 @@ impl Inner {
         }
         let mut st = self.state();
         if st.helpers >= (workers - 1).min(MAX_PREFETCH) || st.waiting != 0 || st.recovering
-            || st.flights.len() >= workers || st.index.contains(&entry_name(b))
+            || st.flights.len() >= workers
             || st.index.kept().saturating_add(st.index.reserved()) > self.limit / 2
+            || st.index.contains(&entry_name(b))
         {
             return None;
         }
@@ -155,19 +182,23 @@ impl Inner {
     ) -> Result<()> {
         let end = offset + out.len() as u64;
         let mut i = 0;
+        let mut pending = Demand::default();
         while i < range.len() {
             let a = range[i];
             let start = offset.max(a.offset);
             let left = (start - offset) as usize;
             let middle = (end.min(a.offset + a.size) - offset) as usize;
+            let mut following = Demand::default();
             if let Some(&b) = range.get(i + 1) {
                 if let Some(_permit) = self.helper(a, b, req.workers) {
+                    // The permit already observed b absent from the index.
+                    // A racing publication before the worker runs is a miss.
                     let right = (end.min(b.offset + b.size) - offset) as usize;
                     let (first, second) = out[left..right].split_at_mut(middle - left);
                     let pair = std::thread::scope(|scope| -> Option<Result<()>> {
                         let worker = std::thread::Builder::new().name("rpool-verified-next".into())
-                            .spawn_scoped(scope, move || self.read_shard(req, b, 0, second, None)).ok()?;
-                        let current = self.read_shard(req, a, start - a.offset, first, None);
+                            .spawn_scoped(scope, move || self.read_shard(req, b, 0, second, Demand::missed())).ok()?;
+                        let current = self.read_shard(req, a, start - a.offset, first, std::mem::take(&mut pending));
                         let next = worker.join().unwrap_or_else(|_| Err(anyhow!("verified read worker panicked")));
                         Some(current.and(next))
                     });
@@ -177,9 +208,11 @@ impl Inner {
                         continue;
                     }
                     // Thread creation failed before either slice was touched.
+                    following = Demand::missed();
                 }
             }
-            self.read_shard(req, a, start - a.offset, &mut out[left..middle], None)?;
+            self.read_shard(req, a, start - a.offset, &mut out[left..middle], pending)?;
+            pending = following;
             i += 1;
         }
         Ok(())
@@ -195,23 +228,34 @@ impl Inner {
         offset: u64,
         out: &mut [u8],
         following: &[&Shard],
-        width: usize,
+        due: bool,
     ) -> Result<()> {
         let end = offset + out.len() as u64;
-        let mut planned = false;
+        let mut planned = !due || following.is_empty();
+        let reader = req.source.reader();
         // At most workers - 1 handles. Preserve even fast failures until the
         // caller reaches that slice, rather than reissuing a retired demand.
-        let mut scheduled = BTreeMap::new();
+        let mut scheduled = BTreeMap::<usize, Demand>::new();
         for (i, &s) in range.iter().enumerate() {
             let start = offset.max(s.offset);
             let within = start - s.offset;
-            let current = if let Some(flight) = scheduled.remove(&i) {
-                Some(flight)
-            } else if req.interactive && self.seek_only(within) {
-                None
-            } else {
-                self.start(req, s, Priority::Now)?
-            };
+            // Check the requested shard, not the owner of a shared flight.
+            let mut slice = *req;
+            slice.interactive = req.interactive && !reader.smart_equivalents(req.manifest, s);
+            if i == 0 {
+                if let Some(meter) = reader.performance() {
+                    // Only the first slice can begin far enough into a shard
+                    // to use ranged reads. Report width, not replan pulses.
+                    let chunks = if slice.interactive && within >= ranged::NEAR {
+                        ranged::ahead_width(s.size, end - s.offset, slice.chunks)
+                    } else { 0 };
+                    meter.window(following.len(), chunks);
+                }
+            }
+            let mut current = scheduled.remove(&i).unwrap_or_default();
+            if !(slice.interactive && self.seek_only(within)) {
+                self.start(&slice, s, Priority::Now, &mut current)?;
+            }
             let mut bytes = s.size;
             let mut through = i + 1;
             for &next in range[i + 1..].iter().take(req.workers - 1) {
@@ -219,14 +263,10 @@ impl Inner {
                 if bytes > self.limit / 2 {
                     break;
                 }
-                if let std::collections::btree_map::Entry::Vacant(slot) = scheduled.entry(through) {
-                    if let Some(flight) = self.start(req, next, Priority::Next)? {
-                        slot.insert(flight);
-                    }
-                }
+                self.start(req, next, Priority::Next, scheduled.entry(through).or_default())?;
                 through += 1;
             }
-            if !planned && width > 0 && through == range.len() {
+            if !planned && through == range.len() {
                 // If the demand pipeline still occupies every slot, try
                 // again after copying the current part of this same read.
                 let room = {
@@ -234,16 +274,17 @@ impl Inner {
                     st.flights.len().saturating_sub(st.prefetching) < req.workers
                 };
                 planned = room;
-                let count = if room { width } else { 0 };
-                for next in prefetch::window(following, count, self.limit / PREFETCH_SHARE) {
-                    if self.start(req, next, Priority::Ahead).is_err() {
-                        break;
+                if room {
+                    for &next in following {
+                        if self.start(req, next, Priority::Ahead, &mut Demand::default()).is_err() {
+                            break;
+                        }
                     }
                 }
             }
             let left = (start - offset) as usize;
             let right = (end.min(s.offset + s.size) - offset) as usize;
-            self.read_shard(req, s, within, &mut out[left..right], current)?;
+            self.read_shard(&slice, s, within, &mut out[left..right], current)?;
         }
         Ok(())
     }
@@ -255,25 +296,35 @@ impl Inner {
         req: &Request<'_>,
         s: &Shard,
         priority: Priority,
-    ) -> Result<Option<Arc<Flight>>> {
+        pending: &mut Demand,
+    ) -> Result<()> {
+        if pending.flight.is_some() {
+            return Ok(());
+        }
         check_name(s)?;
         let context = req.source.reader().operation_context();
         let name = entry_name(s);
         let mode = if priority == Priority::Ahead { Admission::Prefetch } else { Admission::Demand };
+        if mode == Admission::Prefetch && req.source.reader().performance().is_some_and(|m| m.cooling(s)) {
+            return Ok(());
+        }
         let deadline = Instant::now() + SPACE_WAIT;
         let mut st = self.lock()?;
         let mut prepared = None;
         let job = loop {
             check_read_context(context)?;
             if let Some(flight) = st.flights.get(&name) {
-                return Ok(Some(Arc::clone(flight)));
+                pending.missed = true;
+                pending.flight = Some(Arc::clone(flight));
+                return Ok(());
             }
             if st.index.contains(&name) {
-                return Ok(None);
+                return Ok(());
             }
+            pending.missed = true;
             let demand = st.flights.len().saturating_sub(st.prefetching);
             if priority != Priority::Now && (st.waiting != 0 || st.recovering) {
-                return Ok(None);
+                return Ok(());
             }
             if mode == Admission::Prefetch {
                 let bytes = st.flights.values().filter(|f| f.mode == Admission::Prefetch)
@@ -281,11 +332,11 @@ impl Inner {
                 if st.prefetching >= req.workers.min(MAX_PREFETCH)
                     || bytes > self.limit / PREFETCH_SHARE || demand >= req.workers
                 {
-                    return Ok(None);
+                    return Ok(());
                 }
             } else if demand >= req.workers {
                 if priority != Priority::Now {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -300,7 +351,7 @@ impl Inner {
             // Group manifest construction can hash and allocate. Recheck
             // admission after preparing it outside the state mutex.
             drop(st);
-            prepared = Some(Job::new(req.manifest, s, mode, req.workers, req.retries)?);
+            prepared = Some(Job::new(req.manifest, s, mode, req.workers, req.retries, req.source.reader())?);
             st = self.lock()?;
         };
         let flight = Arc::new(Flight::new(mode, s.size));
@@ -317,13 +368,15 @@ impl Inner {
                     .spawn(move || { let _ = inner.run(&reader, &job, &running); });
                 if let Err(error) = spawned {
                     self.retire(s, &flight, Outcome::Failed {
+                        cause: None,
                         message: format!("{error:#}"), retry: mode == Admission::Prefetch,
                     });
                     return Err(error.into());
                 }
             }
         }
-        Ok(Some(flight))
+        pending.flight = Some(flight);
+        Ok(())
     }
 
     fn read_shard(
@@ -332,7 +385,7 @@ impl Inner {
         s: &Shard,
         within: u64,
         out: &mut [u8],
-        mut current: Option<Arc<Flight>>,
+        mut current: Demand,
     ) -> Result<()> {
         enum Step {
             Cached,
@@ -340,12 +393,13 @@ impl Inner {
             Missing,
         }
         let name = entry_name(s);
-        let context = req.source.reader().operation_context();
+        let reader = req.source.reader();
+        let context = reader.operation_context();
         let end = within + out.len() as u64;
         let mut allow_range = req.interactive;
         for _ in 0..8 {
             check_read_context(context)?;
-            let step = if let Some(flight) = current.take() {
+            let step = if let Some(flight) = current.flight.take() {
                 Step::Join(flight)
             } else {
                 let mut st = self.lock()?;
@@ -369,26 +423,32 @@ impl Inner {
                     drop(st);
                     self.space.notify_all();
                     if copied? {
+                        current.record(reader, &name, true);
                         return Ok(());
                     }
+                    current.missed = true;
                 }
                 Step::Missing => {
+                    current.missed = true;
                     if let Source::Shared(reader) = req.source {
                         if allow_range && self.seek_only(within) {
                             if self.windows.read(reader, &name, s, within, out, req.retries, req.chunks, None)? {
+                                current.record(reader, &name, false);
                                 return Ok(());
                             }
                             // Never repeat a failed range in the Join branch.
                             allow_range = false;
                         }
                     }
-                    current = self.start(req, s, Priority::Now)?;
+                    self.start(req, s, Priority::Now, &mut current)?;
                 }
                 Step::Join(flight) => {
+                    current.missed = true;
                     if let Source::Shared(reader) = req.source {
                         if allow_range && within >= flight.written().saturating_add(ranged::NEAR) {
                             if self.windows.read(reader, &name, s, within, out, req.retries, req.chunks, Some(&flight))? {
                                 flight.mark_served();
+                                current.record(reader, &name, false);
                                 return Ok(());
                             }
                             allow_range = false;
@@ -397,10 +457,15 @@ impl Inner {
                     match flight.wait(end, req.interactive && allow_range && end < s.size, context)? {
                         Ready::Prefix(file) => {
                             crate::utils::read_exact_at(&file, out, within)?;
+                            current.record(reader, &name, false);
                             return Ok(());
                         }
                         Ready::Done(Outcome::Published) => {}
                         Ready::Done(Outcome::Failed { retry: true, .. }) => allow_range = false,
+                        Ready::Done(Outcome::Failed { cause: Some(error), message, .. }) => {
+                            if message == error.to_string() { return Err(error.into()); }
+                            return Err(anyhow::Error::from(error).context(message));
+                        }
                         Ready::Done(Outcome::Failed { message, .. }) => bail!("{message}"),
                     }
                 }

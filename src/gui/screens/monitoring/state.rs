@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "poll.rs"]
+mod poll;
+
 /// How often the list of running mounts is re-read.
 pub(crate) const MOUNTS_EVERY: Duration = Duration::from_secs(2);
 /// How often each mount's live status is re-read (also the app's wake-up
@@ -28,6 +31,8 @@ pub(crate) enum CardTab {
     Queue,
     /// Per-phase duration observations.
     Phases,
+    /// Performance observations for this run.
+    Performance,
     /// History bar charts.
     History,
 }
@@ -40,12 +45,16 @@ pub(crate) struct MountLive {
     pub status: Option<NetStatus>,
     /// Live samples per remote address.
     pub rings: BTreeMap<String, Ring>,
+    /// Aggregate of distinct transfer counter aliases for this run only.
+    pub(super) transfer_trend: Ring,
     /// Selected card tab.
     pub tab: CardTab,
     /// Selected history range.
     pub range: Range,
     /// History chart of `range` and its loading state.
     pub history: HistoryState,
+    // Keep the high-water mark even across a failed status read.
+    last_sample: Option<u64>,
 }
 
 impl MountLive {
@@ -55,15 +64,28 @@ impl MountLive {
             entry,
             status: None,
             rings: BTreeMap::new(),
+            transfer_trend: Ring::default(),
             tab: CardTab::default(),
             range: Range::default(),
             history: HistoryState::default(),
+            last_sample: None,
         }
     }
 
     /// Stores a newly read status and appends its rates to the rings.
     pub(crate) fn record(&mut self, status: Option<NetStatus>) {
-        if let Some(status) = &status {
+        let status = status.filter(|s| {
+            s.matches_mount(&self.entry, s.updated_unix)
+                && self.last_sample.is_none_or(|last| s.updated_unix >= last)
+        });
+        if let Some(status) = status.as_ref().filter(|s| self.last_sample != Some(s.updated_unix)) {
+            self.last_sample = Some(status.updated_unix);
+            let totals = super::view_model::NetworkTotals::from_remotes(&status.remotes);
+            self.transfer_trend.push(Sample {
+                unix: status.updated_unix,
+                up: totals.upload_10s,
+                down: totals.download_10s,
+            });
             for remote in &status.remotes {
                 self.rings
                     .entry(remote.remote.clone())
@@ -90,6 +112,7 @@ pub(crate) struct MonitoringState {
     mounts_read: Option<Instant>,
     /// When the statuses were last read.
     status_read: Option<Instant>,
+    pending: Option<poll::Pending>,
 }
 
 impl Default for MonitoringState {
@@ -111,29 +134,13 @@ impl MonitoringState {
             mounts: Vec::new(),
             mounts_read: None,
             status_read: None,
+            pending: None,
         }
     }
 
-    /// Re-reads what is due at `now`. Cheap: a registry folder and one small
-    /// JSON file per mount.
+    /// Never wait for a live read, including while draining history results.
     pub(crate) fn poll(&mut self, now: Instant) {
-        if self
-            .mounts_read
-            .is_none_or(|at| now.duration_since(at) >= MOUNTS_EVERY)
-        {
-            self.mounts_read = Some(now);
-            self.reconcile(self.source.active_mounts());
-        }
-        if self
-            .status_read
-            .is_none_or(|at| now.duration_since(at) >= STATUS_EVERY)
-        {
-            self.status_read = Some(now);
-            for mount in &mut self.mounts {
-                let status = self.source.read_status(&mount.entry);
-                mount.record(status);
-            }
-        }
+        self.poll_current(now);
         for mount in &mut self.mounts {
             mount.history.poll(now);
         }
@@ -142,19 +149,22 @@ impl MonitoringState {
     /// Keeps cards (and their samples) of mounts still running, adds new
     /// ones in registry order and drops ended ones.
     pub(crate) fn reconcile(&mut self, entries: Vec<MountEntry>) {
+        self.replace_entries(entries, self.source.is_fixture());
+    }
+
+    fn replace_entries(&mut self, entries: Vec<MountEntry>, read_new: bool) {
+        if let Some(pending) = &mut self.pending {
+            pending.invalidated = true;
+        }
         let mut old: Vec<MountLive> = std::mem::take(&mut self.mounts);
         for entry in entries {
-            let mount = match old.iter().position(|m| m.entry.id == entry.id) {
-                Some(index) => {
-                    let mut mount = old.swap_remove(index);
-                    mount.entry = entry;
-                    mount
-                }
+            let mount = match old.iter().position(|m| m.entry == entry) {
+                Some(index) => old.swap_remove(index),
                 None => {
                     let mut mount = MountLive::new(entry);
-                    // Show a new mount right away instead of after 1 s.
-                    let status = self.source.read_status(&mount.entry);
-                    mount.record(status);
+                    if read_new {
+                        mount.record(self.source.read_status(&mount.entry));
+                    }
                     mount
                 }
             };

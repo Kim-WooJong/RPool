@@ -381,7 +381,7 @@ impl RpoolGui {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if !self.state.monitoring.mounts.is_empty() {
+        if self.state.monitoring.poll_pending() || !self.state.monitoring.mounts.is_empty() {
             ctx.request_repaint_after(monitoring::state_poll_interval());
         }
     }

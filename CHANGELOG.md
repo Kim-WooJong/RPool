@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 2.27.0 — 2026-12-17
+
+- **Live performance:** Monitoring → Performance shows read latency, throughput, shard-cache hits, prefetch use and recovery for each running drive. Registry and live-status reads run off the UI thread.
+- **Clearer diagnostics:** Resident calls now separate missing objects, access denials, rate limits, timeouts, cancellations and uncertain outcomes. Older reports cannot be broken down retroactively. Cache recovery errors show the immediate reason for failure.
+- **Optional smart read:** Enable it in Drive → Options or pass `--smart-read` at mount time. It adjusts sequential lookahead and ranks equivalent data or eligible parity using recent observations. Other providers and full-shard verification may increase fees and seek latency. It is **off by default** and mutually exclusive with `--seek-ranged-only`.
+- **Compatibility:** rclone remains the storage transport. No pool migration, write placement or backup policy changes. Finish pending writes, check publication and close the drive before upgrading. Keep existing workspaces and keys. See the [desktop guide](https://github.com/Kim-WooJong/RPool/blob/v2.27.0/docs/GUI_WORKFLOWS.md#performance-and-smart-read).
+
 ## 2.26.0 — 2026-12-16
 
 **Upgrade together:** finish pending writes, check publication and close mounts before upgrading PCs that share a pool. Keep existing workspaces, keys and independent backups.

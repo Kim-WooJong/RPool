@@ -18,6 +18,8 @@ mod delivery;
 #[cfg(test)]
 pub(crate) use capacity::SNAPSHOT_MAX_AGE;
 mod move_image;
+#[cfg(test)]
+mod peer;
 mod open;
 /// Small-file packs: many small writes uploaded as one archive.
 mod pack;

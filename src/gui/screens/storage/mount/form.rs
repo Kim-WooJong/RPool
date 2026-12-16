@@ -62,6 +62,8 @@ pub(crate) struct MountForm {
     pub(super) native_read_only: bool,
     /// Seeks read only the needed chunks (`--seek-ranged-only`).
     pub(super) seek_ranged_only: bool,
+    /// Rank equivalent read sources and adapt prefetch (`--smart-read`).
+    pub(super) smart_read: bool,
     /// Drive › Maintenance › Workspace backups.
     pub(super) backups: super::backups_card::BackupsView,
     /// Drive › Maintenance › Pending uploads.
@@ -104,6 +106,7 @@ impl Default for MountForm {
             frontend: Default::default(),
             native_read_only: false,
             seek_ranged_only: false,
+            smart_read: false,
             backups: Default::default(),
             pending_queue: Default::default(),
         }
@@ -228,6 +231,7 @@ impl MountForm {
             frontend: self.frontend,
             native_read_only: self.native_read_only,
             seek_ranged_only: self.seek_ranged_only,
+            smart_read: self.smart_read,
         }
     }
 
@@ -345,6 +349,8 @@ impl MountForm {
         self.frontend = profile.frontend;
         self.native_read_only = profile.native_read_only;
         self.seek_ranged_only = profile.seek_ranged_only;
+        // Respect the older explicit traffic-saving preference in a mixed profile.
+        self.smart_read = profile.smart_read && !profile.seek_ranged_only;
         self.cache_gib = profile.cache.shard_gib;
         self.vfs_cache_gib = profile.cache.native_gib;
         self.cache_min_free_gib = profile.cache.min_free_gib;
@@ -364,9 +370,9 @@ impl MountForm {
                 Frontend::Auto | Frontend::Fuse | Frontend::Winfsp
             )
     }
-    /// `--frontend` for a mount (never for sync or maintenance actions). Always
-    /// explicit, so the CLI's `auto` default never picks a frontend the form
-    /// did not offer.
+    /// Frontend and read options for a mount, never sync or maintenance.
+    /// Always pass an explicit frontend so the CLI does not pick an option
+    /// the form did not offer.
     pub(super) fn frontend_args(&self, sync_only: bool) -> Vec<OsString> {
         if sync_only {
             return vec![];
@@ -380,6 +386,9 @@ impl MountForm {
         }
         if self.seek_ranged_only {
             args.push("--seek-ranged-only".into());
+        }
+        if self.smart_read && !self.seek_ranged_only {
+            args.push("--smart-read".into());
         }
         args
     }
@@ -775,6 +784,7 @@ mod login_tests {
                 manifests: vec!["never-replay.rpool".into()],
                 frontend: crate::cli::Frontend::Dav, // can't silently widen even if native unavailable
                 native_read_only: true,
+                smart_read: true,
                 pc_name: "Login PC".into(),
                 ..Default::default()
             },
@@ -787,6 +797,7 @@ mod login_tests {
             panic!("not a mount")
         };
         assert!(args.login_mount && args.native_read_only && !args.sync_only);
+        assert!(args.smart_read);
         assert_eq!(args.pool, "Selected Pool");
         assert_eq!(args.workspace, workspace);
         assert_eq!(args.mountpoint, Some(target));
@@ -795,6 +806,32 @@ mod login_tests {
         assert!(args.manifests.is_empty());
         argv.push("--manifest=never-replay.rpool".into());
         assert!(crate::cli::Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn conflicting_profile_keeps_existing_range_only_preference() {
+        let mut form = MountForm::default();
+        form.apply_profile(crate::gui::settings::MountProfile {
+            smart_read: true, seek_ranged_only: true, ..Default::default()
+        });
+        assert!(!form.smart_read);
+        let args = form.frontend_args(false);
+        assert!(args.iter().any(|arg| arg == "--seek-ranged-only"));
+        assert!(!args.iter().any(|arg| arg == "--smart-read"));
+    }
+
+    #[test]
+    fn smart_read_is_restored_and_passed_only_to_mounts() {
+        let mut form = MountForm::default();
+        let has_smart_read = |args: Vec<OsString>| args.iter().any(|arg| arg == "--smart-read");
+        assert!(!has_smart_read(form.frontend_args(false)));
+        form.apply_profile(crate::gui::settings::MountProfile {
+            smart_read: true,
+            ..Default::default()
+        });
+        assert!(form.profile().smart_read);
+        assert!(has_smart_read(form.frontend_args(false)));
+        assert!(form.frontend_args(true).is_empty());
     }
 
     #[test]

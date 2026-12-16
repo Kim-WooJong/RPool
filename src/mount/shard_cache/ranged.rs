@@ -14,6 +14,12 @@ const CHUNKS_KEPT: usize = 24;
 const MAX_LOADING: usize = 8;
 const MAX_AHEAD: usize = 2;
 
+/// Only chunks strictly beyond the last demanded chunk can be prefetched.
+pub(super) fn ahead_width(size: u64, end: u64, requested: usize) -> usize {
+    let remaining = size.div_ceil(CHUNK).saturating_sub(end.div_ceil(CHUNK));
+    remaining.min(requested.min(MAX_AHEAD) as u64) as usize
+}
+
 type Key = (String, blake3::Hash, u64);
 
 enum Slot {
@@ -136,7 +142,7 @@ impl Windows {
             start = next;
         }
         check_read_context(context)?;
-        for _ in 0..ahead.min(MAX_AHEAD) {
+        for _ in 0..ahead_width(s.size, end, ahead) {
             if start >= s.size || flight.is_some_and(Flight::closed) {
                 break;
             }
@@ -238,6 +244,15 @@ impl Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn width_excludes_demand_and_includes_a_partial_final_chunk() {
+        let size = 2 * CHUNK + 1;
+        assert_eq!(ahead_width(size, CHUNK, 4), 2);
+        assert_eq!(ahead_width(size, CHUNK + 1, 2), 1);
+        assert_eq!(ahead_width(size, size, 2), 0);
+        assert_eq!(ahead_width(u64::MAX, 1, 0), 0);
+    }
 
     #[test]
     fn invalidated_load_cannot_repopulate_and_dropped_task_releases_credit() {

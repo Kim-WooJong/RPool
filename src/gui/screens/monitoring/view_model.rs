@@ -5,6 +5,51 @@ use super::format;
 use crate::gui::i18n::{relative_age_at, tr, trf};
 use crate::monitor::model::{Alert, AlertKind, MountEntry, NetStatus, RemoteTraffic};
 
+/// Existing network counters, not completed file reads. Only numeric fields
+/// are carried into the Performance summary.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct NetworkTotals {
+    pub upload_1s: f64,
+    pub download_1s: f64,
+    pub upload_10s: f64,
+    pub download_10s: f64,
+    pub active_uploads: u64,
+    pub active_downloads: u64,
+    pub failed: u64,
+    pub retries: u64,
+}
+
+impl NetworkTotals {
+    pub(super) fn from_remotes(remotes: &[RemoteTraffic]) -> Self {
+        let mut totals = Self::default();
+        fn rate(value: f64) -> f64 {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
+        }
+        // Multiple pool roots on one alias share one traffic counter.
+        // Sum that counter once, not once per subdirectory.
+        let mut aliases = std::collections::BTreeSet::new();
+        for remote in remotes {
+            let key = crate::storage::rclone::remote_name(&remote.remote).unwrap_or(&remote.remote);
+            if !aliases.insert(key) { continue; }
+            totals.upload_1s += rate(remote.upload_rate_1s);
+            totals.download_1s += rate(remote.download_rate_1s);
+            totals.upload_10s += rate(remote.upload_rate_10s);
+            totals.download_10s += rate(remote.download_rate_10s);
+            totals.active_uploads = totals.active_uploads.saturating_add(remote.active_uploads.into());
+            totals.active_downloads = totals
+                .active_downloads
+                .saturating_add(remote.active_downloads.into());
+            totals.failed = totals.failed.saturating_add(remote.failed_ops);
+            totals.retries = totals.retries.saturating_add(remote.retries);
+        }
+        totals
+    }
+}
+
 /// What an account (or a whole mount) is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {

@@ -1,5 +1,16 @@
 # Virtual-drive phase timing
 
+**Adapter calls:** `phase_timing.routes` is process-local, cumulative from
+registration. `errors` retains its historical meaning for compatibility: all
+definite non-OK daemon replies, including missing objects and cancellation.
+Optional `outcomes` splits these replies by category and includes `ok`.
+Fallback signals are separate and do not confirm a retry. An absent breakdown
+does not mean zero misses. Not found is neither proof of a transport failure
+nor proof that the requested object was optional. Adapter p95 is a bucket
+upper bound over all calls, not latency of successful reads alone.
+See [Performance](GUI_WORKFLOWS.md#performance-and-smart-read) for per-drive
+read samples, which are independent from these counters.
+
 Optional net-status.json field: phase_timing. The v1 version is unchanged.
 Absent means no matching registered-drive collector; empty rows means no
 finished observations. Existing freshness and mount-id binding apply. Timings

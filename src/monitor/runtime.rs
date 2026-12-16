@@ -59,6 +59,8 @@ pub(crate) type QueueFn = Box<dyn FnMut() -> Option<(Vec<PendingItem>, Backlog)>
 
 /// What a mount tells its monitor.
 pub(crate) struct Spec {
+    /// Bound to exactly this drive, never a process-global aggregate.
+    pub performance: Option<Arc<super::performance::Meter>>,
     /// Separate from the cached queue: a pull may fail without changing any files.
     pub reception: Option<(Arc<super::reception::Tracker>, u64)>,
     /// Hash of the optional GUI control path, never the path itself.
@@ -238,6 +240,7 @@ fn run(
             unpublished,
         });
         if net.publication.is_some() {
+            net.performance = spec.performance.as_ref().map(|meter| meter.snapshot());
             net.reception = spec.reception.as_ref().and_then(|(tracker, interval)| tracker.snapshot(*interval));
             net.phase_timing = spec.reception.as_ref()
                 .and_then(|(tracker, _)| super::phase::meter(tracker))
@@ -302,6 +305,7 @@ mod tests {
         op.finish(&Ok::<(), crate::storage::error::StorageError>(()));
         let monitor = MountMonitor::start_with(
             Spec {
+                performance: None,
                 reception: None,
                 control_key: Some("session-key".into()),
                 pool: "p".into(),
@@ -392,6 +396,7 @@ mod tests {
         });
         run(
             Spec {
+                performance: None,
                 reception: None,
                 control_key: None,
                 pool: entry.pool.clone(),

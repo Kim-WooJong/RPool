@@ -48,10 +48,16 @@ fn cache(ui: &mut egui::Ui, form: &mut MountForm) {
                 ui.add(egui::DragValue::new(&mut form.interval_seconds).range(2..=86400).suffix(" s"));
                 ui.end_row();
                 ui.label(tr("Seeks"));
-                ui.checkbox(&mut form.seek_ranged_only, tr("Download only the needed parts"))
+                ui.add_enabled(!form.smart_read, egui::Checkbox::new(&mut form.seek_ranged_only, tr("Download only the needed parts")))
                     .on_hover_text(tr("Jumping into the middle of a file (video seek, random access) downloads only the needed 4 MiB parts, not the whole 64 MiB shard. Less traffic for sparse reads, but those parts are not kept in the shard cache. Reading from a shard's start and continued playback still download whole shards."));
                 ui.end_row();
             });
+            ui.add_enabled(!form.seek_ranged_only, egui::Checkbox::new(&mut form.smart_read, tr("Smart read")));
+            theme::hint(
+                ui,
+                tr("Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount."),
+            );
+            theme::hint(ui, tr("Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first."));
             theme::hint(
                 ui,
                 &trf(

@@ -7,6 +7,11 @@ use std::path::Path;
 /// Data access of the Monitoring page, so tests and snapshots can replace the
 /// real mount registry. Held as `MonitoringState::source`.
 pub(crate) trait MonitorSource: Send + Sync {
+    /// Only immutable, in-memory fixtures may run on the UI thread. Their
+    /// timestamps also belong to the fixture clock, not the system clock.
+    fn is_fixture(&self) -> bool {
+        false
+    }
     /// Mounts currently running on this PC.
     fn active_mounts(&self) -> Vec<MountEntry>;
     /// The latest live status of a mount, if one can be read.
@@ -41,6 +46,9 @@ pub(crate) struct FixedSource {
 
 #[cfg(any(test, debug_assertions))]
 impl MonitorSource for FixedSource {
+    fn is_fixture(&self) -> bool {
+        true
+    }
     fn active_mounts(&self) -> Vec<MountEntry> {
         self.mounts
             .iter()

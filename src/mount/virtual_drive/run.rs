@@ -64,6 +64,11 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Pa
             VirtualDrive::open_for_mount(rclone, &args.pool, &args.workspace, worker, cache_limit)?
         }
     };
+    if args.mountpoint.is_some() {
+        drive.cache.mounted = Some(Arc::new(crate::storage::reader::StorageReader::for_mount(
+            rclone, &drive.policy.remotes, args.smart_read,
+        )?));
+    }
     if let Some(config) = tracked {
         crate::mount::additional_workspaces::remember(config, &args.pool, &drive.root)?;
     }
@@ -379,6 +384,7 @@ pub(super) fn net_monitor(
     use crate::monitor::{model::control_key, runtime};
     runtime::MountMonitor::start(
         runtime::Spec {
+            performance: drive.cache.mounted.as_ref().and_then(|r| r.observer()),
             reception: Some((Arc::clone(&drive.reception), args.interval_seconds)),
             control_key: args.stop_file.as_deref().map(control_key),
             pool: drive.pool.clone(),

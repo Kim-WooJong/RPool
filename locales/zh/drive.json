@@ -1,4 +1,7 @@
 {
+  "Smart read": "智能读取",
+  "Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first.": "智能读取可能从其他提供商下载整个分片，费用和跳转等待时间可能增加。请先关闭仅下载所需部分。",
+  "Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount.": "为等效数据分片和校验分片的读取来源排序，并自适应调整预读范围。下次挂载时生效。",
   "Connections": "连接状态",
   "Connection settings": "连接设置",
   "Selected connection": "当前连接",

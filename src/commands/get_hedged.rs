@@ -205,8 +205,25 @@ pub(super) fn restore(
                         if data.iter().all(|s| state.completed.contains(&s.index)) {
                             continue;
                         }
+                        // Only a smart mount undergoing actual RS recovery has
+                        // this evidence. Defer, never discard: each deferred
+                        // input needs an eligible parity slot, and can be
+                        // retried if there are too few verified alternatives.
+                        let smart = reader.performance().filter(|m| m.smart());
+                        let spare = smart.map_or(0, |m| parity.iter().filter(|s| {
+                            reader.comparable(s) && !m.cooling(s)
+                        }).count());
+                        let mut deferred_data = VecDeque::new();
+                        let mut failed = BTreeSet::new();
                         for shard in &data {
                             if !state.completed.contains(&shard.index) {
+                                if deferred_data.len() < spare && reader.comparable(shard)
+                                    && smart.is_some_and(|m| m.cooling(shard))
+                                {
+                                    deferred_data.push_back(shard.clone());
+                                    failed.insert(shard.index);
+                                    continue;
+                                }
                                 pending.push_back(Task {
                                     shard: shard.clone(),
                                     attempt: 1,
@@ -221,11 +238,11 @@ pub(super) fn restore(
                                 data,
                                 candidates: parity,
                                 deferred: VecDeque::new(),
-                                deferred_data: VecDeque::new(),
+                                deferred_data,
                                 protected: BTreeSet::new(),
                                 protected_parity: BTreeSet::new(),
                                 parity: BTreeMap::new(),
-                                failed: BTreeSet::new(),
+                                failed,
                                 temp: tempfile::tempdir()?,
                                 done: false,
                             },
@@ -297,7 +314,7 @@ pub(super) fn restore(
                         let required = group.failed.len().saturating_sub(covered);
                         for _ in 0..required {
                             if let Some(shard) = take_candidate(
-                                &mut group.candidates, &active, &pending, &samples, threshold,
+                                reader, &mut group.candidates, &active, &pending, &samples, threshold,
                             )
                             .or_else(|| take_deferred(group))
                             {
@@ -354,7 +371,7 @@ pub(super) fn restore(
                                 .any(|t| t.shard.group == *id && t.speculative);
                         if hedge_budget > 0 && slow && !group_spec && spec_count < hedge_budget {
                             if let Some(shard) = take_candidate(
-                                &mut group.candidates, &active, &pending, &samples, threshold,
+                                reader, &mut group.candidates, &active, &pending, &samples, threshold,
                             ) {
                                 eprintln!("[hedge] requesting parity for slow group {id}");
                                 pending.push_front(Task {
@@ -704,16 +721,14 @@ fn expected_time(samples: &VecDeque<Sample>, key: &str) -> Duration {
 /// Prefer non-stalling aliases, spread concurrent requests, then prefer fast
 /// verified reads. Preserve manifest order on ties. No candidate is excluded.
 fn take_candidate(
+    reader: &StorageReader,
     candidates: &mut VecDeque<Shard>,
     active: &BTreeMap<u32, Active>,
     pending: &VecDeque<Task>,
     samples: &VecDeque<Sample>,
     threshold: Duration,
 ) -> Option<Shard> {
-    let index = candidates
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, shard)| {
+    let rank = |shard: &Shard| {
             let key = scheduler::remote_key(&shard.remote);
             let mut lagging = false;
             let mut load = pending
@@ -731,8 +746,19 @@ fn take_candidate(
                 load += 1;
             }
             (lagging, load, expected_time(samples, &key))
-        })
-        .map(|(i, _)| i)?;
+    };
+    // Keep the existing delay/load/verified ordering as the stable baseline.
+    // Only reorder the already-qualified parity slots of this exact group.
+    if let Some(meter) = reader.performance().filter(|m| m.smart()) {
+        if candidates.iter().all(|s| reader.comparable(s)) {
+            let mut ranked: Vec<_> = candidates.iter().enumerate()
+                .map(|(i,s)| (i, s, rank(s))).collect();
+            ranked.sort_by_key(|item| item.2);
+            let options: Vec<_> = ranked.into_iter().map(|(i,s,(slow,load,_))| (i,s,slow,load)).collect();
+            if let Some(index) = meter.choose(&options, true) { return candidates.remove(index); }
+        }
+    }
+    let index = candidates.iter().enumerate().min_by_key(|(_, s)| rank(s)).map(|(i, _)| i)?;
     candidates.remove(index)
 }
 

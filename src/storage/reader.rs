@@ -12,6 +12,8 @@ use crate::utils::write_all_at;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod mount;
+
 /// Live byte progress of one staged shard download, shared with the hedged
 /// restore in `commands::get_hedged` to decide when to start a backup read.
 pub(crate) struct ReadProgress {
@@ -82,6 +84,8 @@ struct Routes {
 /// manifest address. Used by restore (`commands::get`), scan/repair, manifest
 /// loading and, inside `StorageWriter`, for post-upload verification.
 pub(crate) struct StorageReader {
+    /// Present only for the data-plane reader of a running virtual drive.
+    mount: Option<Arc<crate::monitor::performance::Meter>>,
     /// Bindings; locked only while resolving an address.
     routes: Mutex<Routes>,
     /// rclone context that resolves unbound addresses (`None` = registry-only, tests).
@@ -162,6 +166,7 @@ impl StorageReader {
     /// Reader over an explicit rclone context (used by `StorageWriter` and tests).
     pub(crate) fn with_rclone_context(context: RcloneContext) -> Self {
         Self {
+            mount: None,
             routes: Mutex::new(Routes {
                 registry: BackendRegistry::new(),
                 bindings: BTreeMap::new(),
@@ -179,6 +184,7 @@ impl StorageReader {
         context: OperationContext,
     ) -> Self {
         Self {
+            mount: None,
             routes: Mutex::new(Routes { registry, bindings }),
             legacy: None,
             fixed: None,
@@ -201,6 +207,7 @@ impl StorageReader {
             "strict backup has an unsupported or invalid destination"
         );
         Ok(Self {
+            mount: None,
             routes: Mutex::new(Routes {
                 registry: BackendRegistry::new(),
                 bindings: BTreeMap::new(),
@@ -302,6 +309,12 @@ impl StorageReader {
                 .legacy
                 .as_ref()
                 .ok_or_else(|| StorageError::invalid_input("unbound read address"))?;
+            // In-flight transfers hold their own Arcs. Do not retain every
+            // object ever visited in this drive's long-lived reader.
+            if self.mount.is_some() && routes.bindings.len() >= 64 {
+                routes.bindings.clear();
+                routes.registry = BackendRegistry::new();
+            }
             let id = BackendId::new(format!("legacy-read-{}", routes.bindings.len()))?;
             let key = ObjectKey::new("legacy-object")?;
             let backend = Arc::new(RcloneBackend::for_legacy_object(
@@ -591,6 +604,17 @@ impl StorageReader {
         progress: Option<&ReadProgress>,
     ) -> Result<()> {
         check_read_context(context)?;
+        match self.performance() {
+            Some(meter) => meter.attempt(shard, crate::monitor::performance::Route::Rclone, || {
+                self.verify_stream(shard, sink, context, progress)
+            }),
+            None => self.verify_stream(shard, sink, context, progress),
+        }
+    }
+    fn verify_stream(
+        &self, shard: &Shard, sink: &mut dyn Write, context: &OperationContext,
+        progress: Option<&ReadProgress>,
+    ) -> Result<()> {
         let (backend, key) = self.resolve(&shard.object)?;
         let length = shard
             .size

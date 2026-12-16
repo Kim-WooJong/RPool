@@ -8,6 +8,7 @@ mod format;
 mod history;
 mod history_view;
 mod live_view;
+mod performance;
 mod phase_view;
 mod routes;
 mod queue_view;
@@ -21,6 +22,8 @@ mod view_model;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod m7_live_tests;
 
 pub(crate) use format::rate as format_rate;
 pub(crate) use state::{CardTab, MonitoringState};
@@ -213,7 +216,7 @@ fn select_mount(ui: &mut egui::Ui, monitoring: &MonitoringState) -> Option<Strin
     selected
 }
 
-/// The live snapshot gates live, queue and phase data; history is independent.
+/// The live snapshot gates live, queue, phase and performance data; history is independent.
 fn mount_card(
     ui: &mut egui::Ui,
     monitoring: &mut MonitoringState,
@@ -259,6 +262,7 @@ fn mount_card(
                 &mut tab,
                 &[
                     (CardTab::Live, tr("Live")),
+                    (CardTab::Performance, tr("Performance")),
                     (CardTab::Queue, tr("Queue")),
                     (CardTab::Phases, tr("Phase timings")),
                     (CardTab::History, tr("History")),
@@ -268,6 +272,9 @@ fn mount_card(
                 (CardTab::History, _) => range = history_view::show(ui, range, &mount.history),
                 (CardTab::Live, Some((live, status))) => {
                     live_view::remotes(ui, live, status, &mount.rings, now_unix)
+                }
+                (CardTab::Performance, Some((_, status))) => {
+                    performance::show(ui, status, now_unix, &mount.transfer_trend)
                 }
                 (CardTab::Queue, Some((_, status))) => {
                     manage_pending = queue_view::show(ui, &status.queue, now_unix)

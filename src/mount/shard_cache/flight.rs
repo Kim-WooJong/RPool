@@ -10,7 +10,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub(super) enum Outcome {
     Published,
-    Failed { message: String, retry: bool },
+    Failed { message: String, cause: Option<crate::storage::error::StorageError>, retry: bool },
 }
 
 #[derive(Default)]

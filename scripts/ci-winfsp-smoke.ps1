@@ -34,6 +34,7 @@ $mounts=[Collections.Generic.List[object]]::new()
 function StartSmokeMount([string]$Phase){
  $workspace=Join-Path $root ('workspace-'+$Phase);$stop=Join-Path $root ($Phase+'.stop')
  $a=@('--rclone',$rclone,'mount','--pool','ci','--workspace',$workspace,'--mountpoint','R:','--frontend','winfsp','--interval-seconds','2','--stop-file',$stop)
+ if($Phase -eq 'fresh-peer'){$a+='--smart-read'}
  $info=[Diagnostics.ProcessStartInfo]::new($exe);$info.UseShellExecute=$false;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
  foreach($s in $a){$info.ArgumentList.Add($s)}
  $p=[Diagnostics.Process]::Start($info)
@@ -92,6 +93,18 @@ try{
  if($m.Output.Result -notmatch '(?m)^Reclaimed committed local spool: [1-9][0-9]* bytes\r?$'){throw 'No automatic spool reclamation was logged'}
  $m=StartSmokeMount 'fresh-peer'
  AssertBytes 'R:\big.bin' $trim;AssertBytes 'R:\renamed.txt' $small;AssertBytes 'R:\empty.bin' ([byte[]]@())
+ $end=[DateTime]::UtcNow.AddSeconds(30);$observed=$false
+ while([DateTime]::UtcNow -lt $end){
+  if($m.Process.HasExited){throw 'Fresh mount exited before performance observation'}
+  $n=Join-Path $m.Workspace '.rpool/net-status.json'
+  if(Test-Path $n){
+   $sample=[IO.File]::ReadAllText($n)|ConvertFrom-Json
+   if($sample.publication.mount_id -and $sample.performance.smart -and $sample.performance.read_bytes -ge $trim.Length -and $sample.performance.read_errors -eq 0){$observed=$true;break}
+  }
+  Start-Sleep -Milliseconds 250
+ }
+ if(-not $observed){throw 'No matching smart-read bytes in the fresh peer status'}
+ Write-Output 'WINFSP_SMART_READ_STATUS_OK'
  if([IO.File]::Exists('R:\small.txt') -or [IO.File]::Exists('R:\remove.txt')){throw 'Deleted or renamed source returned'}
  [IO.File]::Delete('R:\big.bin');[IO.File]::Delete('R:\renamed.txt');[IO.File]::Delete('R:\empty.bin')
  WaitSynced $m 0;StopSmokeMount $m

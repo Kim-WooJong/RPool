@@ -226,6 +226,11 @@ pub(crate) struct MountArgs {
     /// whole shards.
     #[arg(long)]
     pub(crate) seek_ranged_only: bool,
+    /// Prefer responsive equivalent sources and adapt sequential read-ahead.
+    /// Can use another provider and wait for a whole shard, affecting fees and seek latency.
+    /// Incompatible with --seek-ranged-only. Does not change placement or account limits.
+    #[arg(long, requires = "mountpoint", conflicts_with_all = ["seek_ranged_only", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "import_from"])]
+    pub(crate) smart_read: bool,
     /// Trim only verified clean cache; never delete remote history or dirty spool.
     #[arg(long, conflicts_with_all = ["capacity_only", "sync_only"])]
     pub(crate) cleanup_cache: bool,
@@ -356,6 +361,17 @@ mod tests {
         assert_eq!(args.pool_worker.as_deref(), Some("PC A"));
         let args = parse(&["--pool=p", "--workspace=/w", "--sync-only"]).unwrap();
         assert!(args.pool_worker.is_none());
+    }
+
+    #[test]
+    fn smart_read_and_range_only_are_separate_mount_policies() {
+        let mut args = vec!["--pool=p", "--workspace=/w", "--mountpoint=R:", "--smart-read"];
+        assert!(parse(&args).unwrap().smart_read);
+        args.push("--seek-ranged-only");
+        assert!(parse(&args).is_err());
+        args.remove(3);
+        let ranged = parse(&args).unwrap();
+        assert!(ranged.seek_ranged_only && !ranged.smart_read);
     }
 
     #[test]

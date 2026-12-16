@@ -68,6 +68,9 @@ pub(crate) struct NetStatus {
     /// Numeric latency observations of the registered drive; absent on older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_timing: Option<super::phase::Snapshot>,
+    /// Per-drive read observations; old mounts did not collect these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<super::performance::Snapshot>,
     /// Last successful uploader pass, not a publication or peer acknowledgement.
     pub last_sync_unix: Option<u64>,
     /// Active alerts (stall, errors, unreachable, metadata, upload limit).
@@ -111,7 +114,7 @@ impl NetStatus {
         self.is_fresh(now)
             && self.pool == entry.pool
             && self.updated_unix >= entry.started_unix
-            && ((self.reception.is_none() && self.phase_timing.is_none())
+            && ((self.reception.is_none() && self.phase_timing.is_none() && self.performance.is_none())
                 || self.publication.is_some())
             && self
                 .publication

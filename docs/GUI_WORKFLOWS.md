@@ -8,6 +8,18 @@ Home shows one card per registered run, not one row per pool name. Counts come f
 
 On **Drive**, select the intended connection first. Check its workspace, actual or expected frontend and mountpoint. Connection settings, login choices and maintenance tools are separate from live stop controls. Keep the workspace and client cache when an operation is unresolved. See [mount semantics](MOUNT.md).
 
+## Performance and smart read
+
+Choose a running drive in **Monitoring → Performance**. The existing status feed refreshes about once per second. Network rates (1 s and 10 s averages, with a 10-minute trend) include metadata and readback. Read IOPS and throughput count successful nonempty cloud-revision reads, including cache hits, not local writes or bytes on the wire. Latency p50 and p95 use up to 128 recent successes in 60 seconds. A new session starts fresh. Missing or old status is not a zero reading.
+
+Cache hits count requested slices immediately available on verified disk. An in-flight download or a range read is not a disk hit. Prefetch use counts the first consumption of a prefetched whole shard (up to 256 pending markers). Storage numbers follow pool order, up to 128 locations. A choice is not a receipt. Whole-shard timings include verification and sink writes.
+
+**Drive → Options → Smart read** (`--smart-read`) is off by default. It applies to the next mount and can be disabled the same way. Sequential access earns up to four following shards and two aligned range chunks, subject to cache and worker limits. Seeks and pauses reduce lookahead. This does not cancel work already shared by another reader.
+
+Only manifest-bound data with the same size and BLAKE3, or parity from the same recovery group, can compete. A different data source is read into a new private file and verified in full. No background speed probes, data movement or changes to write placement are involved. Recent load and temporary unavailability take priority; a speed preference requires at least three same-size samples on both sides and a median advantage of at least 20% and 2 ms. A file with no alternative has no speed race.
+
+Smart read can incur different provider fees and delay the start of playback or a seek. It cannot be combined with **Download only the needed parts** (`--seek-ranged-only`). Turn one off to enable the other. If an old profile requests both, the GUI keeps the range-only preference. The CLI rejects both flags together.
+
 ## Explorer and offline copies
 
 Select one file or folder, then **Keep offline…**. A trusted cloud listing must match the exact stopped workspace, generation and file/folder versions. A cached listing alone is not evidence. A folder includes hidden-by-filter descendants. Review the space requirement; persistent plaintext and a possible network download require separate choices. After verification, opening the separate read-only window also requires explicit consent. Changing the selection or leaving the page invalidates unconsumed permissions. An operation already submitted may still finish; do not start a second copy just because the panel changed. See [offline storage](OFFLINE.md).

@@ -10,6 +10,8 @@ use std::time::Instant;
 
 pub(super) struct Job {
     pub(super) shard: Shard,
+    /// Other verified-content candidates from the same validated manifest.
+    alternatives: Vec<Shard>,
     pub(super) group: Option<Manifest>,
     pub(super) workers: usize,
     pub(super) retries: u32,
@@ -22,12 +24,43 @@ impl Job {
         mode: Admission,
         workers: usize,
         retries: u32,
+        reader: &StorageReader,
     ) -> Result<Self> {
         let group = match (mode, m.coding.is_some()) {
             (Admission::Demand, true) => Some(group_manifest(m, s.group)?),
             _ => None,
         };
-        Ok(Self { shard: s.clone(), group, workers, retries })
+        let alternatives = if mode == Admission::Demand {
+            reader.alternatives(m, s)
+        } else { vec![] };
+        Ok(Self { shard: s.clone(), alternatives, group, workers, retries })
+    }
+
+    /// Try at most one more source, sequentially. A different source starts
+    /// with a new private file; no prefix or range from either attempt escapes.
+    fn staged(&self, reader: &StorageReader, flight: &Flight, root: &std::path::Path) -> Result<tempfile::NamedTempFile> {
+        let fresh = || tempfile::Builder::new().prefix(PARTIAL_PREFIX).tempfile_in(root);
+        let mut temp = fresh()?;
+        if self.alternatives.is_empty() {
+            flight.stream_to(File::open(temp.path())?);
+            reader.verified_read(&self.shard, &mut ProgressSink { file: temp.as_file_mut(), flight })?;
+            return Ok(temp);
+        }
+        let meter = reader.performance().context("unbound smart read")?;
+        let options: Vec<_> = std::iter::once(&self.shard).chain(self.alternatives.iter())
+            .enumerate().map(|(i, s)| (i, s, false, 0)).collect();
+        let first = meter.choose(&options, false).unwrap_or(0);
+        if let Err(error) = reader.verified_read(options[first].1, temp.as_file_mut()) {
+            if !is_restore_unavailable(&error) { return Err(error); }
+            check_read_context(reader.operation_context())?;
+            drop(temp);
+            temp = fresh()?;
+            let remaining = if first == 0 { &options[1..] } else { &options[..1] };
+            let Some(next) = meter.retry(remaining) else { return Err(error) };
+            reader.verified_read(options[next].1, temp.as_file_mut())
+                .map_err(|last| after_read_failure(last, &error, "equivalent read"))?;
+        }
+        Ok(temp)
     }
 }
 
@@ -49,6 +82,7 @@ impl Inner {
             Ok(()) => Outcome::Published,
             Err(error) => Outcome::Failed {
                 message: format!("{error:#}"),
+                cause: error.downcast_ref::<StorageError>().cloned(),
                 retry: flight.mode == Admission::Prefetch,
             },
         });
@@ -84,23 +118,28 @@ impl Inner {
             return Ok(());
         }
         let reservation = self.reserve_for(s.size, flight.mode, context)?;
-        let mut temp = tempfile::Builder::new().prefix(PARTIAL_PREFIX).tempfile_in(&self.root)?;
-        flight.stream_to(File::open(temp.path())?);
-        let direct = reader.verified_read(
-            s,
-            &mut ProgressSink { file: temp.as_file_mut(), flight },
-        );
+        let ahead = flight.mode == Admission::Prefetch;
+        if let Some(meter) = reader.performance() { meter.fetching(&entry_name(s), ahead); }
+        let direct = job.staged(reader, flight, &self.root);
         match direct {
-            Ok(()) => {
-                temp.as_file().sync_all()?;
-                check_read_context(context)?;
-                temp.persist(self.path(s)).map_err(|e| e.error)?;
-                self.remember_verified(s)?;
-                self.admit_entry(s)?;
+            Ok(temp) => {
+                let result = (|| -> Result<()> {
+                    temp.as_file().sync_all()?;
+                    check_read_context(context)?;
+                    temp.persist(self.path(s)).map_err(|e| e.error)?;
+                    self.remember_verified(s)?;
+                    self.admit_entry(s)
+                })();
+                if let Some(meter) = reader.performance().filter(|_| ahead) {
+                    meter.prefetched(entry_name(s), s.size, result.is_ok());
+                }
                 drop(reservation);
-                Ok(())
+                result
             }
             Err(error) => {
+                if let Some(meter) = reader.performance().filter(|_| ahead) {
+                    meter.prefetched(entry_name(s), s.size, false);
+                }
                 if flight.stop_stream() && is_corrupt(&error) {
                     eprintln!(
                         "warning: shard {} failed verification after part of it was served unverified; later reads reconstruct it",
@@ -110,12 +149,13 @@ impl Inner {
                 self.windows.forget(&entry_name(s));
                 // In particular, never hold a failed shard's reservation
                 // while waiting for another group's recovery permit.
-                drop(temp);
                 drop(reservation);
                 match &job.group {
                     Some(mini) if flight.mode == Admission::Demand && is_restore_unavailable(&error) => {
                         check_read_context(context)?;
-                        self.recover(reader, mini, job)
+                        let result = self.recover(reader, mini, job);
+                        if let Some(meter) = reader.performance() { meter.recovery(result.is_ok()); }
+                        result.map_err(|last| after_read_failure(last, &error, "recovery"))
                     }
                     _ => Err(error),
                 }
@@ -212,10 +252,20 @@ impl Drop for Retire<'_> {
     fn drop(&mut self) {
         let outcome = self.outcome.take().unwrap_or_else(|| Outcome::Failed {
             message: "shard download aborted".into(),
+            cause: None,
             retry: self.flight.mode == Admission::Prefetch,
         });
         self.inner.retire(self.shard, self.flight, outcome);
     }
+}
+
+/// Display the final, actionable error even to callers using Display without
+/// its alternate form. Preserve its typed cause and only the first failure's
+/// category; never append an earlier remote's address or message.
+fn after_read_failure(last: anyhow::Error, first: &anyhow::Error, step: &str) -> anyhow::Error {
+    let Some(kind) = first.downcast_ref::<StorageError>().map(StorageError::kind) else { return last };
+    let message = format!("{last} ({step} after {kind:?})");
+    last.context(message)
 }
 
 fn is_corrupt(error: &anyhow::Error) -> bool {

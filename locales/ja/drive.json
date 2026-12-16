@@ -1,4 +1,7 @@
 {
+  "Smart read": "スマート読み取り",
+  "Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first.": "他のプロバイダーからシャード全体を取得する場合があり、料金やシーク時間が増えることがあります。必要な部分のみのダウンロードを先にオフにしてください。",
+  "Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount.": "同等のデータ・パリティシャードの読み取り先に優先順位を付け、先読み幅を自動調整します。次回のマウントから適用されます。",
   "Connections": "接続状況",
   "Connection settings": "接続設定",
   "Selected connection": "選択中の接続",

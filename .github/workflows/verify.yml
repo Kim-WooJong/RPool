@@ -72,6 +72,24 @@ jobs:
           done
       - name: Local encrypted conflict resolution
         run: cargo test --locked --bin rpool drive_history::rclone_tests::conflict_resolution_publishes_a_verified_choice_to_a_second_workspace -- --exact --ignored --test-threads=1
+      - name: Publish synthetic encrypted peer fixture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          RPOOL_PEER_STEP: seed
+          RPOOL_PEER_OUT: ${{ runner.temp }}/peer-seed
+        run: |
+          set -euo pipefail
+          cargo test --locked --bin rpool mount::virtual_drive::peer::cross_os_crypt_reopen -- --exact --ignored --test-threads=1 | tee target/peer-seed.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/peer-seed.log
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: encrypted-seed-${{ github.sha }}
+          path: ${{ runner.temp }}/peer-seed
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
       - name: Native release binaries
         run: cargo build --release --locked --bin rpool --bin rpool-gui
       - name: Local encrypted PC folder backup
@@ -98,3 +116,79 @@ jobs:
           name: winfsp-smoke-logs
           path: ${{ runner.temp }}/rpool-winfsp-smoke/*.log
           if-no-files-found: ignore
+
+  peer-reply:
+    name: Windows encrypted peer reply
+    needs: native
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - name: WinFsp SDK
+        run: choco install winfsp -y --no-progress
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: peer-windows
+      - run: python scripts/ci-install-rclone.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: encrypted-seed-${{ github.sha }}
+          path: ${{ runner.temp }}/peer-in
+      - name: Read macOS revision, publish on Windows and reopen
+        shell: bash
+        env:
+          RPOOL_PEER_STEP: reply
+          RPOOL_PEER_IN: ${{ runner.temp }}/peer-in
+          RPOOL_PEER_OUT: ${{ runner.temp }}/peer-out
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          cargo test --locked --bin rpool mount::virtual_drive::peer::cross_os_crypt_reopen -- --exact --ignored --test-threads=1 | tee target/peer-reply.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/peer-reply.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-reply-${{ github.sha }}
+          path: ${{ runner.temp }}/peer-out
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  peer-confirm:
+    name: macOS encrypted peer confirmation
+    needs: peer-reply
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/ci-prepare-temp.py
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: peer-macos
+      - run: python scripts/ci-install-rclone.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: encrypted-reply-${{ github.sha }}
+          path: ${{ runner.temp }}/peer-in
+      - name: Confirm both revisions on a fresh macOS host
+        shell: bash
+        env:
+          RPOOL_PEER_STEP: confirm
+          RPOOL_PEER_IN: ${{ runner.temp }}/peer-in
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          cargo test --locked --bin rpool mount::virtual_drive::peer::cross_os_crypt_reopen -- --exact --ignored --test-threads=1 | tee target/peer-confirm.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/peer-confirm.log

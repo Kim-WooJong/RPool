@@ -27,6 +27,8 @@ mod ranged;
 
 #[cfg(test)]
 mod concurrency_tests;
+#[cfg(test)]
+mod m7_smart_tests;
 
 use flight::Flight;
 use index::{Admission, Index};
@@ -92,6 +94,8 @@ impl Drop for Reservation<'_> {
 }
 
 pub(crate) struct ShardCache {
+    /// One immutable mount session. Offline and repair caches have none.
+    pub(in crate::mount) mounted: Option<Arc<StorageReader>>,
     ahead: HashMap<String, Ahead>,
     pub(crate) startup_removed_bytes: u64,
     inner: Arc<Inner>,
@@ -128,6 +132,7 @@ impl ShardCache {
         };
         let removed = inner.trim()?;
         Ok(Self {
+            mounted: None,
             ahead: plan.ahead,
             startup_removed_bytes: removed.saturating_add(partial_bytes),
             inner: Arc::new(inner),

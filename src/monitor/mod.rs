@@ -15,6 +15,7 @@ pub(crate) mod files;
 pub(crate) mod format;
 pub(crate) mod history;
 pub(crate) mod model;
+pub(crate) mod performance;
 #[cfg(any(windows, test))]
 mod process_identity;
 pub(crate) mod reception;

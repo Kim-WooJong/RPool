@@ -3,7 +3,7 @@ use super::history::{aggregate, range_start, HistoryState, Range, HISTORY_REFRES
 use super::ring::{unit_points, Ring, Sample, LIVE_WINDOW_SECONDS};
 use super::sample;
 use super::state::{MonitoringState, STATUS_EVERY};
-use super::view_model::{activity, alert_text, mount_view, Activity};
+use super::view_model::{activity, alert_text, mount_view, Activity, NetworkTotals};
 use crate::monitor::model::{Alert, AlertKind, HistoryPoint};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -197,6 +197,65 @@ fn uploading_wins_over_downloading_and_idle_needs_no_traffic() {
     remote.active_uploads = 0;
     remote.upload_rate_1s = 1.0;
     assert_eq!(activity(&remote), Activity::Uploading);
+}
+
+#[test]
+fn performance_network_summary_keeps_directions_and_windows_distinct() {
+    let status = sample::family_status(NOW);
+    let mut a = status.remotes[0].clone();
+    a.upload_rate_1s = 1.0;
+    a.download_rate_1s = 2.0;
+    a.upload_rate_10s = 4.0;
+    a.download_rate_10s = 8.0;
+    a.active_uploads = 1;
+    a.active_downloads = 2;
+    a.failed_ops = u64::MAX;
+    a.retries = 4;
+    let mut b = a.clone();
+    // Independent counters must have distinct remote aliases.
+    b.remote = "another_crypt:rpool".into();
+    b.upload_rate_1s = 16.0;
+    b.download_rate_10s = f64::NAN;
+    assert_eq!(
+        NetworkTotals::from_remotes(&[a, b]),
+        NetworkTotals {
+            upload_1s: 17.0,
+            download_1s: 4.0,
+            upload_10s: 8.0,
+            download_10s: 8.0,
+            active_uploads: 2,
+            active_downloads: 4,
+            failed: u64::MAX,
+            retries: 8,
+        }
+    );
+}
+
+#[test]
+fn different_roots_on_one_alias_share_one_transfer_counter() {
+    let a = sample::family_status(NOW).remotes.remove(0);
+    let mut b = a.clone();
+    b.remote = format!("{}/another-root", a.remote);
+    let expected = NetworkTotals::from_remotes(std::slice::from_ref(&a));
+    assert!(expected.upload_1s > 0.0);
+    assert_eq!(NetworkTotals::from_remotes(&[a, b]), expected);
+}
+
+#[test]
+fn performance_requires_a_fresh_sample_bound_to_the_mount() {
+    let entry = sample::entry("a1", "family", "/Volumes/family", "fuse");
+    let mut status = sample::family_status(NOW);
+    status.performance = Some(Default::default());
+    assert!(mount_view(&entry, Some(&status), NOW).live.is_some());
+    assert!(mount_view(&entry, Some(&status), NOW + 11).live.is_none());
+    status.publication.as_mut().unwrap().mount_id = "another-run".into();
+    assert!(mount_view(&entry, Some(&status), NOW).live.is_none());
+    status.reception = None;
+    status.phase_timing = None;
+    status.publication = None;
+    assert!(mount_view(&entry, Some(&status), NOW).live.is_none());
+    status.performance = None;
+    assert!(mount_view(&entry, Some(&status), NOW).live.is_some());
 }
 
 #[test]

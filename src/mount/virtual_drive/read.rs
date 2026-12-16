@@ -145,14 +145,23 @@ impl VirtualDrive {
                     .flatten()
                     .filter(|meter| meter.claim_first_read(id))
                     .map(|meter| (meter, std::time::Instant::now()));
+                let reader = self.cache.mounted.clone().unwrap_or_else(|| {
+                    Arc::new(crate::storage::reader::StorageReader::rclone(&self.rclone))
+                });
+                let started = std::time::Instant::now();
                 let result = self.cache.read_shared(
-                    &Arc::new(crate::storage::reader::StorageReader::rclone(&self.rclone)),
+                    &reader,
                     &content.manifest,
                     content.offset() + offset,
                     count,
                     self.policy.workers,
                     self.policy.retries,
                 );
+                if count != 0 {
+                    if let Some(performance) = reader.performance() {
+                        performance.demand(started.elapsed(), &result);
+                    }
+                }
                 if let Some((meter, start)) = timing {
                     meter.note(Kind::FirstCloudRead, start.elapsed(), phase::outcome(&result));
                 }

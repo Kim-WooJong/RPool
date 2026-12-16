@@ -89,6 +89,8 @@ pub(crate) struct MountProfile {
     pub(crate) native_read_only: bool,
     /// Seeks read only the needed chunks, without whole-shard downloads.
     pub(crate) seek_ranged_only: bool,
+    /// Opt in to ranking equivalent read sources and adaptive prefetch.
+    pub(crate) smart_read: bool,
 }
 
 impl Default for MountProfile {
@@ -107,6 +109,7 @@ impl Default for MountProfile {
             frontend: Default::default(),
             native_read_only: Default::default(),
             seek_ranged_only: false,
+            smart_read: false,
         }
     }
 }
@@ -230,6 +233,25 @@ mod tests {
         assert_eq!(loaded.mount_cache, settings.mount_cache);
         assert_eq!(loaded.workers, 7);
         assert!(loaded.mount_cache.validate().is_ok());
+    }
+
+    #[test]
+    fn smart_read_defaults_off_and_round_trips_per_profile() {
+        let old: MountProfile = serde_json::from_str(r#"{"workspace":"workspace"}"#).unwrap();
+        assert!(!old.smart_read);
+        let mut settings = GuiSettings::default();
+        settings.mount_profiles.insert("old".into(), old);
+        settings.mount_profiles.insert(
+            "enabled".into(),
+            MountProfile {
+                smart_read: true,
+                ..MountProfile::default()
+            },
+        );
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: GuiSettings = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.mount_profiles["old"].smart_read);
+        assert!(loaded.mount_profiles["enabled"].smart_read);
     }
 
     #[test]

@@ -137,6 +137,33 @@ pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) ->
         }
     }
     out.push_str(&super::phase::cli_text(status.phase_timing.as_ref()));
+    if let Some(p) = &status.performance {
+        let ms = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |us| format!("{:.2}ms", us as f64 / 1_000.0));
+        out.push_str(&format!(
+            "  cloud reads ok/failed {}/{}  {}  p50/p95 {}/{} (n={}, last 60s)\n",
+            p.reads, p.read_errors, p.bytes_per_second.map_or_else(|| "-".into(), rate),
+            ms(p.read_latency.p50_us), ms(p.read_latency.p95_us), p.read_latency.samples,
+        ));
+        out.push_str(&format!(
+            "  shard cache hits/misses {}/{}  prefetch started/used/failed {}/{}/{}  recovery ok/failed {}/{}  smart={} direct={}\n",
+            p.cache_hits, p.cache_misses, p.prefetch_started, p.prefetch_used, p.prefetch_failed,
+            p.recoveries, p.recovery_errors, p.smart, p.direct,
+        ));
+        if let Some(choice) = p.last_choice {
+            out.push_str(&format!(
+                "  last selection: storage {} of {} candidates ({:?}, {} ago; not a receipt)\n",
+                choice.storage, choice.candidates, choice.reason,
+                duration(choice.age_secs.saturating_add(now.saturating_sub(status.updated_unix))),
+            ));
+        }
+        for row in p.stores.iter().filter(|row| row.route.is_some()) {
+            out.push_str(&format!(
+                "  storage {}  {:?}  verified/failed {}/{}  full-shard p50/p95 {}/{} (n={})  active {}  cooldown {}s\n",
+                row.storage, row.route.unwrap_or(super::performance::Route::Rclone), row.verified, row.failed,
+                ms(row.latency.p50_us), ms(row.latency.p95_us), row.latency.samples, row.active, row.cooldown_secs,
+            ));
+        }
+    }
     out.push_str("  open writes and OS/WebDAV caches not checked\n");
     if status.alerts.is_empty() {
         out.push_str("  other alerts: none\n");
@@ -270,6 +297,7 @@ mod tests {
             publication: None,
             reception: None,
             phase_timing: None,
+            performance: None,
             last_sync_unix: Some(940),
             alerts: vec![Alert {
                 kind: AlertKind::Errors,
