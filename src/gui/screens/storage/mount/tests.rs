@@ -147,7 +147,8 @@ fn native_frontend_choice_reaches_mount_cli() {
         (args.frontend, args.native_read_only)
     };
     use crate::cli::Frontend;
-    // Read-only reaches the CLI only where a native frontend exists.
+    // Explicit macFUSE always preserves read-only intent, even when the
+    // driver is missing. Auto keeps its separate availability rule.
     let native_here = Frontend::native_here().is_some();
     let mut form = super::MountForm::default();
     assert_eq!(
@@ -157,7 +158,9 @@ fn native_frontend_choice_reaches_mount_cli() {
     );
     form.frontend = Frontend::Fuse;
     form.native_read_only = true;
-    assert_eq!(parse(&form, false), (Frontend::Fuse, native_here));
+    assert_eq!(parse(&form, false), (Frontend::Fuse, cfg!(target_os = "macos") || native_here));
+    form.frontend = Frontend::Auto;
+    assert_eq!(parse(&form, false), (Frontend::Auto, native_here));
     assert_eq!(
         parse(&form, true),
         (Frontend::Auto, false),

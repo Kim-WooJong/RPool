@@ -150,6 +150,7 @@ struct Fixture {
     baseline: u32,
     pool: String,
     proof: [u8; 32],
+    proof_name: String,
 }
 impl Fixture {
     fn command(&self, exe: &Path) -> Command {
@@ -225,7 +226,7 @@ impl Fixture {
             mount_id: None,
             stdout: &out,
         };
-        let outcome = mount.exercise(op);
+        let outcome = mount.exercise(op).with_context(|| format!("phase {name}"));
         // The exclusive stop path belongs only to this child. Do not remove
         // an OS drive, signal a PID or clean up anything under a live mount.
         let requested = child.try_wait()?.is_none();
@@ -297,6 +298,7 @@ impl Mount<'_> {
             .take_while(|c| *c != 0)
             .collect::<Vec<_>>();
         ensure!(!expected.is_empty(), "missing volume target");
+        let device_len = expected.len();
         expected.push(92);
         expected.extend(path.file_name().context("not a filename")?.encode_wide());
         let mut buf = vec![0u16; 32768];
@@ -309,10 +311,15 @@ impl Mount<'_> {
                 VOLUME_NAME_NT | FILE_NAME_OPENED,
             )
         } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error()).context("query opened NT path");
+        }
+        ensure!(len < buf.len(), "opened NT path requires {len} units");
         ensure!(
-            len > 0 && len < buf.len() && buf[..len] == expected,
-            "file not on verified volume"
+            buf[..len].starts_with(&expected[..=device_len]),
+            "opened NT device or root separator mismatch"
         );
+        ensure!(buf[..len] == expected, "opened NT leaf mismatch");
         ensure!(
             file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
             "unexpected reparse point"
@@ -320,8 +327,11 @@ impl Mount<'_> {
         Ok(())
     }
     fn survivor(&self) -> Result<()> {
-        let p = PathBuf::from(format!("{}\\{}.proof", self.target, self.f.pool));
-        let mut file = fs::File::open(&p)?;
+        let p = PathBuf::from(format!("{}\\{}", self.target, self.f.proof_name));
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&p)?;
         self.pinned(&file, &p)?;
         let mut bytes = [0; 32];
         ensure!(file.metadata()?.len() == 32, "wrong proof size");
@@ -416,9 +426,9 @@ impl Mount<'_> {
         }
         ensure!(self.identity.is_some(), "readiness deadline: {reason}");
         self.owner()?;
-        self.survivor()?;
-        op(&self)?;
-        self.survivor()?;
+        self.survivor().context("pre-operation proof")?;
+        op(&self).context("fixture operation")?;
+        self.survivor().context("post-operation proof")?;
         let after = now();
         let until = Instant::now() + Duration::from_secs(120);
         while Instant::now() < until {
@@ -468,6 +478,7 @@ fn native_copy_lock_reopen() -> Result<()> {
         .to_owned();
     let mut proof = [0; 32];
     getrandom::fill(&mut proof).map_err(|_| anyhow::anyhow!("fixture entropy unavailable"))?;
+    let (proof_name, data_name) = fixture_names(&pool);
     let f = Fixture {
         root,
         rclone,
@@ -475,6 +486,7 @@ fn native_copy_lock_reopen() -> Result<()> {
         baseline,
         pool,
         proof,
+        proof_name,
     };
     fs::create_dir(f.root.join("config"))?;
     fs::create_dir(f.root.join("cipher"))?;
@@ -523,10 +535,10 @@ fn native_copy_lock_reopen() -> Result<()> {
         ])
         .spawn()?;
     wait_bounded(&mut create, 60)?;
-    let token = format!("{}.proof", f.pool);
-    fs::File::create_new(f.root.join(&token))?.write_all(&f.proof)?;
+    let token = f.proof_name.as_str();
+    fs::File::create_new(f.root.join(token))?.write_all(&f.proof)?;
     wait_bounded(
-        &mut f.cli().args(["put", &token, "--pool", &f.pool]).spawn()?,
+        &mut f.cli().args(["put", token, "--pool", &f.pool]).spawn()?,
         90,
     )?;
     let seed = f.root.join("seed");
@@ -548,10 +560,7 @@ fn native_copy_lock_reopen() -> Result<()> {
     let short = &f.proof[..16];
     fs::write(&local, &data)?;
     fs::write(&small, short)?;
-    let path = PathBuf::from(format!(
-        "{}:\\{}-한글 파일-🌿.bin",
-        f.letter as char, f.pool
-    ));
+    let path = PathBuf::from(format!("{}:\\{data_name}", f.letter as char));
     f.phase("write", false, |m| {
         ensure!(!path.try_exists()?, "target already exists");
         m.owner()?;
@@ -560,7 +569,7 @@ fn native_copy_lock_reopen() -> Result<()> {
             .write(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
-        m.pinned(&dst, &path)?;
+        m.pinned(&dst, &path).context("new file")?;
         std::io::copy(&mut fs::File::open(&local)?, &mut dst)?;
         dst.sync_all()?;
         drop(dst);
@@ -580,7 +589,7 @@ fn native_copy_lock_reopen() -> Result<()> {
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
-        m.pinned(&dst, &path)?;
+        m.pinned(&dst, &path).context("short overwrite")?;
         let mut previous = Vec::new();
         (&mut dst)
             .take(data.len() as u64 + 1)
@@ -615,7 +624,7 @@ fn native_copy_lock_reopen() -> Result<()> {
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?;
-        m.pinned(&file, &path)?;
+        m.pinned(&file, &path).context("delete handle")?;
         let mut previous = Vec::new();
         (&mut file).take(17).read_to_end(&mut previous)?;
         ensure!(previous == short, "unexpected deletion target");

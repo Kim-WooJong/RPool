@@ -7,6 +7,25 @@ use serde_json::Value;
 #[path = "native_cycle/windows.rs"]
 mod windows;
 
+// WinFsp uppercases an open node's name on case-insensitive volumes when
+// the callback supplies no normalized name (src/sys/create.c). Use invariant
+// fixture leaves so the *entire* NT path can still be compared verbatim.
+fn fixture_names(pool: &str) -> (String, String) {
+    let tag = pool.to_ascii_uppercase();
+    (format!("{tag}.PROOF"), format!("{tag}-한글 파일-🌿.BIN"))
+}
+
+#[test]
+fn fixture_leaves_survive_winfsp_upcase_without_folding_the_verified_path() {
+    let (proof, data) = fixture_names("rpool-native-aB3xY7");
+    assert_eq!(proof, "RPOOL-NATIVE-AB3XY7.PROOF");
+    assert_eq!(data, "RPOOL-NATIVE-AB3XY7-한글 파일-🌿.BIN");
+    for name in [proof, data] {
+        assert_eq!(name, name.to_uppercase());
+        assert!(!name.contains(['/', '\\', ':']));
+    }
+}
+
 /// Never select the usual RPool letter. A missing baseline is not an empty PC.
 fn candidate(mask: u32, absent: impl Fn(u8) -> bool) -> Option<u8> {
     if mask == 0 {

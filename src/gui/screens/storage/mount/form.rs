@@ -906,7 +906,19 @@ mod login_tests {
             assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
         }
         form.native_read_only = true;
-        assert!(form.mac_write_warning().is_none());
+        // Read-only resolves the unsafe-write restriction, not a missing
+        // driver. An explicit native selection must never become DAV.
+        assert!(!form.frontend.blocks_mac_write(form.native_read_only));
+        if crate::cli::Frontend::Fuse.installed() {
+            assert!(form.mac_write_warning().is_none());
+        } else {
+            let missing = tr("macFUSE files not detected. An explicit native request will not switch to NFS.");
+            assert_eq!(form.mac_write_warning(), Some(missing));
+            assert_eq!(form.start_impl("rclone", 0, false).unwrap_err(), missing);
+            assert!(!form.is_running() && form.native_read_only);
+            assert_eq!(form.frontend, crate::cli::Frontend::Fuse);
+            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+        }
     }
     use clap::Parser;
 

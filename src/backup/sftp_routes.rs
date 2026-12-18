@@ -512,9 +512,22 @@ mod unix {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         }
 
+        // A parallel test creating files under the same TMPDIR legitimately
+        // changes its ctime. CI pre-creates distinct, quiet physical parents.
+        // Do not retry an ACL rejection or relax the production checks.
+        fn trust_fixture(case: &str) -> tempfile::TempDir {
+            if let Some(root) = std::env::var_os("RPOOL_TEST_TRUST_ROOT") {
+                let parent = std::path::PathBuf::from(root).join(case);
+                assert!(parent.is_absolute());
+                assert_eq!(parent.canonicalize().unwrap(), parent);
+                return tempfile::tempdir_in(parent).unwrap();
+            }
+            tempfile::tempdir().unwrap()
+        }
+
         #[test]
         fn refuses_unprotected_or_symlink_route_file() {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = trust_fixture("permissions");
             let dir = temp.path().canonicalize().unwrap();
             let path = dir.join("routes.json");
             file(&path, br#"{"version":1,"routes":{}}"#, 0o644);
@@ -533,7 +546,7 @@ mod unix {
         fn policy_stable_across_reobscuring_but_changes_with_crypt_or_trust() {
             use crate::crypt::obscure::obscure;
 
-            let temp = tempfile::tempdir().unwrap();
+            let temp = trust_fixture("policy");
             let dir = temp.path().canonicalize().unwrap();
             let ssh = dir.join("ssh");
             let identity = dir.join("identity");

@@ -26,7 +26,16 @@ jobs:
           python-version: "3.12"
       - name: Physical macOS test temp
         if: runner.os == 'macOS'
-        run: python scripts/ci-prepare-temp.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/ci-prepare-temp.py
+          # Darwin checks the ctime of every trust-path ancestor, including
+          # TMPDIR. Keep both trust fixtures out of the busy shared test tree.
+          base=$(cd "$RUNNER_TEMP" && pwd -P)
+          trust=$(mktemp -d "$base/rpool-trust-XXXXXXXX")
+          mkdir -m 700 "$trust/policy" "$trust/permissions"
+          printf 'RPOOL_TEST_TRUST_ROOT=%s\n' "$trust" >> "$GITHUB_ENV"
       - name: Rust stable
         shell: bash
         run: rustup toolchain install stable --profile minimal && rustup default stable
