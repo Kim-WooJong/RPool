@@ -267,10 +267,22 @@ mod platform {
     }
 }
 
+/// Verify ownership and access without requiring a read-only mode (e.g. a password file).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn owner_only(file: &File, directory: bool) -> Result<()> {
+    platform::verify_private(file, directory)
+}
+
+/// Refuse credential handling on platforms without an owner/ACL implementation.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn owner_only(_: &File, _: bool) -> Result<()> {
+    anyhow::bail!("no private file checks on this platform")
+}
+
 /// Require owner privacy on both directories and files, plus read-only files.
 pub(super) fn check(file: &File, directory: bool) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    platform::verify_private(file, directory)?;
+    owner_only(file, directory)?;
     ensure!(
         directory || file.metadata()?.permissions().readonly(),
         "offline file is not read-only"

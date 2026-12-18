@@ -15,6 +15,16 @@ pub(crate) struct MountedStamp {
 }
 
 impl MountedStamp {
+    /// Bind organizer approval to this observed session and exact namespace
+    /// generation without publishing a workspace path or process identifier.
+    pub(crate) fn organizer_key(&self) -> String {
+        let mut h = blake3::Hasher::new_derive_key("RPool organizer workspace v1");
+        h.update(self.mount.as_bytes());
+        h.update(&self.generation.to_le_bytes());
+        h.update(&[u8::from(self.writable_native)]);
+        h.finalize().to_hex().to_string()
+    }
+
     pub(crate) fn is_session(&self, id: &str) -> bool {
         self.writable_native && self.mount == id
     }

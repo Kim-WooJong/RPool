@@ -9,8 +9,9 @@
 - **Browse without mounting.** Open a workspace in File Explorer to copy, move or review files and open verified document copies. A drive letter or OS mount is optional.
 - **Mount a shared drive.** Work from several PCs, browse versions and restore deleted files. Check uploads, publication and incoming changes separately.
 - **Monitor live performance.** Compare drive reads with network traffic and cache use. Optional smart read adapts prefetch and selects among verified alternatives.
-- **Organize files without duplicating them.** Add shared labels and favorites to published versions, or prepare a verified offline copy.
-- **Protect and move data.** Back up a folder, verify a snapshot, rehearse a restore and compare data movement before replacing a disk.
+- **[Organize a folder](docs/ON_DEMAND_ORGANIZE.md) without moving files.** Review suggestions by type, project or year. Apply shared labels to selected versions only.
+- **Protect and move data.** Keep verified offline copies, back up a folder, rehearse a restore and plan a disk replacement.
+- **[Inspect local restic backups](docs/RESTIC.md).** List snapshots and check data using external restic 0.20.0. Preview incremental backups on macOS and Linux. No restic writes or uploads.
 
 ## Get started
 
@@ -30,7 +31,7 @@ rpool --help
 
 ## Before using important files
 
-- **macOS:** A failed metadata copy on writable macFUSE, including in 2.27.0, can sync an empty revision. RPool 2.28.0 refuses that mount instead of switching backends. To add files, use an unmounted, writable primary workspace in **File Explorer**. [Details and recovery](docs/MOUNT.md#macos-copy-warning).
+- **macOS:** A failed metadata copy on writable macFUSE in older releases can sync an empty revision. Since 2.28.0 RPool refuses that mount instead of switching backends. To add files, use an unmounted, writable primary workspace in **File Explorer**. [Details and recovery](docs/MOUNT.md#macos-copy-warning).
 - Keep independent backups of your data, manifests, pool configuration and encryption keys. Parity is not a backup.
 - A local save or an empty upload queue does **not** prove that another PC has received the file. Check synchronization before switching clients, and upgrade shared PCs together.
 - Offline copies are **plaintext**. Shared labels do not pin versions. Keep the original storage until migration and recovery have been verified.

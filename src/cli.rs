@@ -227,9 +227,12 @@ pub(crate) enum Commands {
     /// Back up a local PC folder to a pool and restore older snapshots.
     Backup(crate::backup::BackupArgs),
 
+    /// Plan a one-time classification or explicitly apply reviewed file numbers.
+    Organize(crate::collections::organize::Options),
+
     /// Plan, prepare or open an exact offline drive snapshot.
     Offline(crate::mount::offline::Args),
-    /// Estimate file protection gaps and capacity growth.
+    /// Inspect protection gaps, capacity trends or a separate local restic repository.
     Protection(crate::protection::Args),
     /// Compare storage and access costs for protected placements.
     CostPlan(crate::placement::cost::Args),

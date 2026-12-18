@@ -43,6 +43,15 @@ pub(crate) fn run() -> Result<()> {
         })
     })) { return dispatch(cli); }
 
+    // The organizer acquires its own location lease for CLI and GUI alike.
+    // File names, custom classifications and plan IDs do not enter task history.
+    if matches!(command, Commands::Organize(_)) { return dispatch(cli); }
+
+    // Local restic inspection needs neither a pool lease nor command history.
+    if matches!(command, Commands::Protection(args) if args.is_local_restic()) {
+        return dispatch(cli);
+    }
+
     // Offline inspection/reading needs no live configuration. Network-enabled
     // preparation acquires a location-use lease itself before remote access.
     if matches!(command, Commands::Offline(_)) {
@@ -85,6 +94,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     {
         Commands::Gui => gui::launch(&cli.rclone, cli.login_auto_mount),
         Commands::Backup(args) => crate::backup::run(&cli.rclone, args),
+        Commands::Organize(args) => crate::collections::organize::run(&cli.rclone, args),
         Commands::Offline(args) => crate::mount::offline::run(&cli.rclone, args),
         Commands::Protection(args) => crate::protection::run(&cli.rclone, args),
         Commands::CostPlan(args) => crate::placement::cost::run(&cli.rclone, args),

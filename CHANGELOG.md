@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.29.0 — 2026-12-18
+
+- **Organize a folder on demand.** In Explorer or `rpool organize`, review suggestions by type, project, year or a filtered custom label. Select individual published revisions before applying shared labels. No file body analysis, moves, watcher, deletion or new copies. [Guide](https://github.com/Kim-WooJong/RPool/blob/v2.29.0/docs/ON_DEMAND_ORGANIZE.md).
+- **Inspect a local restic repository.** The Protection center and `rpool protection restic` list snapshot IDs/times and check structure or all data. Incremental preview is available on macOS and Linux only. Requires a separate trusted restic 0.20.0 executable. This bridge does not create, restore or upload snapshots, schedule tasks or change RPool's backup format. [Requirements](https://github.com/Kim-WooJong/RPool/blob/v2.29.0/docs/RESTIC.md).
+- **Upgrade:** finish pending publications, close workspaces and unmount before replacing the executables. Keep independent backups and keys. No format migration. Existing platform and [macOS mount restrictions](https://github.com/Kim-WooJong/RPool/blob/v2.29.0/docs/MOUNT.md#macos-copy-warning) remain in effect.
+
 ## 2.28.0 — 2026-12-18
 
 - **macOS compatibility change:** Native macFUSE mounts now require read-only access, including when selected by Automatic or at login. A failed metadata copy on older writable mounts could publish an empty revision. RPool refuses the unsafe mount instead of silently switching to WebDAV. Use **Drive → Browse once with macFUSE (read-only)** or `--native-read-only`. [Copy safety and recovery](https://github.com/Kim-WooJong/RPool/blob/v2.28.0/docs/MOUNT.md#macos-copy-warning).

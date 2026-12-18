@@ -1,5 +1,7 @@
 //! App-only collection memberships; never a file namespace or retention root.
 mod model;
+/// One-shot, revision-bound organization of published drive files.
+pub(crate) mod organize;
 #[cfg(test)]
 mod tests;
 
@@ -203,6 +205,12 @@ impl Target {
     }
 
     fn sources(&self, rclone: &str) -> Result<BTreeMap<String, (String, Content)>> {
+        self.sources_observed(rclone, |_| {})
+    }
+
+    /// Let a scoped planner count ineligible paths without revealing them or
+    /// inventing a second eligibility policy. No file contents are downloaded.
+    fn sources_observed(&self, rclone: &str, mut held: impl FnMut(&str)) -> Result<BTreeMap<String, (String, Content)>> {
         let source =
             metadata_browse::Source::at(rclone, &self.drive_roots, self.policy.native_crypt)?;
         let listed = source.list()?;
@@ -216,16 +224,15 @@ impl Target {
             .files
             .into_iter()
             .filter_map(|(path, resolved)| {
-                let version = versions.get(&path)?;
-                if path != resolved.event.path
-                    || version.conflict.is_some()
-                    || version.pending.is_some()
-                {
+                if path != resolved.event.path || versions.get(&path).is_none_or(|v| v.conflict.is_some() || v.pending.is_some()) {
+                    held(&path);
                     return None;
                 }
-                let content = resolved.event.content?;
-                self.eligible(&content)
-                    .then_some((resolved.event_id, (path, content)))
+                let Some(content) = resolved.event.content.filter(|c| self.eligible(c)) else {
+                    held(&path);
+                    return None;
+                };
+                Some((resolved.event_id, (path, content)))
             })
             .collect())
     }

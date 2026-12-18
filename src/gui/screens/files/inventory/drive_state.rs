@@ -290,6 +290,7 @@ pub(crate) struct DriveForm {
     pub(crate) query: String,
     /// Current folder, history, sort, view and selection of the explorer.
     pub(crate) explorer: ExplorerState,
+    pub(crate) organize: super::organize::Panel,
     pub(crate) workspace: super::workspace::Panel,
     pub(crate) opening: super::open_file::Panel,
     /// Trash, versions and rollback (per pool, in memory).
@@ -338,6 +339,7 @@ impl DriveForm {
     /// Switch to `pool`, resetting search and explorer state when it changes.
     pub(crate) fn select(&mut self, pool: String) {
         if pool != self.pool {
+            self.organize.leave();
             self.workspace.cancel_review();
             self.opening.leave();
             self.offline.leave();
@@ -722,7 +724,9 @@ impl DriveForm {
 
     pub(crate) fn poll_workspace(&mut self, mount: &mut crate::gui::screens::storage::mount::MountForm, settings: &mut crate::gui::settings::GuiSettings) {
         self.opening.poll();
-        if let Some(pool) = self.explorer_delete.poll() {
+        let moved = self.organize.poll();
+        let deleted = self.explorer_delete.poll();
+        for pool in moved.into_iter().chain(deleted) {
             // Even an error can be ambiguous after dispatch. Supersede any
             // pre-command listing, without a cloud fallback or another write.
             if let Some(old) = self.loaded.get_mut(&pool) {
@@ -743,6 +747,7 @@ impl DriveForm {
 
     /// Drop only the old view and unsubmitted confirmations, not running jobs.
     pub(crate) fn suspend_ambiguous_mount_view(&mut self) {
+        self.organize.leave();
         self.opening.leave();
         // An identical display path in a different workspace is not the
         // previously selected revision. Require a fresh user selection.

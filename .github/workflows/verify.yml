@@ -55,6 +55,32 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Unit and regression tests
         run: cargo test --locked --all-targets
+      - name: Pinned restic local inspection and repository invariance
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)     asset=linux_amd64.bz2;   pin=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7 ;;
+            macOS/ARM64)   asset=darwin_arm64.bz2;  pin=0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7 ;;
+            Windows/X64)   asset=windows_amd64.zip; pin=bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe ;;
+            *) exit 1 ;;
+          esac
+          hash() { if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 < "$1"; else sha256sum < "$1"; fi | cut -d' ' -f1; }
+          tool=$(mktemp -d "$(cd "$RUNNER_TEMP" && pwd -P)/restic-XXXXXXXX")
+          curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 -o "$tool/dist" "https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_${asset}"
+          [[ $(hash "$tool/dist") == "$pin" ]]
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z e -tzip -so "$tool/dist" '*.exe' > "$tool/restic.exe"
+            export RPOOL_TEST_RESTIC="$(cygpath -w "$tool/restic.exe")"
+          else
+            bzip2 -dc "$tool/dist" > "$tool/restic"
+            chmod 700 "$tool/restic"
+            export RPOOL_TEST_RESTIC="$tool/restic"
+          fi
+          RPOOL_TEST_RESTIC_SHA256=$(hash "$RPOOL_TEST_RESTIC")
+          export RPOOL_TEST_RESTIC_SHA256
+          cargo test --locked --bin rpool protection::restic::tests::real_tool::two_generations_inspection_only -- --exact --ignored --test-threads=1 | tee target/restic-inspect.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/restic-inspect.log
       - name: Local rclone DAV revision fence and reopen
         run: cargo test --locked --bin rpool mount::dav::tests::rclone_vfs::rclone_webdav_conflict_requires_a_fresh_drive_for_unconditioned_reads -- --exact --ignored --test-threads=1
       - name: Local crypt compatibility
@@ -74,6 +100,7 @@ jobs:
             mount::native_sync_tests::publication::packed_small_file_publication_benchmark \
             mount::native_sync_tests::publication::native_publication_batch_refuses_corrupt_replica_before_children \
             collections::tests::two_classifications_share_one_original_across_independent_pcs \
+            collections::tests::organizer_review_and_scoped_apply_across_profiles \
             collections::tests::a_record_on_one_replica_blocks_changes_until_repaired
           do
             cargo test --locked --bin rpool "$test" -- --exact --ignored --test-threads=1 | tee target/isolated-test.log

@@ -253,6 +253,69 @@ fn error_text<T>(result: Result<T>) -> String {
     }
 }
 
+/// The review is metadata-only, changes shared labels only on explicit apply,
+/// and never silently retargets a file changed while the operator was reading.
+#[test]
+#[ignore = "isolated local crypt replicas and per-process configuration only"]
+fn organizer_review_and_scoped_apply_across_profiles() {
+    use super::organize::{apply, plan, By, Problem, Query};
+    let tool = rclone();
+    let root = tempfile::tempdir_in(crate::drive_history::export_local::user_temp_dir().unwrap()).unwrap();
+    let temp = root.path();
+    let (a, b) = setup(temp, &tool);
+    a.activate();
+    let drive = open(&tool, &temp.join("pc-a/workspace"), "PC-A");
+    let original = write(&drive, ORIGINAL, TEXT.as_bytes());
+    let other = write(&drive, "Docs/talk.PPTX", b"group two");
+    write(&drive, "Docs/secret.pdf", b"withheld");
+    write(&drive, "Docs2/other.pdf", b"different folder");
+    let q = Query {pool: POOL.into(), folder: "Docs".into(), ..Query::default()};
+    let before = replica_objects(temp);
+    let first = plan(&tool,&q).unwrap();
+    assert_eq!(first.rows.len(),2);
+    assert_eq!(first.held,1);
+    assert_eq!(first.rows[0].revision,original);
+    assert_eq!(first.rows[1].revision,other);
+    assert!(matches!(apply(&tool,&q,&first.id,&[]), Err(Problem::Selection)));
+    let changed = Query { extension:Some("txt".into()), ..q.clone() };
+    assert!(matches!(apply(&tool,&changed,&first.id,&[1]),Err(Problem::Stale)));
+    b.activate();
+    assert!(matches!(apply(&tool,&q,&first.id,&[1]),Err(Problem::Stale)));
+    a.activate();
+    assert_eq!(replica_objects(temp), before);
+    let outcome=apply(&tool,&q,&first.id,&[1]).unwrap();
+    assert_eq!(outcome.confirmed,vec![1]);
+    assert!(outcome.uncertain.is_none() && outcome.remaining.is_empty() && !outcome.moved);
+    assert!(matches!(apply(&tool,&q,&first.id,&[1]),Err(Problem::Stale)));
+    assert_objects_kept(temp,&before,"organizer label");
+    b.activate();
+    assert_eq!(entries(&load(&tool,POOL).unwrap()),BTreeSet::from([entry("문서",&original,Some(ORIGINAL))]));
+    a.activate();
+    let second = plan(&tool,&q).unwrap();
+    assert_eq!((second.rows.len(),second.already),(1,1));
+    write(&drive,"Docs/talk.PPTX", b"group six");
+    assert!(matches!(apply(&tool,&q,&second.id,&[1]),Err(Problem::Stale)));
+    assert_eq!(read(&drive,ORIGINAL).1,TEXT.as_bytes());
+    assert_eq!(read(&drive,"Docs/talk.PPTX").1,b"group six");
+
+    let path = "Docs/Orion/2025-meeting.md";
+    let text = b"Meeting agenda and decisions\n";
+    let id = write(&drive, path, text);
+    let mut scoped = Query { recursive:true, extension:Some("md".into()), by:By::Project, ..q.clone() };
+    let project = plan(&tool, &scoped).unwrap();
+    assert_eq!(project.rows.len(),1);
+    assert_eq!(project.rows[0].label.as_deref(),Some("프로젝트 Orion"));
+    scoped.by = By::Year;
+    assert!(matches!(apply(&tool,&scoped,&project.id,&[1]),Err(Problem::Stale)));
+    let year = plan(&tool, &scoped).unwrap();
+    assert_eq!(year.rows[0].label.as_deref(),Some("연도 2025"));
+    assert_eq!(apply(&tool,&scoped,&year.id,&[1]).unwrap().confirmed, [1]);
+    b.activate();
+    assert!(entries(&load(&tool,POOL).unwrap()).contains(&entry("연도 2025",&id,Some(path))));
+    a.activate();
+    assert_eq!(read(&drive,path).1,text);
+}
+
 #[test]
 #[ignore = "requires rclone; sets process environment"]
 fn two_classifications_share_one_original_across_independent_pcs() {

@@ -4,6 +4,8 @@ use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 mod files;
+/// Local-only checks using a user-selected external restic executable.
+pub(crate) mod restic;
 mod trend;
 
 /// Read-only protection views, except for an explicit capacity observation.
@@ -14,9 +16,18 @@ pub(crate) struct Args {
     command: Command,
 }
 
+impl Args {
+    /// Only this subcommand bypasses the pool lease and never uses pool configuration.
+    pub(crate) fn is_local_restic(&self) -> bool {
+        matches!(&self.command, Command::Restic(_))
+    }
+}
+
 /// Commands available under `protection`.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect an idle local restic repository or estimate a backup without saving it.
+    Restic(restic::Options),
     /// List files with protection gaps in the committed, published namespace.
     Files {
         /// Saved pool name.
@@ -69,6 +80,7 @@ fn policy(name: &str) -> Result<crate::models::PoolDefinition> {
 /// CLI entry point, invoked by application dispatch.
 pub(crate) fn run(rclone: &str, args: Args) -> Result<()> {
     match args.command {
+        Command::Restic(options) => restic::run(options),
         Command::Files { pool, workspace, path, check } => {
             files::run(rclone, &pool, workspace.as_deref(), path.as_deref(), check)
         }

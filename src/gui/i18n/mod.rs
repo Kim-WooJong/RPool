@@ -95,7 +95,8 @@ macro_rules! table {
     };
 }
 /// Translation areas compiled into the binary (see `table!`).
-const TABLES: [(&str, [&str; 3]); 15] = [
+const TABLES: [(&str, [&str; 3]); 17] = [
+    table!("organize"),
     table!("workspace"),
     table!("files_health_protection"),
     table!("care"),
@@ -108,6 +109,7 @@ const TABLES: [(&str, [&str; 3]); 15] = [
     table!("migration_drive"),
     table!("migration_retire"),
     table!("monitoring"),
+    table!("restic"),
     table!("storage"),
     table!("storage_manager"),
     table!("tooling"),

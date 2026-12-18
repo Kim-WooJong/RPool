@@ -10,6 +10,7 @@
 //! consent. Results are kept per selection; one that no longer matches the
 //! chosen pool, its saved definition, scope or backup name is flagged and left
 //! out of the summary, and old results are labeled stale.
+//! The opt-in restic card is independent and never feeds that summary.
 
 mod assess;
 mod capacity_view;
@@ -18,6 +19,8 @@ mod files_view;
 mod overview;
 mod report;
 mod request;
+/// Session-only checks of an independent local restic repository.
+mod restic;
 mod runner;
 mod slot;
 mod text;
@@ -53,6 +56,8 @@ pub(crate) struct Panel {
     deep_ack: Option<Key>,
     /// Consent for one exact remote observation plus local append (pool, file).
     observe_ack: Option<Key>,
+    /// Independent local repository card; never contributes native evidence.
+    restic: restic::Card,
     scroll_schedule: bool,
 }
 
@@ -121,12 +126,19 @@ impl Panel {
         let trend = self.trend.poll();
         let receipts = self.receipts.poll();
         let attempt = self.attempt.poll();
-        scan | deep | trend | receipts | attempt
+        let restic = self.restic.poll();
+        scan | deep | trend | receipts | attempt | restic
     }
 
     /// Leaving the view drops only unconsumed confirmations. Running queries
     /// are still collected by the app and stay bound to their original input.
     pub(crate) fn leave(&mut self) {
+        self.disarm_native();
+        self.restic.leave();
+    }
+
+    /// Clears the pool-bound acknowledgements without affecting restic.
+    fn disarm_native(&mut self) {
         self.deep_ack = None;
         self.observe_ack = None;
     }
@@ -138,6 +150,7 @@ impl Panel {
             || self.trend.running()
             || self.receipts.running()
             || self.attempt.running()
+            || self.restic.busy()
     }
 
     /// Keeps the selected pool among the saved pools; a lone pool is preselected
@@ -163,7 +176,7 @@ impl Panel {
         let target_at_start = self.inputs.pool.clone();
         self.target_card(ui, env);
         if target_at_start != self.inputs.pool {
-            self.leave();
+            self.disarm_native();
             ui.ctx().request_repaint();
             return None;
         }
@@ -216,6 +229,7 @@ impl Panel {
             None => {}
         }
 
+        self.restic.show(ui);
         self.files_card(ui, env, &keys);
         self.capacity_card(ui, env, &keys);
         self.evidence_card(ui, env, &keys);

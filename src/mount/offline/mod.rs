@@ -3,6 +3,11 @@
 mod browse;
 mod local;
 mod private;
+/// Reuse only physical, read-only path checks outside the offline store.
+pub(crate) mod inspection {
+    pub(crate) use super::local::{child, directory, file, metadata, plain};
+    pub(crate) use super::private::owner_only;
+}
 mod source;
 mod transfer;
 

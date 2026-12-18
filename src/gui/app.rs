@@ -173,6 +173,7 @@ impl RpoolGui {
     fn input_job(&self) -> bool {
         self.state.inventory.drive.opening.handing_off()
             || self.state.inventory.drive.opening.preparing()
+            || self.state.inventory.drive.organize.busy()
             || self.state.inventory.drive.explorer_delete.running()
             || self.state.inventory.drive.folder_checkpoints.busy()
             || self.state.inventory.drive.offline.busy() || self.state.protection.busy()
@@ -548,6 +549,7 @@ impl eframe::App for RpoolGui {
             self.state.protection.leave();
         }
         if self.state.page != Page::Explorer {
+            self.state.inventory.drive.organize.leave();
             self.state.inventory.drive.workspace.cancel_review();
             self.state.inventory.drive.explorer_delete.cancel();
             self.state.inventory.drive.opening.leave();

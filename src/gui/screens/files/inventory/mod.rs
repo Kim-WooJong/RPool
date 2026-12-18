@@ -20,6 +20,7 @@ pub(crate) mod history;
 /// Exact-version, local-first pinning for one selected Explorer item.
 mod offline;
 mod open_file;
+mod organize;
 mod workspace;
 /// The "Rebuild inventory" panel.
 mod rebuild;
@@ -51,6 +52,11 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
         // No other Explorer commands or workspace close while the confirmed
         // transaction is in flight. The app still owns page navigation.
         form.explorer_delete.show_status(ui, &form.pool);
+        return;
+    }
+    if form.organize.active() {
+        let blocked = deletion_blocked(form, task.is_running() || state.protection.busy());
+        organize::show(ui, form, &state.mount, &state.settings.rclone, &state.pool_names, blocked);
         return;
     }
     let mut open_drive = false;
@@ -203,6 +209,10 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
         }
         shared_collections_panel(ui, form, &state.settings.rclone);
         let blocked = deletion_blocked(form, task.is_running() || state.protection.busy());
+        if organize::button(ui, form, &state.mount, &state.settings.rclone, &state.pool_names, blocked) {
+            form.explorer_delete.cancel();
+            return;
+        }
         explorer_delete::button(ui, form, blocked);
         let active = mounted || form.workspace.owns(&form.pool);
         if !offline::show(ui, form, &state.settings.rclone, active, task.is_running()) {

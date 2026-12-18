@@ -15,7 +15,7 @@ const MARKER: &str = "rpool-offline-v1";
 const MAGIC: &[u8] = b"RPool offline plaintext store v1\n";
 
 /// Only true absence is optional; links and cloud placeholders are errors.
-pub(super) fn metadata(path: &Path) -> Result<Option<Metadata>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             ensure!(
@@ -44,7 +44,7 @@ pub(super) fn metadata(path: &Path) -> Result<Option<Metadata>> {
 }
 
 /// Reject ambiguous input before canonicalization can hide its spelling.
-fn plain(path: &Path) -> Result<()> {
+pub(crate) fn plain(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute() && path.file_name().is_some(),
         "use an absolute local path below a real parent"
@@ -113,7 +113,7 @@ fn plain(path: &Path) -> Result<()> {
 }
 
 /// Stop at the first nonlocal ancestor, before looking up a descendant.
-fn directory(path: &Path) -> Result<LocalRoot> {
+pub(crate) fn directory(path: &Path) -> Result<LocalRoot> {
     let mut walk = PathBuf::new();
     for part in path.components() {
         walk.push(part);
@@ -151,7 +151,7 @@ pub(super) fn workspace(path: &Path) -> Result<LocalRoot> {
 }
 
 /// Check a known child is a real directory on the parent's volume.
-pub(super) fn child(dir: &LocalRoot, leaf: &str) -> Result<LocalRoot> {
+pub(crate) fn child(dir: &LocalRoot, leaf: &str) -> Result<LocalRoot> {
     let path = dir.path().join(leaf);
     ensure!(
         metadata(&path)?.is_some_and(|m| m.is_dir()),
@@ -166,7 +166,7 @@ pub(super) fn child(dir: &LocalRoot, leaf: &str) -> Result<LocalRoot> {
 }
 
 /// Open one ordinary leaf read-only without following the final link.
-pub(super) fn file(dir: &LocalRoot, leaf: &str) -> Result<Option<File>> {
+pub(crate) fn file(dir: &LocalRoot, leaf: &str) -> Result<Option<File>> {
     ensure!(
         !leaf.is_empty() && !leaf.contains(['/', '\\', ':']) && !matches!(leaf, "." | ".."),
         "invalid leaf"

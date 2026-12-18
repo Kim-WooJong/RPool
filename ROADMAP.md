@@ -67,6 +67,10 @@ The working plan for rpool. Update it when scope changes. Release history is in
 - [Native time evidence](docs/DRIVE_TIMESTAMPS.md), [protected price choices](docs/COST_PLACEMENT.md),
   [optional historical group reuse](docs/VERSION_REUSE.md) and [AWS crypt object reuse](docs/BUCKET_PUT.md).
 
+## Personal data platform — next delivery gates
+
+See the [prioritized platform plan](docs/PERSONAL_PLATFORM.md) for the user problems, current limits and acceptance criteria. The [local restic bridge](docs/RESTIC.md) starts with inspection and simulation only. Qualify an isolated two-generation restore before local capture. Do not enable unattended delivery before interruption-safe publication, receiver evidence and independent recovery are proven. This does not promote the strict SFTP candidate or change existing jobs.
+
 ## Open — ordered by evidence needed
 
 ### 1. Reliability and field qualification
