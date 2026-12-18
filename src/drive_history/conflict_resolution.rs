@@ -87,7 +87,7 @@ fn transact<T: serde::de::DeserializeOwned>(
     let path = path.strip_prefix('/').unwrap_or(path);
     validate(path, take, confirm)?;
     let mount = drop_import::mounted(pool)?;
-    let workspace = Path::new(&mount.workspace);
+    let workspace = &super::app_session::channel(&mount)?;
     let op = Op::ResolveConflict(Request {
         mount_id: mount.id.clone(),
         path: path.into(),

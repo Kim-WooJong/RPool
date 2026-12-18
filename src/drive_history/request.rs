@@ -135,6 +135,18 @@ pub(crate) fn wait_copy(
     timeout: Duration,
     session_status: impl Fn() -> (bool, bool),
 ) -> CopyWait {
+    wait_for_receipt(workspace, id, timeout, false, session_status)
+}
+
+/// A private Explorer ticket is local. Briefly poll only its answer faster,
+/// not the PID, the lease or any provider. Back off for lengthy downloads.
+pub(super) fn wait_for_receipt(
+    workspace: &Path,
+    id: &str,
+    timeout: Duration,
+    private: bool,
+    session_status: impl Fn() -> (bool, bool),
+) -> CopyWait {
     let answer = responses(workspace).join(format!("{id}.json"));
     let pending = requests(workspace).join(format!("{id}.json"));
     let read_answer = || -> Option<Response> {
@@ -145,25 +157,49 @@ pub(crate) fn wait_copy(
         let _ = fs::remove_file(&answer);
         Some(response)
     };
+    // A fast local receipt should not pay a fixed 500 ms delay. Only probe
+    // this ticket more often; PID/lease checks keep their old cadence.
+    const MAX_PAUSE: Duration = Duration::from_millis(500);
     let started = Instant::now();
+    // Arm before checking the file. A receipt published during setup is
+    // already present; notifications never replace the ticket/lease checks.
+    let mut wake = if private {
+        super::ticket_wake::Wake::new(&responses(workspace))
+    } else {
+        super::ticket_wake::Wake::default()
+    };
+    let mut probe_due = Duration::ZERO;
+    let mut pause = Duration::from_millis(20);
     loop {
         if let Some(response) = read_answer() {
             return CopyWait::Answer(response);
         }
-        let (active, alive) = session_status();
-        if !active || started.elapsed() >= timeout {
-            if fs::remove_file(&pending).is_ok() {
-                return CopyWait::Withdrawn;
+        let elapsed = started.elapsed();
+        if elapsed >= probe_due || elapsed >= timeout {
+            let (active, alive) = session_status();
+            if !active || started.elapsed() >= timeout {
+                if fs::remove_file(&pending).is_ok() {
+                    return CopyWait::Withdrawn;
+                }
+                if let Some(response) = read_answer() {
+                    return CopyWait::Answer(response);
+                }
+                return CopyWait::Unknown {
+                    may_read_staging: alive,
+                    answer,
+                };
             }
-            if let Some(response) = read_answer() {
-                return CopyWait::Answer(response);
-            }
-            return CopyWait::Unknown {
-                may_read_staging: alive,
-                answer,
-            };
+            probe_due = started.elapsed().saturating_add(MAX_PAUSE);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let left = timeout.min(probe_due).saturating_sub(started.elapsed());
+        let cap = match (private, elapsed.as_secs()) {
+            (true, 0..=1) => Duration::from_millis(50),
+            (true, 2..=9) => Duration::from_millis(100),
+            _ => MAX_PAUSE,
+        };
+        if !wake.wait(pause.min(left).min(cap)) {
+            pause = (pause * 2).min(MAX_PAUSE);
+        }
     }
 }
 
@@ -331,5 +367,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn private_queue_rescan_claims_each_ticket_once_and_skips_withdrawals() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = send(root, "demo", &Op::TrashList).unwrap();
+        let declined = send(root, "demo", &Op::TrashList).unwrap();
+        assert!(matches!(wait_for_receipt(root, &declined, Duration::ZERO, true, || (false, false)), CopyWait::Withdrawn));
+        let calls = Cell::new(0);
+        let handle = |_: &Request| {
+            if calls.get() == 0 {
+                send(root, "demo", &Op::TrashList)?;
+            }
+            calls.set(calls.get() + 1);
+            Ok((Value::Null, vec![]))
+        };
+        assert_eq!(serve(root, &handle).unwrap(), 1);
+        assert_eq!(serve(root, &handle).unwrap(), 1);
+        assert_eq!(serve(root, &handle).unwrap(), 0);
+        assert_eq!(calls.get(), 2);
+        assert!(matches!(wait_for_receipt(root, &first, Duration::ZERO, true, || panic!("answer already posted")), CopyWait::Answer(a) if a.ok));
+        assert!(!responses(root).join(format!("{declined}.json")).exists());
+    }
+
+    #[test]
+    fn explorer_receipt_observation_after_second_lease_probe() {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let id = send(root, "demo", &Op::TrashList).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let probes = Cell::new(0);
+            std::thread::scope(|scope| {
+                let job = scope.spawn(move || {
+                    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    std::thread::sleep(Duration::from_millis(35));
+                    assert_eq!(serve(root, &|_| Ok((Value::Null, vec![]))).unwrap(), 1);
+                });
+                let result = wait_for_receipt(root, &id, Duration::from_secs(4), private, || {
+                    probes.set(probes.get() + 1);
+                    if probes.get() == 2 {
+                        tx.send(()).unwrap();
+                    }
+                    (true, true)
+                });
+                assert!(matches!(result, CopyWait::Answer(a) if a.ok && a.id == id));
+                job.join().unwrap();
+            });
+            assert!(probes.get() >= 2);
+        }
     }
 }

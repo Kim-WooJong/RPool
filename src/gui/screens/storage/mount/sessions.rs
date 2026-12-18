@@ -313,7 +313,29 @@ impl MountForm {
     }
 
     pub(super) fn conflict_for(&self, action: u8, login: bool) -> Option<Conflict> {
+        if let Some((pool, workspace)) = crate::drive_history::app_session::reservation() {
+            let active = SessionSpec { pool, workspace, mountpoint: String::new(), frontend: None, reads: vec![] };
+            if let Some(blocked) = conflict(&self.spec_for(action), [&active], true) {
+                return Some(blocked);
+            }
+        }
         self.conflict_with(action, login, &external_mounts())
+    }
+
+    pub(crate) fn explorer_conflict(&self, pool: &str, workspace: &str) -> Option<Conflict> {
+        let wanted = SessionSpec { pool: pool.into(), workspace: workspace.into(), mountpoint: String::new(), frontend: None, reads: vec![] };
+        let external = external_mounts();
+        let selected = self.session.spec.as_ref().filter(|_| self.session.is_running());
+        let others = self.other_running().chain(selected).chain(external.iter().map(|e| &e.spec));
+        for other in others {
+            if let Some(blocked) = conflict(&wanted, [other], true) {
+                return Some(blocked);
+            }
+            if workspaces_overlap(workspace, &other.mountpoint) {
+                return Some(Conflict::Workspace(other.pool.clone()));
+            }
+        }
+        None
     }
 
     fn conflict_with(

@@ -11,6 +11,7 @@ mod drive;
 mod drive_drop;
 mod drive_state;
 mod explorer;
+mod explorer_delete;
 mod explorer_move;
 /// Search and coding filter of the archives table.
 mod filters;
@@ -18,6 +19,8 @@ mod folder_checkpoints;
 pub(crate) mod history;
 /// Exact-version, local-first pinning for one selected Explorer item.
 mod offline;
+mod open_file;
+mod workspace;
 /// The "Rebuild inventory" panel.
 mod rebuild;
 mod shared_collections;
@@ -44,6 +47,12 @@ use eframe::egui;
 pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
     state.inventory.drive.sync_pools(&state.pool_names);
     let form = &mut state.inventory.drive;
+    if form.explorer_delete.running() {
+        // No other Explorer commands or workspace close while the confirmed
+        // transaction is in flight. The app still owns page navigation.
+        form.explorer_delete.show_status(ui, &form.pool);
+        return;
+    }
     let mut open_drive = false;
     let mut open_checkpoints = false;
     let mut open_collections = false;
@@ -54,7 +63,9 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
         if ambiguous {
             return;
         }
-        drive::toolbar(ui, form, &state.settings.rclone);
+        if !form.workspace.owns(&form.pool) || crate::drive_history::app_session::session_id(&form.pool).is_some() {
+            drive::toolbar(ui, form, &state.settings.rclone);
+        }
         open_checkpoints = ui
             .add_enabled(
                 !form.history.trash_open
@@ -66,7 +77,7 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
                 egui::Button::new(tr("Named checkpoints…")),
             )
             .on_disabled_hover_text(tr(
-                "Folder versions require a current writable native mount.",
+                "Open a writable workspace to manage files.",
             ))
             .clicked();
         open_collections = ui
@@ -79,12 +90,22 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
             .add_enabled(!form.pool.is_empty(), egui::Button::new(tr("Open Drive")))
             .clicked();
     });
+    let mounted = state.mount.mounted_sessions().iter().any(|s| s.pool == form.pool)
+        || form.current().is_some_and(|v| matches!(v, drive_state::DriveLoad::Ready(t) if t.mode == "v6-mounted"));
+    let busy = task.is_running() || form.offline.busy() || form.folder_checkpoints.busy()
+        || form.drive_drop.running() || form.new_folder.running() || form.explorer_move.reviewing()
+        || form.opening.busy();
+    if form.workspace.show(ui, &form.pool, &mut state.mount, &mut state.settings, mounted, busy) {
+        form.suspend_ambiguous_mount_view();
+        return;
+    }
     if ambiguous {
         form.suspend_ambiguous_mount_view();
         theme::hint(ui, tr("Multiple workspaces for this pool are mounted; unmount the others before browsing this view"));
         return;
     }
     if open_drive {
+        form.explorer_delete.cancel();
         form.offline.leave();
         form.drive_drop.cancel_review();
         form.explorer_move.cancel();
@@ -97,9 +118,11 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     }
     ui.add_space(theme::SUBSECTION_GAP);
     if open_collections {
+        form.explorer_delete.cancel();
         form.shared_collections.open(ui.ctx(), &form.pool, &state.settings.rclone);
     }
     if open_checkpoints {
+        form.explorer_delete.cancel();
         form.drive_drop.cancel_review();
         form.explorer_move.cancel();
         form.archive_drop.reset();
@@ -113,10 +136,13 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     let stamp = form.mounted_stamp();
     form.folder_checkpoints.guard_mount(stamp.as_ref());
     if form.folder_checkpoints.show(ui, &form.pool) {
+        form.explorer_delete.cancel();
         form.offline.leave();
         return;
     }
+    form.explorer_delete.show_status(ui, &form.pool);
     if state.pool_names.is_empty() {
+        form.explorer_delete.cancel();
         theme::hint(ui, tr("No pools yet: create one in Storage › Pools first."));
     } else {
         let can_drop = !form.history.trash_open
@@ -139,7 +165,7 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
             stamp,
             moves_enabled,
         ) {
-            form.refresh_mounted();
+            form.refresh_after_change(ui.ctx());
         }
         let can_drop = can_drop && !form.explorer_move.reviewing();
         if can_drop && !form.archive_drop.reviewing() && !form.drive_drop.reviewing() {
@@ -148,7 +174,7 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
                 .new_folder
                 .show(ui, &form.pool, form.explorer.nav.current(), stamp)
             {
-                form.refresh_mounted();
+                form.refresh_after_change(ui.ctx());
             }
         } else {
             form.new_folder.cancel();
@@ -159,7 +185,7 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
                 .drive_drop
                 .show(ui, &form.pool, form.explorer.nav.current(), stamp)
             {
-                form.refresh_mounted();
+                form.refresh_after_change(ui.ctx());
             }
         } else {
             form.drive_drop.cancel_review();
@@ -169,17 +195,47 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
             && !form.new_folder.reviewing()
             && archive_drop::show(ui, &mut form.archive_drop, &form.pool, &mut state.upload)
         {
+            form.explorer_delete.cancel();
             form.offline.leave();
             state.files_section = FilesSection::Upload;
             state.page = crate::gui::state::Page::Files;
             return;
         }
         shared_collections_panel(ui, form, &state.settings.rclone);
-        let active = state.mount.mounted_sessions().iter().any(|s| s.pool == form.pool);
+        let blocked = deletion_blocked(form, task.is_running() || state.protection.busy());
+        explorer_delete::button(ui, form, blocked);
+        let active = mounted || form.workspace.owns(&form.pool);
         if !offline::show(ui, form, &state.settings.rclone, active, task.is_running()) {
             drive::body(ui, form, task, &state.settings.rclone);
+            open_file::show(ui, form, &state.settings.rclone);
+            let blocked = deletion_blocked(form, task.is_running() || state.protection.busy());
+            explorer_delete::review(ui, form, blocked);
+        } else {
+            form.explorer_delete.cancel();
         }
     }
+}
+
+fn deletion_blocked(form: &mut drive_state::DriveForm, busy: bool) -> bool {
+    busy || form.history.trash_open
+        || form.history.versions.is_some()
+        || form.history.rollback.is_some()
+        || form.history.dialog.is_some()
+        || form.history.running.is_some()
+        || form.history.export.is_some()
+        || form.history.batch.poll()
+        || form.history.refresh_drive.contains(&form.pool)
+        || form.archive_drop.reviewing()
+        || form.drive_drop.reviewing()
+        || form.drive_drop.running()
+        || form.new_folder.reviewing()
+        || form.new_folder.running()
+        || form.explorer_move.reviewing()
+        || form.folder_checkpoints.busy()
+        || form.offline.reviewing()
+        || form.offline.busy()
+        || form.opening.busy()
+        || form.shared_collections.is_open(&form.pool)
 }
 
 /// The shared collections panel of the Explorer's pool. Add uses the single

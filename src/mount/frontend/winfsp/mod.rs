@@ -60,6 +60,8 @@ pub(super) fn mount(
         .map_err(|_| anyhow!("mountpoint contains a NUL character"))?;
     let stopped = Arc::new(AtomicBool::new(false));
     let context = filesystem::RpoolWinFs::new(core, read_only, stopped.clone())?;
+    // An initially free letter can be claimed during the initial pull.
+    crate::mount::adapter::check_native_letter(mountpoint)?;
     let fs = FileSystem::start(
         Params {
             volume_params: volume,

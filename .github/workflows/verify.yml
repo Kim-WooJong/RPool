@@ -105,6 +105,18 @@ jobs:
           fi
           if [[ "$RUNNER_OS" == macOS ]]; then scratch="$TMPDIR"; fi
           python -u scripts/test-pc-folder-backup.py --rpool "$bin" --rclone "$RPOOL_TEST_RCLONE" --scratch "$scratch"
+      - name: WinFsp native copy, sharing, read-only and fresh peer
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 20
+        env:
+          RPOOL_WINFSP_QA: dedicated-disposable
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cargo test --locked --release --test native_cycle windows::native_copy_lock_reopen -- --exact --ignored --nocapture --test-threads=1 | tee target/native-cycle.log
+          grep -F 'WINFSP_CYCLE_OK:' target/native-cycle.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/native-cycle.log
       - name: Windows native mounted I/O
         if: runner.os == 'Windows'
         shell: pwsh

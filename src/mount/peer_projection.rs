@@ -85,6 +85,15 @@ fn allocate(
 /// its path; multiple heads become a [`Conflict`] with originals and
 /// peer-named branches. Deleted-only paths are omitted.
 pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
+    project_with_heads(events).map(|(projection, _)| projection)
+}
+
+/// Preserve the already validated, effective heads for the live namespace.
+/// This is after holding incomplete moves and excluding carried edits, not
+/// the raw visible names (which omit tombstones and may be peer aliases).
+pub(super) fn project_with_heads(
+    events: &BTreeMap<String, Event>,
+) -> Result<(Projection, BTreeMap<String, BTreeSet<String>>)> {
     let raw_heads = shared_model::validated_heads(events)?;
     let effective = super::move_lineage::effective(events)?;
     let events = effective.as_ref();
@@ -286,7 +295,7 @@ pub(crate) fn project(events: &BTreeMap<String, Event>) -> Result<Projection> {
     result.conflicts.retain(|group| {
         !group.originals.is_empty() || group.branches.iter().any(|b| b.file.is_some())
     });
-    Ok(result)
+    Ok((result, heads))
 }
 
 #[cfg(test)]

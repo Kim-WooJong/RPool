@@ -1,4 +1,12 @@
 {
+  "Current session: macFUSE (read-only). The settings below are for the next connection.": "現在は macFUSE の読み取り専用接続です。下の設定は次の接続用です。",
+  "Check the mount target, native driver and pending imports first.": "マウント先、ドライバー、インポート待ちのアーカイブを確認してください。",
+  "macFUSE files not detected. An explicit native request will not switch to NFS.": "macFUSE が見つかりません。明示的な指定では NFS に切り替わりません。",
+  "Browse once with macFUSE (read-only)": "今回だけ macFUSE で開く（読み取り専用）",
+  "Does not save settings or change login mounts. No listed archive imports.": "設定やログイン時の接続は変更しません。インポート一覧が空のときだけ使えます。",
+  "This choice uses NFS, not macFUSE. Use the one-time read-only button to try macFUSE without changing it.": "この接続は macFUSE ではなく NFS を使用します。設定を変えずに今回だけ macFUSE を試せます。",
+  "macFUSE files detected. Mounting is verified on connection. Native writes are disabled for safety.": "macFUSE を検出しました。接続時に動作を確認します。安全のためネイティブ書き込みは無効です。",
+  "A failed copy can empty a file on macFUSE. For viewing, select Mount read-only in Connection settings. To add files, unmount and open the writable primary workspace in File Explorer.": "macFUSE でコピーに失敗すると既存のファイルが空になることがあります。閲覧には接続設定で読み取り専用マウントを選択してください。ファイルを追加するにはマウントを解除し、ファイルエクスプローラーで書き込み可能なメインのワークスペースを開いてください。",
   "Smart read": "スマート読み取り",
   "Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first.": "他のプロバイダーからシャード全体を取得する場合があり、料金やシーク時間が増えることがあります。必要な部分のみのダウンロードを先にオフにしてください。",
   "Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount.": "同等のデータ・パリティシャードの読み取り先に優先順位を付け、先読み幅を自動調整します。次回のマウントから適用されます。",

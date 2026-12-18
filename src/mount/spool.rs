@@ -103,8 +103,9 @@ impl VirtualDrive {
     /// Admit growth of `file` to `end` under the spool budget (the caller
     /// holds the `spool_writes` gate, whose meter replaces a per-write scan).
     /// Growth first makes disk room by evicting old clean cache entries.
-    fn admit_spool_growth(&self, meter: &mut SpoolMeter, file: &File, end: u64) -> Result<()> {
-        let growth = end.saturating_sub(file.metadata()?.len());
+    fn admit_spool_growth(&self, meter: &mut SpoolMeter, file: &File, end: u64) -> Result<u64> {
+        let len = file.metadata()?.len();
+        let growth = end.saturating_sub(len);
         if !meter.admit(growth, self.spool_limit, &|| self.spool_bytes())? {
             return Err(SpoolBudgetExceeded.into());
         }
@@ -112,18 +113,51 @@ impl VirtualDrive {
             // Best effort: the write itself reports a genuinely full disk.
             let _ = self.cache.relieve_disk(growth);
         }
-        Ok(())
+        Ok(len)
     }
     /// Writes `bytes` at the file's current position after admitting the
     /// growth under the spool budget (`SpoolBudgetExceeded` when it does not fit).
-    /// Every spool write (DAV, native, import, recovery) goes through here.
     pub(crate) fn write_spool_bytes(&self, file: &mut File, bytes: &[u8]) -> Result<()> {
+        self.write_spool_bytes_inner(file, None, bytes).map(|_| ())
+    }
+    /// Positions and writes an exclusively owned, non-append regular file,
+    /// updating its cached length even if admission or the write fails.
+    pub(super) fn write_spool_bytes_at(
+        &self,
+        file: &mut File,
+        offset: u64,
+        bytes: &[u8],
+        size: &mut u64,
+    ) -> Result<()> {
+        // Seek before taking the spool gate; a failed seek never reaches admission.
+        let position = file.seek(SeekFrom::Start(offset))?;
+        match self.write_spool_bytes_inner(file, Some(position), bytes) {
+            Ok(len) => {
+                *size = len;
+                Ok(())
+            }
+            Err(error) => {
+                // Preserve metadata error precedence and observe any partial growth.
+                *size = file.metadata()?.len();
+                Err(error)
+            }
+        }
+    }
+    fn write_spool_bytes_inner(
+        &self,
+        file: &mut File,
+        position: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64> {
         let mut meter = self.spool_writes.lock().unwrap();
-        let end = file
-            .stream_position()?
+        let position = match position {
+            Some(position) => position,
+            None => file.stream_position()?,
+        };
+        let end = position
             .checked_add(bytes.len() as u64)
             .context("write range overflow")?;
-        self.admit_spool_growth(&mut meter, file, end)?;
+        let len = self.admit_spool_growth(&mut meter, file, end)?;
         let written = (|| -> Result<()> {
             if super::crash::armed("spool.partial_write") {
                 file.write_all(&bytes[..bytes.len() / 2])?;
@@ -135,7 +169,9 @@ impl VirtualDrive {
         if written.is_err() {
             meter.invalidate();
         }
-        written
+        written?;
+        // Empty writes still admit `end`, but a sparse seek alone cannot grow the file.
+        Ok(if bytes.is_empty() { len } else { len.max(end) })
     }
     /// Resize an unsealed spool file under the same budget as writes.
     pub(crate) fn resize_spool(&self, file: &File, len: u64) -> Result<()> {

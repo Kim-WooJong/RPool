@@ -16,6 +16,10 @@ mod liveness;
 mod mount_log;
 /// Mountpoint validation and preflight.
 mod mountpoint;
+#[cfg(any(windows, test))]
+mod windows_target;
+#[cfg(windows)]
+pub(crate) use windows_target::check_native_letter;
 /// rclone mount command options.
 mod options;
 /// Stops a previous mount's rclone orphaned by a crashed RPool (unix; Windows

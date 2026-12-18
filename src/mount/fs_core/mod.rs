@@ -25,6 +25,7 @@ mod core;
 mod crash_tests;
 mod durability;
 mod error;
+mod explorer_delete;
 mod explorer_move;
 mod generation;
 mod handles;

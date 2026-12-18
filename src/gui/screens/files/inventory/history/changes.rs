@@ -17,7 +17,13 @@ pub(crate) fn start(
     change: Change,
     args: Vec<OsString>,
 ) {
-    let result = task.start_rpool(change.task_name(), rclone, args);
+    // Ordinary history CLI processes cannot authenticate to a private GUI
+    // workspace. Never route a change to an unrelated scratch/cloud writer.
+    let result = if crate::drive_history::app_session::reservation().is_some_and(|(active, _)| active == pool) {
+        Err(tr("Close the in-app workspace before changing drive history.").to_owned())
+    } else {
+        task.start_rpool(change.task_name(), rclone, args)
+    };
     let state = form.pool(pool);
     let slot = match change {
         Change::Retention(_) => &mut state.retention_notice,

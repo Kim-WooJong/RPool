@@ -30,6 +30,13 @@ pub(crate) enum Frontend {
 }
 
 impl Frontend {
+    /// macOS can fail a metadata copy after truncation without notifying
+    /// the FUSE daemon of the failure. Never reinterpret a denied mount as
+    /// consent to a different backend or to a different access mode.
+    pub(crate) fn blocks_mac_write(self, read_only: bool) -> bool {
+        cfg!(target_os = "macos") && !read_only && self.resolve() == Self::Fuse
+    }
+
     /// Value accepted by `--frontend` for this variant; used when the GUI builds a
     /// `rpool mount` command line.
     pub(crate) fn cli_value(self) -> &'static str {
@@ -165,6 +172,16 @@ fn fuse_installed() -> bool {
 /// no coordinator).
 #[derive(Args, Debug, Clone)]
 pub(crate) struct MountArgs {
+    /// Private GUI worker. The session credential and lifetime come from stdin.
+    #[arg(long, hide = true, group = "online_workspace", conflicts_with_all = [
+        "mountpoint", "login_mount", "additional_gui_mount", "frontend", "manifests",
+        "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "apply_pool_changes",
+        "account_recovery_from", "recovery_skip_remote", "recovery_reprocess_plan",
+        "import_from", "import_to", "import_batch_gib", "import_conflict", "capacity_domain",
+        "failure_domain", "vfs_cache_gib", "cache_min_free_gib", "status_file", "stop_file",
+        "reuse_versions", "upload_files"
+    ])]
+    pub(crate) app_workspace: Option<PathBuf>,
     /// Internally dispatched from login; rechecks consent before touching a workspace.
     #[arg(long, hide = true, requires = "mountpoint", conflicts_with_all = ["manifests", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "capacity_domain", "failure_domain"])]
     pub(crate) login_mount: bool,
@@ -172,7 +189,8 @@ pub(crate) struct MountArgs {
     #[arg(long, hide = true, requires = "mountpoint", conflicts_with_all = ["login_mount", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "apply_pool_changes", "account_recovery_from", "import_from"])]
     pub(crate) additional_gui_mount: bool,
     /// Filesystem frontend. `auto` (default) uses the native one where available, else
-    /// WebDAV. Native frontends make fsync and the last close the local durability points.
+    /// WebDAV. On macOS, native mounts (including auto selecting macFUSE) require
+    /// --native-read-only: metadata copy failures can otherwise publish an empty file.
     #[arg(long, value_enum, default_value_t = Frontend::Auto)]
     pub(crate) frontend: Frontend,
     /// Mount a native frontend read-only (writes fail with a read-only error).
@@ -229,7 +247,7 @@ pub(crate) struct MountArgs {
     /// Prefer responsive equivalent sources and adapt sequential read-ahead.
     /// Can use another provider and wait for a whole shard, affecting fees and seek latency.
     /// Incompatible with --seek-ranged-only. Does not change placement or account limits.
-    #[arg(long, requires = "mountpoint", conflicts_with_all = ["seek_ranged_only", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "import_from"])]
+    #[arg(long, requires = "online_workspace", conflicts_with_all = ["seek_ranged_only", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "import_from"])]
     pub(crate) smart_read: bool,
     /// Trim only verified clean cache; never delete remote history or dirty spool.
     #[arg(long, conflicts_with_all = ["capacity_only", "sync_only"])]
@@ -244,7 +262,7 @@ pub(crate) struct MountArgs {
     #[arg(long)]
     pub(crate) workspace: PathBuf,
     /// Unused Windows drive letter, or an existing empty Unix mount directory.
-    #[arg(long, required_unless_present_any = ["sync_only", "capacity_only", "cleanup_cache", "recover_spool", "account_recovery_from", "apply_pool_changes", "import_from"])]
+    #[arg(long, group = "online_workspace", required_unless_present_any = ["app_workspace", "sync_only", "capacity_only", "cleanup_cache", "recover_spool", "account_recovery_from", "apply_pool_changes", "import_from"])]
     pub(crate) mountpoint: Option<PathBuf>,
     /// Explicit existing archives to import; pool membership is not inferred.
     #[arg(long = "manifest")]
@@ -285,6 +303,21 @@ pub(crate) struct MountArgs {
     pub(crate) stop_file: Option<PathBuf>,
 }
 
+impl MountArgs {
+    /// Reject unsafe OS mounts before creating any workspace, changing
+    /// domains, or entering the native-start fallback. Offline actions can
+    /// receive a legacy mountpoint but never start a frontend.
+    pub(crate) fn check_mount_safety(&self) -> anyhow::Result<()> {
+        if self.mountpoint.is_some()
+            && !self.sync_only && !self.capacity_only && !self.cleanup_cache && !self.recover_spool
+            && self.frontend.blocks_mac_write(self.native_read_only)
+        {
+            anyhow::bail!("Writable macFUSE disabled: a failed copy can publish an empty file. Use --native-read-only for the mount, or open the unmounted workspace in File Explorer and use Add files. No fallback was attempted.");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -297,6 +330,32 @@ mod tests {
             panic!("mount command expected")
         };
         Ok(args)
+    }
+
+    #[test]
+    fn mac_write_guard_is_bounded_to_native_os_mounts() {
+        use super::Frontend;
+        let base = ["--pool=p", "--workspace=/w", "--mountpoint=/m"];
+        let mac = cfg!(target_os = "macos");
+        for kind in ["--frontend=auto", "--frontend=fuse", "--frontend=dav", "--frontend=winfsp"] {
+            for marker in [None, Some("--login-mount"), Some("--additional-gui-mount")] {
+                let mut argv = base.to_vec();
+                argv.push(kind);
+                argv.extend(marker);
+                let args = parse(&argv).unwrap();
+                let expected = mac && (kind == "--frontend=fuse" || (kind == "--frontend=auto" && Frontend::native_here() == Some(Frontend::Fuse)));
+                assert_eq!(args.check_mount_safety().is_err(), expected);
+                argv.push("--native-read-only");
+                assert!(parse(&argv).unwrap().check_mount_safety().is_ok());
+            }
+        }
+        for mode in ["--sync-only", "--capacity-only", "--recover-spool", "--cleanup-cache"] {
+            let mut argv = base.to_vec();
+            argv.extend([mode, "--frontend=fuse"]);
+            assert!(parse(&argv).unwrap().check_mount_safety().is_ok());
+        }
+        let app = parse(&["--pool=p", "--workspace=/w", "--app-workspace=/c"]).unwrap();
+        assert!(app.check_mount_safety().is_ok());
     }
 
     #[test]
@@ -372,6 +431,22 @@ mod tests {
         args.remove(3);
         let ranged = parse(&args).unwrap();
         assert!(ranged.seek_ranged_only && !ranged.smart_read);
+    }
+
+    #[test]
+    fn private_explorer_uses_the_standard_reader_without_an_os_mount() {
+        let base = ["--pool=p", "--workspace=/w", "--app-workspace=/control"];
+        let worker = parse(&base).unwrap();
+        assert!(worker.mountpoint.is_none());
+        for allowed in ["--native-read-only", "--smart-read", "--seek-ranged-only"] {
+            let args: Vec<_> = base.into_iter().chain([allowed]).collect();
+            assert!(parse(&args).is_ok(), "{allowed}");
+        }
+        for banned in ["--mountpoint=/m", "--login-mount", "--sync-only", "--frontend=dav", "--stop-file=/stop", "--status-file=/status", "--cleanup-cache"] {
+            let args: Vec<_> = base.into_iter().chain([banned]).collect();
+            assert!(parse(&args).is_err(), "{banned}");
+        }
+        assert!(parse(&["--pool=p", "--workspace=/w", "--app-workspace=/control", "--seek-ranged-only", "--smart-read"]).is_err());
     }
 
     #[test]

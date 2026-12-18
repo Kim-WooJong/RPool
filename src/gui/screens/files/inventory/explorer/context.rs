@@ -25,6 +25,10 @@ pub(crate) fn menu(
             ui.close();
         }
         if let Some(request) = &copy {
+            if ui.button(tr("Open file")).clicked() {
+                *action = Some(Action::Open(path.clone()));
+                ui.close();
+            }
             if ui.button(tr("Save local copy…")).clicked() {
                 *action = Some(Action::History(request.clone()));
                 ui.close();

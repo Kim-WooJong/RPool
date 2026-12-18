@@ -20,7 +20,7 @@ impl MountedStamp {
     }
 
     pub(crate) fn matches(&self, entry: &crate::monitor::model::MountEntry) -> bool {
-        stamp(Path::new(&entry.workspace), &entry.id).is_ok_and(|current| self.same_files(&current))
+        owner_stamp(entry).is_ok_and(|current| self.same_files(&current))
     }
 
     fn same_files(&self, other: &Self) -> bool {
@@ -36,6 +36,15 @@ pub(crate) enum MountedRead {
     Unchanged,
     Busy,
     Changed(PoolBrowse, MountedStamp),
+}
+
+fn owner_stamp(entry: &crate::monitor::model::MountEntry) -> anyhow::Result<MountedStamp> {
+    let channel = crate::drive_history::app_session::channel(entry)?;
+    let mut value = stamp(Path::new(&entry.workspace), &entry.id)?;
+    if entry.frontend == "explorer" {
+        value.writable_native = crate::drive_history::drop_import::ready_file(&channel, &entry.id).is_file();
+    }
+    Ok(value)
 }
 
 fn stamp(workspace: &Path, mount: &str) -> anyhow::Result<MountedStamp> {
@@ -60,9 +69,7 @@ pub(crate) fn refresh_mounted(
     pool: &str,
     previous: Option<&MountedStamp>,
 ) -> anyhow::Result<MountedRead> {
-    use crate::monitor::registry;
-    let dir = registry::registry_dir()?;
-    let mount = match unique_mount(pool, registry::list_read_only(&dir, registry::presence)) {
+    let mount = match unique_mount(pool, crate::drive_history::app_session::owners(pool)?) {
         Ok(Some(mount)) => mount,
         Ok(None) => return Ok(MountedRead::Absent),
         Err(()) => return Ok(MountedRead::Ambiguous),
@@ -75,9 +82,8 @@ fn read_consistent(
     previous: Option<&MountedStamp>,
     mut read: impl FnMut() -> Option<(PoolBrowse, u64)>,
 ) -> anyhow::Result<MountedRead> {
-    let workspace = Path::new(&mount.workspace);
     for _ in 0..3 {
-        let mut before = match stamp(workspace, &mount.id) {
+        let mut before = match owner_stamp(mount) {
             Ok(stamp) => stamp,
             Err(error)
                 if error
@@ -92,7 +98,7 @@ fn read_consistent(
             return Ok(MountedRead::Unchanged);
         }
         let browse = read();
-        if stamp(workspace, &mount.id).is_ok_and(|after| after == before) {
+        if owner_stamp(mount).is_ok_and(|after| after == before) {
             let (browse, generation) =
                 browse.ok_or_else(|| anyhow::anyhow!("mounted workspace listing unavailable"))?;
             before.generation = generation;
@@ -108,7 +114,7 @@ fn read_consistent(
 /// mount of it runs here or its namespace cannot be read (the caller then
 /// lists the cloud).
 pub(crate) fn browse_mounted(pool: &str) -> anyhow::Result<Option<PoolBrowse>> {
-    let mount = unique_mount(pool, crate::monitor::active_mounts())
+    let mount = unique_mount(pool, crate::drive_history::app_session::owners(pool)?)
         .map_err(|()| anyhow::anyhow!("Multiple workspaces for this pool are mounted; unmount the others before browsing this view"))?;
     Ok(mount.and_then(|mount| list_mount(&mount).map(|(browse, _)| browse)))
 }
@@ -130,13 +136,14 @@ fn list_mount(mount: &crate::monitor::model::MountEntry) -> Option<(PoolBrowse, 
     let state = Namespace::load_existing(Path::new(&mount.workspace)).ok()?;
     let mut result = listing_of(&state)?;
     result.pool = mount.pool.clone();
-    result.notes.insert(
-        0,
-        format!(
+    if mount.frontend == "explorer" {
+        result.mode = "v6-explorer".into();
+    } else {
+        result.notes.insert(0, format!(
             "Listed from the drive mounted at {} on this PC (includes files not uploaded yet)",
             mount.mountpoint
-        ),
-    );
+        ));
+    }
     Some((result, state.generation))
 }
 

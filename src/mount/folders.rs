@@ -97,6 +97,10 @@ pub(crate) fn projected(records: &Records, files: &BTreeSet<String>) -> BTreeSet
             candidates.insert(path[..index].to_owned());
         }
     }
+    // No explicit directory can surface when every folder head was removed.
+    if candidates.is_empty() {
+        return candidates;
+    }
     let mut file_names = BTreeSet::new();
     let mut file_directories = BTreeMap::new();
     for file in files {

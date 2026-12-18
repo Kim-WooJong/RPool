@@ -1,4 +1,12 @@
 {
+  "Current session: macFUSE (read-only). The settings below are for the next connection.": "当前为 macFUSE 只读连接。下方设置用于下次连接。",
+  "Check the mount target, native driver and pending imports first.": "请先检查挂载位置、驱动程序和待导入的归档。",
+  "macFUSE files not detected. An explicit native request will not switch to NFS.": "未检测到 macFUSE 文件。明确指定原生挂载后不会切换至 NFS。",
+  "Browse once with macFUSE (read-only)": "仅本次用 macFUSE 打开（只读）",
+  "Does not save settings or change login mounts. No listed archive imports.": "不更改设置或登录挂载。仅限没有待导入归档时使用。",
+  "This choice uses NFS, not macFUSE. Use the one-time read-only button to try macFUSE without changing it.": "此连接使用 NFS 而不是 macFUSE。可在不更改设置的情况下单次尝试 macFUSE 只读挂载。",
+  "macFUSE files detected. Mounting is verified on connection. Native writes are disabled for safety.": "已检测到 macFUSE 文件，将在连接时确认能否挂载。为安全起见，已禁用原生写入。",
+  "A failed copy can empty a file on macFUSE. For viewing, select Mount read-only in Connection settings. To add files, unmount and open the writable primary workspace in File Explorer.": "在 macFUSE 中复制失败可能会清空已有文件。如需查看，请在连接设置中选择只读挂载。如需添加文件，请先卸载，再在文件资源管理器中打开可写的主工作区。",
   "Smart read": "智能读取",
   "Smart read can use another provider and wait for a full shard. Fees and seek times may increase. Turn off ranged-only downloads first.": "智能读取可能从其他提供商下载整个分片，费用和跳转等待时间可能增加。请先关闭仅下载所需部分。",
   "Ranks equivalent shard and parity sources and adapts prefetch. Applies on the next mount.": "为等效数据分片和校验分片的读取来源排序，并自适应调整预读范围。下次挂载时生效。",

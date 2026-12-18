@@ -22,6 +22,18 @@ Smart read can incur different provider fees and delay the start of playback or 
 
 ## Explorer and offline copies
 
+Choose **File Explorer → Open workspace…** to manage a pool without an OS
+mount. Use the same persistent local workspace and cache limits as Drive.
+Close the drive first; opening the workspace resumes sync. A successful
+online refresh is required. Add, rename or move files, or select 2–64
+published sibling files with search cleared to review one logical deletion.
+Review the exact paths and versions before confirming; other PCs update
+later. Close the workspace before changing drive history or mounting the pool.
+
+Double-click a published document, review it, prepare a verified private copy,
+then choose **Open with default app**. No automatic launch, program execution
+or edit write-back. [Workspace details and limitations](MOUNT.md#in-app-workspace).
+
 Select one file or folder, then **Keep offline…**. A trusted cloud listing must match the exact stopped workspace, generation and file/folder versions. A cached listing alone is not evidence. A folder includes hidden-by-filter descendants. Review the space requirement; persistent plaintext and a possible network download require separate choices. After verification, opening the separate read-only window also requires explicit consent. Changing the selection or leaving the page invalidates unconsumed permissions. An operation already submitted may still finish; do not start a second copy just because the panel changed. See [offline storage](OFFLINE.md).
 
 ## Disk changes and protection

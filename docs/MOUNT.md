@@ -15,6 +15,24 @@ copy is complete. For the write path and its durability points see
 
 ## Quick start
 
+On macOS with macFUSE installed, this release requires **Mount read-only**
+or `--native-read-only` for native mounts, including `auto`. See the
+[copy warning](#macos-copy-warning) before using a writable drive.
+
+For an existing WebDAV/NFS profile, use **Drive → Browse once with macFUSE
+(read-only)**. This starts a native session with the selected workspace and
+target without saving the temporary access mode or changing login consent.
+Close any conflicting session and resolve listed archive imports first. The
+read-only restriction applies to OS file access, not to startup metadata
+updates or cache recovery. The button does not silently fall back to NFS.
+
+`rpool doctor --native-only [--json]` checks this build and driver detection
+without opening a pool, reading its configuration or mounting a drive. The
+installed files, loaded kernel module, FSKit activation marker and write
+policy are separate signals. A missing positive signal does not prove the OS
+rejected a driver. A DLL load is not a WinFsp I/O test. This command is
+separate from `--local-only` and `--bundle`.
+
 ```text
 rpool mount --pool mypool --workspace /persistent/rpool/pc-a --mountpoint /mnt/rpool [--pool-worker PC-A]
 rpool mount --pool mypool --workspace C:\RPool\pc-a --mountpoint R:
@@ -41,6 +59,38 @@ uses `rclone nfsmount` with the built-in NFS client (no macFUSE). The native
 `fuse` frontend on macOS needs macFUSE instead. RPool does not
 install system drivers. A running child process alone is not treated as a ready
 filesystem; startup times out after 30 seconds.
+
+### macOS copy warning
+
+On a writable native macFUSE mount, a macOS file copy that includes extended
+attributes can fail with **Operation not permitted** after the destination is
+created or truncated. Even if the copy reports failure, an empty file can
+become the current published revision. This was reproduced on macOS 27 with
+v2.27.0 and an early 2.28.0 development build using `fcopyfile` and a synthetic source with
+`com.apple.provenance`. It is not a result for every file or a Finder GUI test.
+
+In 2.28.0 the native macOS mount must be explicitly
+read-only. A writable `fuse` request or `auto` selecting macFUSE is rejected
+before opening the workspace, **not** retried via WebDAV. This also applies
+to additional and login mounts. Existing settings are not converted. This
+is a precaution for both native backends, not a fix for attribute copying.
+An explicit `dav` choice or `auto` on a Mac without macFUSE retains the old
+NFS path; this does not establish the safety of copying attributes there.
+Read-only covers OS file access. Startup can still update local metadata,
+recover a previous cache or reconcile pool membership. Check pending uploads
+and close the workspace before changing how it is opened.
+
+Do not enable `auto_xattr` as a workaround: AppleDouble metadata can remain at the old name after an in-app move and attach to a different file that reuses it.
+
+On earlier builds avoid overwrites on writable macFUSE. For regular files,
+unmount first, then open the **writable primary workspace** in File Explorer
+(it inherits the saved access mode). Use **Add files** with a **new name** and
+verify the result before retiring a source. The app checks content and refuses
+replacements; it is not a backup of macOS metadata. This is guidance, not an
+automatic change to mounted drives. Do not remove security attributes or retry
+a failed overwrite blindly. Check **Versions…** and, when available, use
+**Save selected version as a local copy…** in a separate folder before any
+restore or cleanup. Availability depends on retention and surviving data.
 
 Removed options (v3 shared roots, v5 bounded shared, v7 peer snapshots, "this
 PC only" retention, the full local replica, `--virtual-drive`, `--pool-sync`)
@@ -82,11 +132,11 @@ server.
 
 | Frontend | Platform | Notes |
 |---|---|---|
-| `fuse` | Linux, macOS | Native, over the filesystem core; `fsync` and the last `close` are the local durability points. On macOS it needs [macFUSE](https://macfuse.github.io/) (loaded at runtime, so builds and Macs without it still work and `auto` uses WebDAV). The kernel backend is tried first (it needs the macFUSE kernel extension allowed; on Apple silicon also reduced security). The FSKit backend (macFUSE 5+, macOS 15.4+) is used only when the kernel backend fails and macFUSE's FSKit extension is enabled (System Settings > General > Login Items & Extensions > File System Extensions): while it is disabled macFUSE waits forever instead of failing, so it is not tried. Each attempt waits at most 30 s; an attempt macFUSE never answers ends the mount process (no WebDAV fallback at that mountpoint). macFUSE ejects a drive when one request stays unanswered longer than its `daemon_timeout` (60 s by default), so RPool mounts with `daemon_timeout=600`: reads, writes and resizes, which may wait for a cloud download, reply from worker threads and get `ETIMEDOUT` after 480 s while the download continues (open the file again later); other requests on the volume do not wait for them. A Finder eject stops the mount normally. A volume left behind by a killed mount process (it answers "Device not configured") is removed by the next mount. Mounted with `volname=<pool>`, `noappledouble` and `noapplexattr` (no `._*`/`.DS_Store` files or `com.apple.*` xattrs reach the drive); xattrs are refused cleanly. When macFUSE is installed but cannot mount, `--frontend auto` continues with WebDAV, except with `--native-read-only`; an explicit `--frontend fuse` fails with the approval steps. Verified with macFUSE 5.4 (kernel backend) on macOS 27 with local test remotes; the FSKit backend is untested. |
+| `fuse` | Linux, macOS | Native, over the filesystem core; `fsync` and the last `close` are the local durability points. On macOS it needs [macFUSE](https://macfuse.github.io/) (loaded at runtime, so builds and Macs without it still work and `auto` uses WebDAV). The kernel backend is tried first (it requires OS authorization). The FSKit backend (macFUSE 5+, macOS 15.4+) is used only when the kernel backend fails and macFUSE's FSKit extension is enabled (System Settings > General > Login Items & Extensions > File System Extensions): while it is disabled macFUSE waits forever instead of failing, so it is not tried. Each attempt waits at most 30 s; an attempt macFUSE never answers ends the mount process (no WebDAV fallback at that mountpoint). macFUSE ejects a drive when one request stays unanswered longer than its `daemon_timeout` (60 s by default), so RPool mounts with `daemon_timeout=600`: reads, writes and resizes, which may wait for a cloud download, reply from worker threads and get `ETIMEDOUT` after 480 s while the download continues (open the file again later); other requests on the volume do not wait for them. A Finder eject stops the mount normally. A volume left behind by a killed mount process (it answers "Device not configured") is removed by the next mount. Mounted with `volname=<pool>`, `noappledouble` and `noapplexattr` (no `._*`/`.DS_Store` files or `com.apple.*` xattrs reach the drive); xattrs are refused cleanly. RPool 2.28.0 rejects writable macFUSE before startup, including `auto` when it selects macFUSE. A read-only native startup failure never switches to WebDAV. Verified with macFUSE 5.4 (kernel backend) on macOS 27 with local test remotes; the FSKit backend is untested. |
 | `winfsp` | Windows | Native, same core; needs WinFsp installed (DLL is delay-loaded). CI uses a disposable mounted-I/O fixture, not an interactive desktop session. |
 | `dav` | all | rclone mount/VFS (`--vfs-cache-mode full`, 60 s write-back) over the authenticated loopback WebDAV server. The macOS choice without macFUSE (`rclone nfsmount`). |
 
-`--native-read-only` mounts a native frontend read-only.
+`--native-read-only` mounts a native frontend read-only, without DAV fallback.
 
 With WebDAV, rclone waits 60 seconds after a file closes before writing its VFS
 cache back to RPool, which combines rapid close/reopen writes. Until then the
@@ -448,6 +498,44 @@ at 262,144 shards and then reported as a lower bound.
 
 ## Live file versions in File Explorer
 
+### In-app workspace
+
+Select **File Explorer → pool → Open workspace…**. Review the local folder,
+clean shard cache and pending-write limit. Use the same primary workspace as
+Drive, or choose an empty dedicated local folder for a new connection. No
+drive letter, mountpoint, OS filesystem driver or DAV/NFS server is needed.
+One app workspace can run at a time. Opening resumes queued writes and sync
+unless the existing profile is read-only. A read-only session requires an
+existing workspace and pulls metadata only. Startup requires a successful
+remote metadata refresh. The separate OS VFS cache is not mounted or reused.
+
+An OS mount and the app-only worker cannot own the same pool at the same time.
+An existing writable native mount can still serve the Explorer instead. Close
+the app workspace before mounting that pool, changing drive history or using
+stopped-workspace tools. Closing preserves pending writes; it does not prove
+other PCs have received them. Stale OS leases, dirty/unverified DAV state and
+unresolved recovery or pool transitions can prevent opening. They are not
+force-cleared by the Explorer.
+
+Use **Add files…** or drop regular files into a writable workspace and review
+the destination. Folder creation, rename/move and checkpoint requests use the
+same no-replacement, session and revision checks as a writable native drive.
+
+Double-click a current published file, press **Enter** or choose **Open file**.
+Review the pool, file, author, size and digest. **Prepare verified copy** may
+download content. The app workspace uses its verified clean cache; without it
+the Explorer can prepare an exact copy through the cloud. A stale listing,
+conflict, pending version or incomplete remote evidence is not launch authority.
+After preparation, choose **Open with default app**. Nothing opens when the
+listing loads or the download finishes. Only selected nonempty documents
+and media up to 8 GiB can be opened. Programs, scripts, shortcuts, installers,
+application bundles and extensionless files are not supported. Name, format,
+file identity, hash, OS permissions and security policy can prevent opening.
+Integrity checks do not scan for embedded active content or guarantee safety.
+Only open files from trusted sources. A private plaintext copy can stay in
+your OS temporary directory after a handoff or an uncertain OS response.
+Edits to it **do not sync back**. Use a deliberate export for editing.
+
 Open **File Explorer** from the sidebar, choose a pool, and select **Versions…** for a file.
 While the pool is mounted here the Explorer follows this PC’s last applied
 metadata, even if an application still has an older file open. A peer save
@@ -465,8 +553,8 @@ an unfinished file.
 Select a file or drag it to **Copy to this PC** inside the Explorer. Refresh
 the version history explicitly to see any older entries after the file changes.
 To copy regular PC files into the current drive folder, open it in File
-Explorer, drag files from the operating system into RPool, and confirm the
-shown pool, mount and folder. A current, writable native WinFsp or FUSE
+Explorer, use Add files or drag files into RPool and confirm the shown pool,
+workspace and folder. A current writable app workspace or native WinFsp/FUSE
 mount is required. Links and folders are excluded; existing names are
 skipped, and successful copies are queued for background synchronization.
 Use **Queue local files…** instead to review files for an archive upload.
@@ -482,7 +570,7 @@ Explorer or file associations.
 
 ### Folder version checkpoints
 
-Open a folder on a writable native mount and choose **Named checkpoints…**.
+Open a folder in a writable app workspace or native mount and choose **Named checkpoints…**.
 Choose the current published versions of the files to save (up to 128), and
 give the checkpoint a name. The list omits conflicting, pending and
 unpublished files. A checkpoint stays on this PC and is bound to the same
@@ -503,6 +591,28 @@ The other PCs update through normal background synchronization, not
 at the same instant. If the apply result is uncertain, refresh the drive and
 check the result before trying again.
 
+### Reviewed multi-file deletion in the in-app workspace
+
+Open the writable app workspace without an OS mount. Clear search, then use
+Ctrl/Cmd or Shift to select **2–64 published files in one folder**. Review
+the pool, count, paths and revisions, then confirm only if they match your
+intent. Cancel does not send a request. There is no directory recursion,
+Delete-key shortcut, automatic splitting or fallback to a native mount.
+
+The workspace checks the whole selection again and stores the individual
+deletion intents together in a single durable namespace save. This affects
+other PCs during subsequent sync, **not** atomically across devices. It does
+not purge stored objects; retention and cleanup rules still apply. Restore is
+not guaranteed. A changed generation, conflict, moved or unconfirmed revision,
+stale read base or busy file can block the entire operation. If the outcome
+is uncertain, reopen and check the listing before making another request.
+Ordinary Finder, File Explorer and FUSE deletion requests stay independent.
+
+File opening still requires a separate confirmation. Cancel revokes the
+private staging slot, with checks between read chunks and at publication.
+An in-progress provider call may finish before cancellation takes effect.
+Files possibly handed to the OS are preserved, not silently written back.
+
 ### File Explorer navigation and file work
 
 - A file shows this listing's observed publication state. **Published** is
@@ -517,10 +627,10 @@ check the result before trying again.
   selection can include files without an unambiguous published version;
   those are skipped and appear in the per-file result. Cancelling does not
   remove copies that have already been saved.
-- **New folder…** creates a folder on a writable native mount under the
+- **New folder…** creates a folder in a writable workspace under the
   drive root or an established folder, without replacing an existing entry.
 - Select one file or folder and use **Rename or move…**. Edit its exact
-  destination path in this pool and confirm. A writable native mount is
+  destination path in this pool and confirm. A writable workspace is
   required. Close open source files first and wait for pending or conflicting
   entries to settle. The mount checks the confirmed listing and does not
   replace an existing file or folder. This is not a distributed reservation:
@@ -571,8 +681,8 @@ their existing write behavior and are not marked as grouped moves.
 - Payload history accumulates until reclaimed (see
   [DRIVE_HISTORY_DESIGN.md](DRIVE_HISTORY_DESIGN.md)); quota is not reserved
   across PCs.
-- WinFsp has not been run on Windows; the macOS mount uses WebDAV over NFS.
-  Real multi-PC operation is covered by Docker FUSE end-to-end scripts
+- Windows needs an exact-build WinFsp run; cross-compilation is not a driver test. macOS offers native read-only browsing and a separate WebDAV over NFS route.
+  Multi-client simulations use Docker FUSE end-to-end scripts
   (`scripts/linux-docker/`) and synthetic tests, not by long-running cloud use.
 
 References: [rclone mount](https://rclone.org/commands/rclone_mount/),

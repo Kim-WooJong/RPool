@@ -214,40 +214,17 @@ impl Maintenance {
         Ok(())
     }
 
-    /// Starts whichever worker is due; `report` refreshes and publishes capacity.
-    pub(super) fn poll(
+    /// Writable sync shared by OS mounts and the app-only worker. Reclaim only
+    /// verified, published local images so the bounded spool can be reused.
+    /// No mount history queue, compaction, keep-alive or remote cleanup here.
+    pub(super) fn poll_sync(
         &mut self,
         drive: &Arc<VirtualDrive>,
-        report: &Arc<dyn Fn() + Send + Sync>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<()> {
         self.reclaim_spool.poll(|| {
             let (drive, cancelled) = (drive.clone(), cancelled.clone());
             std::thread::spawn(move || reclaim_spool(&drive, &cancelled))
-        })?;
-        self.capacity.poll(|| {
-            let (report, cancelled) = (report.clone(), cancelled.clone());
-            // Quota is optional for reads and must never block the control loop.
-            std::thread::spawn(move || {
-                if !cancelled.load(Ordering::Acquire) {
-                    report();
-                }
-            })
-        })?;
-        self.keepalive.poll(|| {
-            let (drive, cancelled) = (drive.clone(), cancelled.clone());
-            std::thread::spawn(move || {
-                if !cancelled.load(Ordering::Acquire) {
-                    let kept = crate::provider::keepalive::run_due(
-                        &drive.rclone,
-                        &drive.policy.remotes,
-                        &cancelled,
-                    );
-                    if kept > 0 {
-                        println!("Kept {kept} idle cloud account(s) alive");
-                    }
-                }
-            })
         })?;
         if self.uploader.as_ref().is_some_and(|j| j.is_finished()) {
             // It only returns on cancellation; anything else is a panic. The
@@ -293,7 +270,41 @@ impl Maintenance {
                 self.interval,
             ));
         }
-        self.poll_pull(drive, cancelled)?;
+        self.poll_pull(drive, cancelled)
+    }
+
+    /// Starts whichever worker is due; `report` refreshes and publishes capacity.
+    pub(super) fn poll(
+        &mut self,
+        drive: &Arc<VirtualDrive>,
+        report: &Arc<dyn Fn() + Send + Sync>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.poll_sync(drive, cancelled)?;
+        self.capacity.poll(|| {
+            let (report, cancelled) = (report.clone(), cancelled.clone());
+            // Quota is optional for reads and must never block the control loop.
+            std::thread::spawn(move || {
+                if !cancelled.load(Ordering::Acquire) {
+                    report();
+                }
+            })
+        })?;
+        self.keepalive.poll(|| {
+            let (drive, cancelled) = (drive.clone(), cancelled.clone());
+            std::thread::spawn(move || {
+                if !cancelled.load(Ordering::Acquire) {
+                    let kept = crate::provider::keepalive::run_due(
+                        &drive.rclone,
+                        &drive.policy.remotes,
+                        &cancelled,
+                    );
+                    if kept > 0 {
+                        println!("Kept {kept} idle cloud account(s) alive");
+                    }
+                }
+            })
+        })?;
         self.compaction.poll(|| {
             let (drive, cancelled) = (drive.clone(), cancelled.clone());
             std::thread::spawn(move || {

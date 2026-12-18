@@ -5,6 +5,9 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 /// Options of `rpool doctor`: local-only checks, JSON output, optional diagnostics bundle.
 pub(crate) struct DoctorArgs {
+    /// Show native drive prerequisites and policy only. No pool, config, history or mount access.
+    #[arg(long, conflicts_with_all = ["local_only", "bundle"])]
+    pub(crate) native_only: bool,
     /// Check local metadata without probing rclone or legacy remote encryption.
     #[arg(long)]
     pub(crate) local_only: bool,

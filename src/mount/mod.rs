@@ -8,6 +8,7 @@ pub(crate) mod adapter;
 pub(crate) mod additional_workspaces;
 pub(crate) mod adoption_fence;
 pub(crate) mod adoption_workspace;
+mod app_workspace;
 pub(crate) mod cache_recovery;
 pub(crate) mod capacity;
 pub(crate) mod capacity_balance;
@@ -20,7 +21,7 @@ pub(crate) mod drive_references;
 mod frontend;
 pub(crate) mod fs_core;
 #[cfg(target_os = "macos")]
-pub(crate) use frontend::macfuse_installed;
+pub(crate) use frontend::{macfuse_diagnostics, macfuse_installed};
 #[cfg(test)]
 mod add_accounts_tests;
 pub(crate) mod folders;
@@ -76,6 +77,7 @@ use anyhow::Result;
 /// `rpool mount`: the virtual drive with automatic pool sync (v6), or one of
 /// its offline actions (pool change, account recovery, import, sync-only...).
 pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
+    args.check_mount_safety()?;
     if args.recovery_reprocess_plan.is_some()
         && args.account_recovery_from.is_none()
         && !args.apply_pool_changes
@@ -86,6 +88,13 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         // clap cannot enforce this `requires` against the conflicting modes.
         anyhow::bail!("--recovery-skip-remote requires --account-recovery-from");
     }
+    // Authenticate and start watching the GUI pipe before acquiring locks or
+    // beginning workspace/migration discovery. No frontend is selected here.
+    let app = args
+        .app_workspace
+        .as_deref()
+        .map(|path| app_workspace::Session::start(path, &args.workspace))
+        .transpose()?;
     if args.apply_pool_changes {
         let config = crate::config::app_config_dir()?;
         let _additional_gate =
@@ -98,7 +107,7 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         return pool_transition::run(rclone, &args);
     }
     let config = crate::config::app_config_dir()?;
-    let _additional_gate = if args.additional_gui_mount {
+    let _additional_gate = if args.additional_gui_mount || app.is_some() {
         Some(crate::login_mount::additional_mount_gate(
             &config, &args.pool, false,
         )?)
@@ -106,17 +115,18 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         None
     };
     // Manual mounts can coexist across different workspaces. An automatic
-    // mount excludes all other mounts of the same pool for its lifetime.
-    let _login_gate = if args.mountpoint.is_some()
-        && !args.sync_only
-        && !args.capacity_only
-        && !args.cleanup_cache
-        && !args.recover_spool
+    // mount or app-only session excludes all peers for its lifetime.
+    let _login_gate = if app.is_some()
+        || (args.mountpoint.is_some()
+            && !args.sync_only
+            && !args.capacity_only
+            && !args.cleanup_cache
+            && !args.recover_spool)
     {
         Some(crate::login_mount::pool_gate(
-            &crate::config::app_config_dir()?,
+            &config,
             &args.pool,
-            args.login_mount,
+            args.login_mount || app.is_some(),
         )?)
     } else {
         None
@@ -129,7 +139,7 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
         || additional_workspaces::is_tracked(&config, &args.pool, &args.workspace)?;
     // Check under the workspace lock: an extra run might have registered this
     // workspace since the command began. Both lock acquisitions are nonblocking.
-    let _reopen_gate = if tracked && !args.additional_gui_mount {
+    let _reopen_gate = if tracked && !args.additional_gui_mount && app.is_none() {
         Some(crate::login_mount::additional_mount_gate(
             &config, &args.pool, false,
         )?)
@@ -143,9 +153,16 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs) -> Result<()> {
     if args.account_recovery_from.is_some() {
         return account_recovery::run(rclone, &args);
     }
-    crate::storage::admin::domains::update(&args.capacity_domain, &args.failure_domain)?;
+    if app.is_none() {
+        crate::storage::admin::domains::update(&args.capacity_domain, &args.failure_domain)?;
+    }
     let target = tracked.then(|| (args.pool.clone(), args.workspace.clone()));
-    let result = virtual_drive::run(rclone, args, tracked.then_some(config.as_path()));
+    let result = virtual_drive::run(
+        rclone,
+        args,
+        tracked.then_some(config.as_path()),
+        app.as_ref(),
+    );
     if result.is_ok() {
         if let Some((pool, workspace)) = target {
             match additional_workspaces::settle(&config, &pool, &workspace) {

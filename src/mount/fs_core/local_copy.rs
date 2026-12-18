@@ -23,33 +23,38 @@ fn check_target(
     folder: &str,
     path: &str,
 ) -> Result<bool> {
-    let files = state.visible_file_paths()?;
-    anyhow::ensure!(
-        evidence.matches(state, folder, &files)?,
-        "the selected drive folder changed; review it again"
-    );
-    anyhow::ensure!(
-        folder.is_empty()
-            || state.directories.contains(folder)
-            || files.iter().any(|file| inside(file, folder)),
-        "the selected drive folder no longer exists"
-    );
-    Ok(files
-        .iter()
-        .chain(open.keys())
-        .any(|file| collision(file, path))
+    let folded = path.to_lowercase();
+    let clashes = |candidate: &str| {
+        let candidate = candidate.to_lowercase();
+        candidate == folded || inside(&candidate, &folded) || inside(&folded, &candidate)
+    };
+    if !state.simple_copy_target(evidence, folder, path)? {
+        let files = state.visible_file_paths()?;
+        anyhow::ensure!(
+            evidence.matches(state, folder, |p| files.contains(p))?,
+            "the selected drive folder changed; review it again"
+        );
+        anyhow::ensure!(
+            folder.is_empty()
+                || state.directories.contains(folder)
+                || files.iter().any(|file| inside(file, folder)),
+            "the selected drive folder no longer exists"
+        );
+        if files.iter().any(|file| clashes(file)) || state.directories.iter().any(|dir| {
+            let dir = dir.to_lowercase();
+            dir == folded || inside(&dir, &folded)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(open.keys().any(|file| clashes(file))
         // Concurrent creates may have only peer-named visible branches.
         // Their reserved logical path still occupies the name.
-        || state.full_projection()?.conflicts.iter().any(|conflict| collision(&conflict.path, path))
+        || state.full_projection()?.conflicts.iter().any(|conflict| clashes(&conflict.path))
         || state
             .pending
             .iter()
-            .any(|intent| collision(&intent.path, path))
-        || state.directories.iter().any(|dir| {
-            let dir = dir.to_lowercase();
-            let path = path.to_lowercase();
-            dir == path || inside(&dir, &path)
-        }))
+            .any(|intent| clashes(&intent.path)))
 }
 
 impl FsCore {
@@ -178,7 +183,8 @@ impl FsCore {
                 .write(true)
                 .open(self.drive.spool_path(&intent))?;
             let mut hash = blake3::Hasher::new();
-            let mut buffer = vec![0; 1024 * 1024];
+            // Keep one byte for the trailing EOF check of an empty file.
+            let mut buffer = vec![0; expected_len.clamp(1, 1 << 20) as usize];
             let mut left = expected_len;
             while left != 0 {
                 anyhow::ensure!(!stopped.load(Ordering::Acquire), "the drive is stopping");

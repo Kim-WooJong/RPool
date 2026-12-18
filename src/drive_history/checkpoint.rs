@@ -112,7 +112,7 @@ fn transact<T: serde::de::DeserializeOwned>(
         expected_mount.is_none_or(|id| id == mount.id),
         "the drive was remounted; preview again"
     );
-    let workspace = Path::new(&mount.workspace);
+    let workspace = &super::app_session::channel(&mount)?;
     let timeout = if matches!(&action, Action::Apply(_)) {
         Duration::from_secs(6 * 3600)
     } else {

@@ -15,6 +15,7 @@ pub(crate) struct NewFolder {
 }
 
 impl NewFolder {
+    pub(super) fn running(&self) -> bool { self.running.is_some() }
     pub(crate) fn cancel(&mut self) {
         self.draft = None;
     }
@@ -156,6 +157,7 @@ pub(super) fn background<T: Send + 'static>(
 }
 
 impl DriveDrop {
+    pub(super) fn running(&self) -> bool { self.running.is_some() }
     pub(crate) fn cancel_review(&mut self) {
         self.pending = None;
     }
@@ -214,12 +216,7 @@ impl DriveDrop {
             }
         }
         let stamp = stamp.filter(|stamp| stamp.writable_native);
-        if stamp.is_some() {
-            ui.weak(tr(
-                "Drop PC files here to copy them into the current drive folder.",
-            ));
-        }
-        let paths: Vec<_> = ui.ctx().input(|input| {
+        let mut paths: Vec<_> = ui.ctx().input(|input| {
             input
                 .raw
                 .dropped_files
@@ -229,6 +226,15 @@ impl DriveDrop {
                 })
                 .collect()
         });
+        if stamp.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(paths.is_empty() && self.pending.is_none() && self.running.is_none(),
+                    egui::Button::new(tr("Add files…"))).clicked() {
+                    paths = rfd::FileDialog::new().pick_files().unwrap_or_default();
+                }
+                ui.weak(tr("Drop PC files here to copy them into the current drive folder."));
+            });
+        }
         if !paths.is_empty() && (self.pending.is_some() || self.running.is_some()) {
             self.notice = Some((
                 pool.into(),
@@ -262,7 +268,7 @@ impl DriveDrop {
             } else {
                 self.notice = Some((
                     pool.into(),
-                    tr("Mount this drive with write access before dropping files.").into(),
+                    tr("Open a writable workspace to manage files.").into(),
                 ));
             }
         }
@@ -312,7 +318,11 @@ impl DriveDrop {
                     "{}:/{}",
                     review.target.mount.pool, review.target.folder
                 ));
-                ui.weak(&review.target.mount.mountpoint);
+                if review.target.mount.frontend == "explorer" {
+                    ui.weak(tr("In-app workspace")).on_hover_text(&review.target.mount.workspace);
+                } else {
+                    ui.weak(&review.target.mount.mountpoint);
+                }
                 let height = ui.text_style_height(&egui::TextStyle::Body);
                 egui::ScrollArea::vertical().max_height(110.0).show_rows(
                     ui,

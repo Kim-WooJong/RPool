@@ -39,6 +39,9 @@ pub(crate) struct MountSession {
     pub(super) id: MountSessionId,
     /// The profile displayed with this run; not a new persistent login profile.
     pub(super) profile: Option<crate::gui::settings::MountProfile>,
+    /// Editable settings before a one-shot mount; the profile above always
+    /// describes the actual running process, not these preferences.
+    pub(super) return_access: Option<(crate::cli::Frontend, bool)>,
     pub(super) additional: bool,
     pub(super) login: bool,
     /// What the process was started with; `None` before the first start.
@@ -74,6 +77,7 @@ impl Default for MountSession {
         Self {
             id: MountSessionId::new(),
             profile: None,
+            return_access: None,
             additional: false,
             login: false,
             spec: None,
@@ -182,6 +186,7 @@ impl MountSession {
     /// Records a started process; the caller already started `runner`.
     pub(super) fn started(&mut self, control: tempfile::TempDir, spec: SessionSpec, action: u8) {
         self.id = MountSessionId::new();
+        self.return_access = None;
         self.control = Some(control);
         self.spec = Some(spec);
         self.stopping = false;

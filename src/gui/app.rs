@@ -162,7 +162,8 @@ impl RpoolGui {
 
     /// A mount or job is pending or running: closing for real would stop it.
     fn busy(&self) -> bool {
-        self.login_due.is_some()
+        self.state.inventory.drive.workspace.busy()
+            || self.login_due.is_some()
             || self.state.mount.any_running()
             || self.task.is_running()
             || self.input_job()
@@ -170,7 +171,10 @@ impl RpoolGui {
 
     /// These workers outlive the page that originated the request.
     fn input_job(&self) -> bool {
-        self.state.inventory.drive.folder_checkpoints.busy()
+        self.state.inventory.drive.opening.handing_off()
+            || self.state.inventory.drive.opening.preparing()
+            || self.state.inventory.drive.explorer_delete.running()
+            || self.state.inventory.drive.folder_checkpoints.busy()
             || self.state.inventory.drive.offline.busy() || self.state.protection.busy()
     }
 
@@ -223,6 +227,7 @@ impl RpoolGui {
         self.state.mount.poll();
         self.state.protection.poll();
         let explorer = &mut self.state.inventory.drive;
+        explorer.poll_workspace(&mut self.state.mount, &mut self.state.settings);
         explorer.offline.poll();
         if let Some(pool) = explorer.folder_checkpoints.poll() {
             explorer.history.refresh_drive.insert(pool);
@@ -375,6 +380,7 @@ impl RpoolGui {
         }
         if self.task.is_running()
             || self.rclone_banner.is_checking()
+            || self.state.inventory.drive.workspace.busy()
             || self.state.mount.any_running()
             || self.usage.is_running()
             || self.state.providers.connection.is_some()
@@ -454,6 +460,7 @@ impl eframe::App for RpoolGui {
     /// Every real exit ends here, also macOS Cmd+Q, which never sends a close
     /// request: unmount gracefully, then remove the tray icon at once.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.inventory.drive.workspace.stop();
         self.state.mount.stop_all(); // Skips sessions already stopping.
         self.tray = None;
     }
@@ -541,6 +548,9 @@ impl eframe::App for RpoolGui {
             self.state.protection.leave();
         }
         if self.state.page != Page::Explorer {
+            self.state.inventory.drive.workspace.cancel_review();
+            self.state.inventory.drive.explorer_delete.cancel();
+            self.state.inventory.drive.opening.leave();
             self.state.inventory.drive.offline.leave();
             self.state.inventory.drive.drive_drop.cancel_review();
             self.state.inventory.drive.new_folder.cancel();

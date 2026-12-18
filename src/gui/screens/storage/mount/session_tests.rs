@@ -102,7 +102,7 @@ fn same_pool_workspace_or_mountpoint_is_refused_before_starting() {
     form.workspace = ws("A/inner");
     assert_eq!(form.conflict(1), Some(Conflict::Workspace("A".into())));
     let error = form.start_action("rclone", 0).unwrap_err();
-    assert!(error.contains('A'), "{error}");
+    assert_eq!(error, Conflict::Workspace("A".into()).message());
     assert!(!form.is_running());
 
     form.workspace = ws("B");

@@ -9,6 +9,7 @@ use crate::prelude::*;
 pub(crate) use shared::Shared;
 
 mod copy_target;
+mod foreground;
 mod journal;
 mod shared;
 mod validation;
@@ -135,7 +136,9 @@ pub(crate) struct FullProjection {
     pub files: Projected,
     /// Structured v6 conflicts; empty for the local-only v3 fixture.
     pub conflicts: Vec<super::peer_projection::Conflict>,
-    carried: BTreeSet<String>,
+    /// Includes deletion heads even when there is no visible file. Keyed by
+    /// the exact event allocation and version through `ProjectionCache`.
+    heads: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Clone for ProjectionCache {
@@ -361,39 +364,17 @@ impl Namespace {
 
     pub(crate) fn visible_file_paths(&self) -> Result<BTreeSet<String>> {
         let resolved = self.resolved_shared()?;
-        let mut files: BTreeSet<String> = resolved
-            .iter()
-            .filter(|(_, r)| r.event.content.is_some())
-            .map(|(path, _)| path.clone())
-            .collect();
-        for (path, index) in self.display_pending(&resolved)? {
-            if self.pending[index].spool.is_some() {
-                files.insert(path);
-            } else {
-                files.remove(&path);
-            }
-        }
-        Ok(files)
+        let displayed = self.display_pending(&resolved)?;
+        Ok(self.paths_with(&resolved, &displayed))
     }
 
     /// Display path to the exact pending write or deletion index.
     pub(crate) fn display_pending(&self, resolved: &Projected) -> Result<BTreeMap<String, usize>> {
-        super::path_projection::pending(self, resolved)
+        Ok(self.overlay(resolved)?.displayed)
     }
 
     pub(crate) fn refresh_directories(&mut self) -> Result<()> {
-        if self.folder_records.is_empty() {
-            if !self.directories.is_empty() {
-                self.directories = Shared::default();
-            }
-            return Ok(());
-        }
-        let files = self.visible_file_paths()?;
-        let effective = super::folders::projected(&self.folder_records, &files);
-        if *self.directories != effective {
-            self.directories = Shared::new(effective);
-        }
-        Ok(())
+        self.prepare_folders().map(drop)
     }
 
     /// Empty version-3 namespace with a fresh device id for `worker`; `load`
@@ -424,26 +405,21 @@ impl Namespace {
     /// references, intent identities and dependencies, and no file/directory
     /// path conflicts among committed files plus pending writes.
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_with(None)
+    }
+
+    fn validate_with(&self, prepared: Option<&foreground::Prepared>) -> Result<()> {
         if !matches!(self.version, 3 | 6) {
             bail!("unsupported virtual namespace version");
         }
         valid_path(&self.worker)?;
-        if self
-            .folders_published
-            .iter()
-            .any(|id| !self.folder_records.contains_key(id))
-        {
-            bail!("unknown published folder record");
-        }
-        for (id, record) in self.folder_records.iter() {
-            record.validate()?;
-            if record.id()? != *id {
-                bail!("folder record identity mismatch");
-            }
-        }
+        self.checks.folders(&self.folder_records, &self.folders_published)?;
         // Event validation: `resolved` reduces (and validates) the events
         // first; one projection serves both checks.
-        let resolved = self.resolved_shared()?;
+        let resolved = match prepared {
+            Some(snapshot) => Arc::clone(&snapshot.resolved),
+            None => self.resolved_shared()?,
+        };
         self.checks.references(
             &self.events,
             &self.published,
@@ -477,7 +453,9 @@ impl Namespace {
         let mut ids = BTreeMap::new();
         for intent in &self.pending {
             valid_path(&intent.path)?;
-            valid_path(&intent.event_path)?;
+            if intent.event_path != intent.path {
+                valid_path(&intent.event_path)?;
+            }
             if intent.id.len() != 64
                 || !intent
                     .id
@@ -487,7 +465,7 @@ impl Namespace {
                 bail!("invalid intent identity");
             }
             if let Some(previous) = &intent.depends_on {
-                let target = ids.get(previous).copied().or_else(|| {
+                let target = ids.get(previous.as_str()).copied().or_else(|| {
                     self.committed_intents
                         .get(previous)
                         .and_then(|id| self.events.get(id))
@@ -499,7 +477,7 @@ impl Namespace {
                 );
             }
             if ids
-                .insert(intent.id.clone(), intent.event_path.as_str())
+                .insert(intent.id.as_str(), intent.event_path.as_str())
                 .is_some()
             {
                 bail!("duplicate pending intent");
@@ -520,16 +498,15 @@ impl Namespace {
             }
         }
         if self.version == 6 && !self.pending.is_empty() {
-            let displayed = self.display_pending(&resolved)?;
-            let mut live: BTreeSet<&str> = validation::committed_files(&resolved).collect();
-            for (path, index) in &displayed {
-                if self.pending[*index].spool.is_some() {
-                    live.insert(path);
-                } else {
-                    live.remove(path.as_str());
+            let fresh;
+            let overlay = match prepared {
+                Some(snapshot) => &snapshot.overlay,
+                None => {
+                    fresh = self.overlay(&resolved)?;
+                    &fresh
                 }
-            }
-            return validation::check_paths(&live, &self.directories);
+            };
+            return self.validate_display(&resolved, overlay);
         }
         let added: BTreeSet<&str> = self
             .pending
@@ -635,10 +612,11 @@ impl Namespace {
             !self.checkpoint_write_fenced,
             "namespace is write-fenced after an uncertain folder switch; stop and reopen the mount"
         );
-        if self.folders_version != 0 {
-            self.refresh_directories()?;
-        }
-        self.validate()?;
+        // Refresh only changes directories, never the inputs of placement.
+        // Do not retain pending indices across a mutation of the intent queue.
+        let prepared = if self.folders_version != 0 { self.prepare_folders()? } else { None };
+        self.validate_with(prepared.as_ref())?;
+        drop(prepared);
         self.generation = self
             .generation
             .checked_add(1)
@@ -775,17 +753,17 @@ impl Namespace {
         #[cfg(test)]
         super::crash::projection_hook::run();
         let projected = if self.version == 6 {
-            let full = super::peer_projection::project(&self.events)?;
+            let (full, heads) = super::peer_projection::project_with_heads(&self.events)?;
             FullProjection {
                 files: Arc::new(full.files),
                 conflicts: full.conflicts,
-                carried: full.carried,
+                heads: Some(heads),
             }
         } else {
             FullProjection {
                 files: Arc::new(shared_model::reduce(&self.events)?),
                 conflicts: Vec::new(),
-                carried: BTreeSet::new(),
+                heads: None,
             }
         };
         let projected = Arc::new(projected);
@@ -909,13 +887,17 @@ impl Namespace {
     /// Latest causal ends at this path, including tombstones. Unlike a read
     /// baseline this is suitable for a fresh create after a deletion.
     pub(crate) fn heads_at(&self, path: &str) -> Result<Vec<String>> {
-        let events = super::move_lineage::effective(&self.events)?;
         let projection = self.full_projection()?;
+        if let Some(heads) = &projection.heads {
+            return Ok(heads.get(path).into_iter().flatten().cloned().collect());
+        }
+        // The legacy local-only view does not use peer projection.
+        let events = super::move_lineage::effective(&self.events)?;
         let referenced: BTreeSet<_> = events.values().flat_map(|e| e.parents.iter()).collect();
         Ok(events
             .iter()
             .filter(|(id, e)| {
-                e.path == path && !referenced.contains(id) && !projection.carried.contains(*id)
+                e.path == path && !referenced.contains(id)
             })
             .map(|(id, _)| id.clone())
             .collect())

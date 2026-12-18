@@ -93,6 +93,8 @@ pub(crate) struct NativeRun<'a> {
 /// or external unmount, then unmounts and joins the workers. Mount errors are tagged
 /// [`NativeStartFailed`] so `--frontend auto` can fall back to WebDAV.
 pub(crate) fn run_native(drive: Arc<VirtualDrive>, run: NativeRun<'_>) -> Result<()> {
+    // Backstop for future callers, deliberately outside NativeStartFailed.
+    anyhow::ensure!(!run.frontend.blocks_mac_write(run.read_only), "Writable macFUSE disabled: a failed copy can publish an empty file");
     let core = Arc::new(FsCore::new(drive.clone()).map_err(|e| anyhow!("{e}"))?);
     let mount = start(
         run.frontend,

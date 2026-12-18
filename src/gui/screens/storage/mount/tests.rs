@@ -491,11 +491,23 @@ fn drive_texts_translate() {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/screens/storage/mount");
     let mut keys = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|name| name == "tests.rs") {
-            continue;
+    let scanner = dir.join("tests.rs");
+    let mut pending = vec![dir];
+    let mut sources = Vec::new();
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if path != scanner && path.extension().is_some_and(|ext| ext == "rs") {
+                assert!(kind.is_file(), "unexpected Rust source type");
+                sources.push(path);
+            }
         }
+    }
+    for path in sources {
         let text = std::fs::read_to_string(path).unwrap();
         // Spelled with concat! so this file is not itself matched by the scans.
         let (tr, trf) = (concat!("tr", "("), concat!("trf", "("));

@@ -54,11 +54,55 @@ const INSTALL_HINT: &str =
 /// How to enable the macFUSE FSKit file system extension.
 const FSKIT_HINT: &str = "open macFUSE once (/Library/Filesystems/macfuse.fs/Contents/Resources/macfuse.app) so it registers its file system extension, then turn macFUSE on under System Settings > General > Login Items & Extensions > File System Extensions (https://github.com/macfuse/macfuse/wiki/Getting-Started)";
 /// What the kernel backend needs from macOS security settings.
-const KERNEL_HINT: &str = "the kernel backend needs the macFUSE kernel extension allowed in System Settings > Privacy & Security (on Apple silicon also reduced security in Startup Security Utility)";
+const KERNEL_HINT: &str = "the kernel backend requires macOS authorization. Run rpool doctor --native-only to inspect detection, or open an unmounted workspace in File Explorer";
 
 /// Whether macFUSE's bundle and libfuse are installed (cheap file checks).
 pub(crate) fn installed() -> bool {
     Path::new(BUNDLE).is_dir() && LIBRARIES.iter().any(|lib| Path::new(lib).is_file())
+}
+
+/// Only the explicit diagnostic command runs these probes. It never loads
+/// a new extension, changes settings or persists raw system command output.
+pub(crate) fn diagnostics() -> serde_json::Value {
+    let os = macos_version();
+    let driver = macfuse_version();
+    let kernel = bounded(Duration::from_secs(3), || {
+        let out = std::process::Command::new("/usr/bin/kmutil")
+            .args(["showloaded", "--list-only"])
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| kernel_observed(&String::from_utf8_lossy(&out.stdout)))
+    }).flatten();
+    let fskit = if fskit_supported(os, driver) {
+        bounded(Duration::from_secs(3), || {
+            let out = std::process::Command::new("/usr/bin/pluginkit")
+                .args(["-m", "-i", FSKIT_MODULE]).stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()).output().ok()?;
+            out.status.success().then(|| fskit_marker(&String::from_utf8_lossy(&out.stdout)))
+        }).flatten()
+    } else { None };
+    serde_json::json!({
+        "bundle_present": Path::new(BUNDLE).is_dir(),
+        "library_present": LIBRARIES.iter().any(|p| Path::new(p).is_file()),
+        "version_major_minor": driver.map(|v| version_text(Some(v))),
+        "kernel_loaded_observed": kernel,
+        "fskit_enable_marker_observed": fskit,
+        "read_only_required": true
+    })
+}
+
+/// Exclude similarly named modules. No match is not proof of denial.
+fn kernel_observed(output: &str) -> bool {
+    output.split_whitespace().any(|word| {
+        word == "io.macfuse.filesystems.macfuse" || word.strip_prefix("io.macfuse.filesystems.macfuse.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// A registered bundle without an explicit plus is not a positive signal.
+fn fskit_marker(output: &str) -> bool {
+    output.lines().any(|line| line.trim_start().strip_prefix('+')
+        .and_then(|rest| rest.trim_start().strip_prefix(FSKIT_MODULE))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('(') || tail.starts_with(char::is_whitespace)))
 }
 
 /// Which macFUSE backend serves the mount.
@@ -141,11 +185,7 @@ fn fskit_enabled() -> bool {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .is_ok_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim_start().starts_with('+'))
-        })
+        .is_ok_and(|output| output.status.success() && fskit_marker(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Last `dlerror()` message.
@@ -514,6 +554,15 @@ fn is_mounted(mountpoint: &Path) -> bool {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn detection_keeps_registration_distinct_from_enablement() {
+        assert!(kernel_observed(" 0 io.macfuse.filesystems.macfuse.25 (5.4.0)"));
+        assert!(!kernel_observed("com.other io.macfuse.filesystems.macfuse.backup"));
+        assert!(fskit_marker(&format!("+    {FSKIT_MODULE}(2.0)")));
+        assert!(!fskit_marker(&format!("  {FSKIT_MODULE}(2.0)")));
+        assert!(!fskit_marker(&format!("+ {FSKIT_MODULE}-other")));
+    }
 
     #[test]
     fn options_escape_the_volume_name_and_select_the_backend() {

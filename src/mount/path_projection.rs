@@ -94,9 +94,11 @@ pub(super) fn pending(
         .collect();
     let mut linked = BTreeMap::<&str, String>::new();
     let mut names = LocalSlots::new(committed.keys().map(String::as_str));
-    let files = committed.keys().cloned().collect();
-    for dir in super::folders::projected(&state.folder_records, &files) {
-        names.directory(&dir);
+    if !state.folder_records.is_empty() {
+        let files = committed.keys().cloned().collect();
+        for dir in super::folders::projected(&state.folder_records, &files) {
+            names.directory(&dir);
+        }
     }
     for (index, intent) in state.pending.iter().enumerate() {
         let previous = intent.depends_on.as_deref();

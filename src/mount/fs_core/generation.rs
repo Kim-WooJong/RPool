@@ -172,10 +172,7 @@ impl Generation {
         self.version += 1;
         // Even a failed write may have changed a prefix of the range.
         self.touch();
-        self.file.seek(SeekFrom::Start(offset))?;
-        let result = drive.write_spool_bytes(&mut self.file, bytes);
-        self.size = self.file.metadata()?.len();
-        result
+        drive.write_spool_bytes_at(&mut self.file, offset, bytes, &mut self.size)
     }
     /// Resizes the image to `len` bytes.
     pub(super) fn truncate(&mut self, drive: &VirtualDrive, len: u64) -> Result<()> {

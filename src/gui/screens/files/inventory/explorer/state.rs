@@ -36,6 +36,9 @@ pub(crate) struct ExplorerState {
     pub(crate) view: ViewMode,
     /// Path of the selected entry.
     pub(crate) selected: Option<String>,
+    /// One user gesture; the parent validates the displayed revision and asks
+    /// for confirmation. Never persisted in navigation history.
+    pub(crate) open_request: Option<String>,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) anchor: Option<String>,
     /// Search the whole drive instead of the current folder.
@@ -50,6 +53,12 @@ pub(crate) struct ExplorerState {
 }
 
 impl ExplorerState {
+    /// Exact multi-selection in a stable folder view. Do not offer a
+    /// destructive batch action while editing a navigation destination.
+    pub(crate) fn selected_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.address.is_none().then_some(&self.selection)
+    }
+
     pub(crate) fn single_selection(&self) -> Option<&str> {
         (self.selection.len() <= 1)
             .then(|| self.selected.as_deref())
@@ -178,11 +187,14 @@ impl ExplorerState {
         }
     }
 
-    /// Opens `path` if it is a folder of `tree` (files are ignored).
+    /// Folders navigate; files only request a review for this exact selection.
     fn open(&mut self, tree: &DriveTree, path: &str, query: &mut String) {
         if tree.folder(path).is_some_and(|folder| folder.is_some()) {
             self.nav.open(path);
             self.entered(None, query);
+        } else if tree.find(path).is_some_and(|id| !tree.nodes[id].is_dir) {
+            self.select_one(path.to_owned());
+            self.open_request = Some(path.to_owned());
         }
     }
 

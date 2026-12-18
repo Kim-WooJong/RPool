@@ -27,6 +27,14 @@ pub(crate) fn run() -> Result<()> {
         anyhow::bail!("--login-auto-mount is only for the GUI");
     }
 
+    // Driver diagnostics do not require a configured pool or create a lease,
+    // history entry, workspace, or network connection.
+    if let Commands::Doctor(args) = command {
+        if args.native_only {
+            return crate::doctor::native::show(args.json);
+        }
+    }
+
     // Discard previews are fully read-only; confirmed discard owns its own
     // exclusive local writer fence and durable exact-object receipts.
     if matches!(command, Commands::Pool(crate::cli::PoolArgs {

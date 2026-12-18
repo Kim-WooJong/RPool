@@ -77,17 +77,29 @@ pub(crate) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, op: &Op) -
                 | Op::FolderCheckpoint(_)
                 | Op::ExplorerMkdir(_)
                 | Op::ExplorerMove(_)
+                | Op::ExplorerDelete(_)
+                | Op::ExplorerOpen(_)
                 | Op::ResolveConflict(_)
         ),
         "local copy requires an exact native mount session"
     );
     crate::pool::validate_pool_name(pool)?;
-    match route(
+    let target = route(
         pool,
         workspace,
         &crate::monitor::active_mounts(),
         &is_pool_sync_workspace,
-    ) {
+    );
+    // The GUI worker intentionally has no OS registration. Do not bypass its
+    // exclusive pool lease by creating a scratch writer in another process.
+    // Existing registered mounts receive commands through their own channel.
+    let detached_write = matches!(target, Route::Workspace(_) | Route::Cloud)
+        && (op.writes_drive() || op.marks() || matches!(op, Op::Cleanup(r) if r.confirm && !r.cancel));
+    let _guard = if detached_write {
+        Some(crate::login_mount::pool_gate(&crate::config::app_config_dir()?, pool, false)
+            .context("cannot acquire the history write lease; check whether a private or automatic workspace owns this pool")?)
+    } else { None };
+    match target {
         Route::Mount(ws) => super::request::submit(&ws, pool, op),
         Route::Workspace(ws) => {
             let drive = bridge::open_workspace(rclone, pool, &ws)?;
@@ -135,13 +147,44 @@ pub(crate) fn serve_mount_with_copy(
     local_copy: Option<&(Arc<crate::mount::fs_core::FsCore>, String)>,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<usize> {
-    super::request::serve(&drive.root, &|request| {
+    serve_at(drive, &drive.root, local_copy, None, stopped)
+}
+
+/// An app session never polls the public workspace request directory.
+pub(crate) fn serve_app(
+    drive: &VirtualDrive,
+    core: &Arc<crate::mount::fs_core::FsCore>,
+    control: &Path,
+    id: &str,
+    read_only: bool,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<usize> {
+    let writer = (!read_only).then(|| (Arc::clone(core), id.to_owned()));
+    serve_at(drive, control, writer.as_ref(), Some(id), stopped)
+}
+
+fn serve_at(
+    drive: &VirtualDrive,
+    endpoint: &Path,
+    local_copy: Option<&(Arc<crate::mount::fs_core::FsCore>, String)>,
+    app_id: Option<&str>,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<usize> {
+    super::request::serve(endpoint, &|request| {
         if request.pool != drive.pool {
             bail!(
                 "this mount serves pool {}, not {}",
                 drive.pool,
                 request.pool
             );
+        }
+        if app_id.is_some() {
+            anyhow::ensure!(!stopped.load(std::sync::atomic::Ordering::Acquire), "workspace is closing");
+        }
+        if let Op::ExplorerOpen(open) = &request.op {
+            anyhow::ensure!(app_id == Some(open.session.as_str()), "workspace session changed");
+            let receipt = super::open_copy::receive(drive, endpoint, open, stopped)?;
+            return Ok((serde_json::to_value(receipt)?, Vec::new()));
         }
         if let Op::CopyLocal(copy) = &request.op {
             let (core, id) =
@@ -151,6 +194,14 @@ pub(crate) fn serve_mount_with_copy(
                 serde_json::to_value(super::drop_import::receive(core, copy, stopped)?)?,
                 Vec::new(),
             ));
+        }
+        if let Op::ExplorerDelete(batch) = &request.op {
+            let (core, id) = local_copy.context("a writable Explorer workspace is required")?;
+            anyhow::ensure!(app_id == Some(id.as_str()) && id == &batch.session,
+                "the private Explorer session has changed");
+            super::explorer_delete::validate(&batch.files)?;
+            core.explorer_delete_batch(batch.generation, &batch.files, stopped)?;
+            return Ok((Value::Null, Vec::new()));
         }
         if let Op::ExplorerMove(moving) = &request.op {
             let (core, id) =
@@ -196,6 +247,7 @@ pub(crate) fn serve_mount_with_copy(
                 Vec::new(),
             ));
         }
+        anyhow::ensure!(app_id.is_none(), "operation not available over the Explorer channel");
         on_drive(drive, &drive.rclone, &drive.pool, &request.op)
     })
 }

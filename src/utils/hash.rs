@@ -5,9 +5,11 @@ use crate::prelude::*;
 /// ends early. Used by `put`, upload sources, journals and the writer's staging check.
 pub(crate) fn hash_file_range(path: &Path, offset: u64, size: u64) -> Result<String> {
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
+    if offset != 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
     let mut remaining = size;
-    let mut buffer = vec![0u8; IO_BUFFER];
+    let mut buffer = vec![0u8; size.min(IO_BUFFER as u64) as usize];
     let mut hasher = Hasher::new();
 
     while remaining > 0 {

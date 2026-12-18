@@ -82,6 +82,7 @@ fn frontend(ui: &mut egui::Ui, form: &mut MountForm) {
     use crate::cli::Frontend;
     let name = |f: Frontend| match f {
         Frontend::Auto => tr("Automatic — native where available (default)"),
+        Frontend::Dav if cfg!(target_os = "macos") => "WebDAV / NFS (rclone)",
         Frontend::Dav => tr("WebDAV via rclone mount"),
         Frontend::Fuse if cfg!(target_os = "macos") => tr("Native macFUSE (macOS)"),
         Frontend::Fuse => tr("Native FUSE (Linux)"),
@@ -115,7 +116,7 @@ fn frontend(ui: &mut egui::Ui, form: &mut MountForm) {
                         ui.hyperlink_to(tr("Download WinFsp"), "https://winfsp.dev/rel/");
                     }
                     Some(Frontend::Fuse) if cfg!(target_os = "macos") => {
-                        theme::hint(ui, tr("macFUSE not installed — install macFUSE for the native drive (then restart RPool); WebDAV is used meanwhile."));
+                        theme::hint(ui, tr("macFUSE files not detected. An explicit native request will not switch to NFS."));
                         ui.hyperlink_to(tr("Download macFUSE"), "https://macfuse.github.io/");
                     }
                     Some(_) => theme::hint(
@@ -130,9 +131,18 @@ fn frontend(ui: &mut egui::Ui, form: &mut MountForm) {
                         theme::hint(ui, tr("No native frontend on this OS yet; WebDAV is used."))
                     }
                 }
+            } else if cfg!(target_os = "macos") && form.frontend == Frontend::Dav {
+                theme::hint(ui, tr("This choice uses NFS, not macFUSE. Use the one-time read-only button to try macFUSE without changing it."));
             } else if form.native_selected() {
+                if cfg!(target_os = "macos") {
+                    theme::hint(ui, tr("macFUSE files detected. Mounting is verified on connection. Native writes are disabled for safety."));
+                }
                 ui.checkbox(&mut form.native_read_only, tr("Mount read-only"));
-                theme::hint(ui, tr("Close and fsync are the local durability points; cloud sync stays asynchronous."));
+                if let Some(warning) = form.mac_write_warning() {
+                    theme::hint(ui, warning);
+                } else if !form.native_read_only {
+                    theme::hint(ui, tr("Close and fsync are the local durability points; cloud sync stays asynchronous."));
+                }
             }
         },
     );
@@ -141,6 +151,9 @@ fn frontend(ui: &mut egui::Ui, form: &mut MountForm) {
 /// Options tab of the Drive page with "Save settings" for this pool on this PC.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
     let (form, settings) = (&mut state.mount, &mut state.settings);
+    if form.session.return_access.is_some() && form.session.is_mounted() {
+        theme::hint(ui, tr("Current session: macFUSE (read-only). The settings below are for the next connection."));
+    }
     ui.add_enabled_ui(!form.session.runner.is_running(), |ui| {
         theme::two_up(ui, form, cache, frontend);
         ui.horizontal_wrapped(|ui| {

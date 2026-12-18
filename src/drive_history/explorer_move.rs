@@ -19,7 +19,7 @@ pub(crate) fn move_entry(pool: &str, stamp: &MountedStamp, from: &str, to: &str)
     valid_path(to)?;
     anyhow::ensure!(from != to, "choose a different destination");
     let mount = drop_import::mounted(pool)?;
-    let workspace = Path::new(&mount.workspace);
+    let workspace = &super::app_session::channel(&mount)?;
     anyhow::ensure!(
         stamp.matches(&mount),
         "the drive listing changed; refresh and review the move again"
@@ -35,7 +35,7 @@ pub(crate) fn move_entry(pool: &str, stamp: &MountedStamp, from: &str, to: &str)
         to: to.into(),
     });
     let id = request::send(workspace, &mount.pool, &op)?;
-    match request::wait_copy(workspace, &id, Duration::from_secs(300), || {
+    match request::wait_for_receipt(workspace, &id, Duration::from_secs(300), mount.frontend == "explorer", || {
         let alive = registry::pid_alive(mount.pid);
         (
             alive && drop_import::ready_file(workspace, &mount.id).is_file(),

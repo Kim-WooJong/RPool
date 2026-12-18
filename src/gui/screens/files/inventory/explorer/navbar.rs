@@ -12,11 +12,13 @@ use eframe::egui;
 pub(crate) fn show(ui: &mut egui::Ui, pool: &str, nav: &Nav) -> Option<Action> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         let mut button = |ui: &mut egui::Ui, enabled, glyph: &str, hint: &str, clicked| {
             if ui
                 .add_enabled(
                     enabled,
-                    egui::Button::new(glyph).min_size(egui::vec2(30.0, 0.0)),
+                    egui::Button::new(egui::RichText::new(glyph).size(15.0))
+                        .min_size(egui::vec2(34.0, 28.0)),
                 )
                 .on_hover_text(hint)
                 .clicked()
@@ -48,7 +50,10 @@ pub(crate) fn show(ui: &mut egui::Ui, pool: &str, nav: &Nav) -> Option<Action> {
             tr("Put this folder back the way it was at an earlier time.")
         };
         if ui
-            .button(format!("↺ {}", tr("Roll back by date…")))
+            .add(
+                egui::Button::new(format!("↺ {}", tr("Roll back by date…")))
+                    .min_size(egui::vec2(0.0, 28.0)),
+            )
             .on_hover_text(hint)
             .clicked()
         {

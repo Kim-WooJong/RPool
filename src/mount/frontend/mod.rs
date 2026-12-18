@@ -14,4 +14,6 @@ mod winfsp;
 
 #[cfg(target_os = "macos")]
 pub(crate) use fuse::macfuse::installed as macfuse_installed;
+#[cfg(target_os = "macos")]
+pub(crate) use fuse::macfuse::diagnostics as macfuse_diagnostics;
 pub(crate) use run::{native_start_failed, run_native, NativeRun};

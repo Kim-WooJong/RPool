@@ -251,7 +251,7 @@ fn drive_view(
         history.windows_drag.clear();
         theme::hint(
             ui,
-            tr("This pool has no drive yet (mount it once from Drive)."),
+            tr("Open a writable workspace to manage files."),
         );
         return;
     }
@@ -297,7 +297,7 @@ fn drive_view(
     if tree.nodes.is_empty() && history.versions.is_none() {
         theme::card(ui).show(ui, |ui| {
             ui.strong(tr("The drive is empty."));
-            theme::hint(ui, tr("Add files in the mounted drive, finish syncing, then refresh this list."));
+            theme::hint(ui, tr("Open a writable workspace to manage files."));
         });
         return;
     }

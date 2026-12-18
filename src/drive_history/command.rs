@@ -441,6 +441,8 @@ fn print_text(op: &Op, value: Value) -> Result<()> {
         | Op::FolderCheckpoint(_)
         | Op::ExplorerMkdir(_)
         | Op::ExplorerMove(_)
+        | Op::ExplorerDelete(_)
+        | Op::ExplorerOpen(_)
         | Op::ResolveConflict(_) => {
             bail!("operation is handled by the file explorer")
         }

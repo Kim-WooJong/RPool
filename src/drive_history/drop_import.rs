@@ -38,23 +38,20 @@ pub(crate) struct Target {
 }
 
 pub(super) fn mounted(pool: &str) -> Result<MountEntry> {
-    let dir = registry::registry_dir()?;
-    let mut entries = registry::list_read_only(&dir, registry::presence)
-        .into_iter()
-        .filter(|mount| mount.pool == pool);
+    let mut entries = super::app_session::owners(pool)?.into_iter();
     let mount = entries
         .next()
-        .context("mount this pool with write access first")?;
+        .context("open the pool workspace with write access first")?;
     anyhow::ensure!(
         entries.next().is_none(),
         "more than one mount for this pool; no files were copied"
     );
-    let root = Path::new(&mount.workspace);
+    let root = &super::app_session::channel(&mount)?;
     anyhow::ensure!(
-        matches!(mount.frontend.as_str(), "fuse" | "winfsp")
+        matches!(mount.frontend.as_str(), "fuse" | "winfsp" | "explorer")
             && crate::utils::read_json::<String>(&ready_file(root, &mount.id))
                 .is_ok_and(|id| id == mount.id),
-        "a current writable native RPool mount is required"
+        "a current writable RPool workspace is required"
     );
     Ok(mount)
 }
@@ -176,7 +173,7 @@ pub(crate) fn mkdir(target: Target, name: String) -> Result<()> {
     anyhow::ensure!(!name.contains('/'), "a folder name is one component");
     target.recheck()?;
     let mount = target.mount;
-    let workspace = Path::new(&mount.workspace);
+    let workspace = &super::app_session::channel(&mount)?;
     let op = Op::ExplorerMkdir(MkdirRequest {
         mount_id: mount.id.clone(),
         parent: target.folder,
@@ -184,7 +181,7 @@ pub(crate) fn mkdir(target: Target, name: String) -> Result<()> {
         evidence: target.evidence,
     });
     let id = super::request::send(workspace, &mount.pool, &op)?;
-    match super::request::wait_copy(workspace, &id, Duration::from_secs(300), || {
+    match super::request::wait_for_receipt(workspace, &id, Duration::from_secs(300), mount.frontend == "explorer", || {
         let alive = registry::pid_alive(mount.pid);
         (alive && ready_file(workspace, &mount.id).is_file(), alive)
     }) {
@@ -244,7 +241,7 @@ pub(crate) fn send(target: Target, sources: Vec<Source>) -> Result<Report> {
         let mut hash = blake3::Hasher::new();
         bundle.count += 1;
         stage.install_new(&index.to_string(), |output| {
-            let mut buffer = vec![0; 1024 * 1024];
+            let mut buffer = vec![0; before.len().min(1 << 20) as usize];
             let mut left = before.len();
             while left != 0 {
                 let n = buffer.len().min(left.try_into().unwrap_or(usize::MAX));
@@ -268,7 +265,7 @@ pub(crate) fn send(target: Target, sources: Vec<Source>) -> Result<Report> {
     }
     drop(stage);
     target.recheck()?;
-    let workspace = Path::new(&target.mount.workspace);
+    let workspace = &super::app_session::channel(&target.mount)?;
     let op = Op::CopyLocal(CopyRequest {
         mount_id: target.mount.id.clone(),
         folder: target.folder,
@@ -286,10 +283,11 @@ pub(crate) fn send(target: Target, sources: Vec<Source>) -> Result<Report> {
     // If the response is lost, the mount could still be reading the bundle.
     // Keep it protected and never resubmit under a new request id.
     bundle.retain = true;
-    let response = match super::request::wait_copy(
+    let response = match super::request::wait_for_receipt(
         workspace,
         &id,
         Duration::from_secs(6 * 3600),
+        target.mount.frontend == "explorer",
         || {
             let alive = registry::pid_alive(target.mount.pid);
             let active = alive && ready_file(workspace, &target.mount.id).is_file();

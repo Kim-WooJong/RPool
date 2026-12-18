@@ -87,7 +87,7 @@ impl ExplorerMove {
                     source.is_some() && current.is_some(),
                     egui::Button::new(tr("Rename or move…")),
                 )
-                .on_disabled_hover_text(tr("Select one entry on a writable native mount."))
+                .on_disabled_hover_text(tr("Open a writable workspace to manage files."))
                 .clicked()
             {
                 if let (Some(source), Some(stamp)) = (source, current) {

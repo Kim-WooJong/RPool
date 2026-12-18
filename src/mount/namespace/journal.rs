@@ -367,6 +367,15 @@ fn diff_pending(old: &[Intent], new: &[Intent]) -> Option<PendingDelta> {
     if old == new {
         return None;
     }
+    // save() validates the entire new queue including unique IDs before
+    // encoding a record. An exact prefix cannot need any removals. Keep
+    // field-for-field comparison, never infer append from length or IDs.
+    if let Some(suffix) = new.strip_prefix(old) {
+        return Some(PendingDelta::Edit {
+            remove: Vec::new(),
+            append: suffix.to_vec(),
+        });
+    }
     let ids: BTreeSet<&str> = new.iter().map(|i| i.id.as_str()).collect();
     let (kept, removed): (Vec<&Intent>, Vec<&Intent>) =
         old.iter().partition(|i| ids.contains(i.id.as_str()));

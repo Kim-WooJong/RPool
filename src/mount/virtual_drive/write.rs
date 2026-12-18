@@ -209,11 +209,10 @@ impl VirtualDrive {
         durable_json(&path.parent().unwrap().join("intent.json"), intent)
             .context("seal: record intent")?;
         crate::mount::crash::point("seal.after_intent_record")?;
+        // durable_json already synced spool/<id> after the atomic rename.
+        // Its parent still needs a separate flush for the new directory.
         #[cfg(unix)]
-        {
-            File::open(path.parent().unwrap())?.sync_all()?;
-            File::open(self.root.join("spool"))?.sync_all()?;
-        }
+        File::open(self.root.join("spool"))?.sync_all()?;
         Ok(())
     }
     /// Flush, hash and durably record a spool image's intent.
@@ -326,7 +325,7 @@ impl VirtualDrive {
     /// Remove an explicit directory. `Ok(false)` means it still has children.
     pub(crate) fn remove_directory(&self, path: &str) -> Result<bool> {
         let prefix = format!("{path}/");
-        if self.view()?.keys().any(|n| n.starts_with(&prefix)) {
+        if self.visible()?.has_descendant(&prefix) {
             return Ok(false);
         }
         let mut s = self
@@ -346,11 +345,7 @@ impl VirtualDrive {
     }
     /// Queues a deletion of the visible file at `path`.
     pub(crate) fn delete(&self, path: &str) -> Result<()> {
-        let revision = self
-            .view()?
-            .get(path)
-            .cloned()
-            .context("delete source missing")?;
+        let revision = self.visible_revision(path)?.context("delete source missing")?;
         let intent = self.deletion_for(path, &revision)?;
         self.record_deletion(path, intent)
     }

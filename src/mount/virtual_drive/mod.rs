@@ -55,16 +55,10 @@ pub(in crate::mount) fn preserve_parent_directories(
     state: &mut Namespace,
     path: &str,
 ) -> Result<()> {
-    let files = state.visible_file_paths()?;
-    for (index, _) in path.match_indices('/') {
-        let parent = &path[..index];
-        let prefix = format!("{parent}/");
-        if !state.directories.contains(parent)
-            && !files
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|file| file.starts_with(&prefix))
-        {
+    // Decide emptiness against one post-delete overlay, before adding any
+    // records. Folder creation can change the spelling of later parents.
+    for parent in state.empty_parents(path)? {
+        if !state.directories.contains(parent) {
             state.add_folder(parent)?;
         }
     }

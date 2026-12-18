@@ -5,7 +5,7 @@ use crate::prelude::*;
 use anyhow::ensure;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-fn payload<'a>(history: &'a History, id: &str) -> Result<&'a Payload> {
+pub(super) fn payload<'a>(history: &'a History, id: &str) -> Result<&'a Payload> {
     if history
         .purged
         .iter()
@@ -253,7 +253,7 @@ pub(crate) fn read_collection_preview(
     })
 }
 
-fn with_payload_archive<T>(
+pub(super) fn with_payload_archive<T>(
     rclone: &str,
     policy: &PoolDefinition,
     root: &super::export_local::LocalRoot,
@@ -297,7 +297,7 @@ fn verified_output(
     Ok(staged)
 }
 
-fn write_verified(archive: &Path, payload: &Payload, staged: &mut dyn Write) -> Result<()> {
+pub(super) fn write_verified(archive: &Path, payload: &Payload, staged: &mut dyn Write) -> Result<()> {
     let mut source = File::open(archive)?;
     let end = payload
         .offset()

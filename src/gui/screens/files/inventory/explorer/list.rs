@@ -72,6 +72,8 @@ pub(crate) fn show(
 fn header(ui: &mut egui::Ui, cols: &Columns, state: &ExplorerState, action: &mut Option<Action>) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 4.0, theme::pal(ui).surface_alt);
     let mut left = rect.left();
     let mut column = |ui: &mut egui::Ui, width: f32, label: &str, key: Option<SortKey>, right| {
         let cell_rect = egui::Rect::from_x_y_ranges(left..=left + width, rect.y_range());
@@ -123,10 +125,14 @@ fn row(
         egui::Sense::click_and_drag(),
     );
     let p = theme::pal(ui);
+    let body = rect.shrink2(egui::vec2(0.0, 1.0));
     if selected {
-        ui.painter().rect_filled(rect, 4.0, p.accent_soft);
+        ui.painter().rect_filled(body, 4.0, p.accent_soft);
+        // Accent bar: selection stays visible even when the fill is subtle.
+        let bar = egui::Rect::from_min_size(body.left_top(), egui::vec2(3.0, body.height()));
+        ui.painter().rect_filled(bar, 2.0, p.accent);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, p.surface_alt);
+        ui.painter().rect_filled(body, 4.0, p.surface_alt);
     }
     let mut left = rect.left();
     let badge = (!node.is_dir).then(|| super::sync_badge::Badge::of(tree.versions.get(&node.path)));
@@ -209,7 +215,7 @@ fn row(
         None => node.path.clone(),
     });
     let modified = ui.input(|input| input.modifiers.command || input.modifiers.shift);
-    let mut action = if !modified && response.double_clicked() && node.is_dir {
+    let mut action = if !modified && response.double_clicked() {
         Some(Action::Open(node.path.clone()))
     } else if response.clicked() {
         let on_folder = !modified

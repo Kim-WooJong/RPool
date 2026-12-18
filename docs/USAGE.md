@@ -56,11 +56,14 @@ build machine needs the MSVC toolchain and WinFsp with its developer files
 delay-loaded, so a PC without WinFsp still runs the binary: `--frontend auto`
 uses WebDAV and `--frontend winfsp` reports that WinFsp must be installed.
 
-On macOS install [macFUSE](https://macfuse.github.io/) for the native drive
-(`--frontend auto` then uses it; without it, WebDAV over `rclone nfsmount`).
+On macOS install [macFUSE](https://macfuse.github.io/) for native browsing.
+RPool 2.28.0 requires `--native-read-only` when using macFUSE, including
+`--frontend auto` when it selects macFUSE. Writable requests are refused,
+not redirected. Without macFUSE, `auto` still uses WebDAV over `rclone nfsmount`.
+See [copy safety and recovery](MOUNT.md#macos-copy-warning).
 RPool tries macFUSE's kernel backend first, which needs the macFUSE kernel
-extension allowed in System Settings › Privacy & Security (on Apple silicon
-also reduced security in Startup Security Utility). The FSKit backend is used
+extension to be authorized by macOS. If unavailable, consider the app workspace
+without mounting. The FSKit backend is used
 only when the kernel backend fails and macFUSE's file system extension is
 turned on under System Settings › General › Login Items & Extensions.
 
@@ -105,8 +108,8 @@ coordinator or extra metadata service is needed. Concurrent edits keep the
 original and both edited versions as named conflict copies. Close and `fsync`
 are local durability points; cloud replication is asynchronous.
 
-- Frontends: native FUSE (Linux; macOS with macFUSE, kernel backend first,
-  FSKit when its extension is enabled) and WinFsp (Windows, not yet run on Windows) over
+- Frontends: native FUSE (Linux; macOS with read-only macFUSE, kernel backend first,
+  FSKit when its extension is enabled) and WinFsp (Windows) over
   RPool's filesystem core, or rclone mount over RPool's loopback WebDAV server
   (`dav`; on macOS via `rclone nfsmount`, used when macFUSE is missing).
 - Without mounting: `--sync-only`, `--capacity-only`, `--recover-spool`,

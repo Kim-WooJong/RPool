@@ -268,6 +268,7 @@ struct Freshness {
     /// Error of the latest failed refresh, if any.
     error: Option<String>,
     stamp: Option<MountedStamp>,
+    local_busy: bool,
 }
 
 /// What the background listing thread reports.
@@ -289,12 +290,15 @@ pub(crate) struct DriveForm {
     pub(crate) query: String,
     /// Current folder, history, sort, view and selection of the explorer.
     pub(crate) explorer: ExplorerState,
+    pub(crate) workspace: super::workspace::Panel,
+    pub(crate) opening: super::open_file::Panel,
     /// Trash, versions and rollback (per pool, in memory).
     pub(crate) history: HistoryForm,
     pub(crate) archive_drop: super::archive_drop::QueueDrop,
     pub(crate) drive_drop: super::drive_drop::DriveDrop,
     pub(crate) new_folder: super::drive_drop::NewFolder,
     pub(crate) explorer_move: super::explorer_move::ExplorerMove,
+    pub(crate) explorer_delete: super::explorer_delete::ExplorerDelete,
     pub(crate) folder_checkpoints: super::folder_checkpoints::FolderCheckpoints,
     /// Ephemeral offline selection, separate from the sync and history state.
     pub(crate) offline: super::offline::Panel,
@@ -334,6 +338,8 @@ impl DriveForm {
     /// Switch to `pool`, resetting search and explorer state when it changes.
     pub(crate) fn select(&mut self, pool: String) {
         if pool != self.pool {
+            self.workspace.cancel_review();
+            self.opening.leave();
             self.offline.leave();
             self.pool = pool;
             self.query.clear();
@@ -347,6 +353,7 @@ impl DriveForm {
             self.drive_drop.cancel_review();
             self.new_folder.cancel();
             self.explorer_move.cancel();
+            self.explorer_delete.cancel();
             self.folder_checkpoints.close();
             self.shared_collections.close();
             self.local_probe = None;
@@ -363,6 +370,30 @@ impl DriveForm {
         (freshness.error.is_none())
             .then(|| freshness.stamp.clone())
             .flatten()
+    }
+
+    /// Candidate for review, not proof of current worker state. An unchanged
+    /// passive probe can preserve a draft but must finish before submission.
+    pub(super) fn explorer_delete_listing(
+        &self,
+    ) -> Option<(&DriveTree, &MountedStamp, std::time::Instant)> {
+        let DriveLoad::Ready(tree) = self.current()? else {
+            return None;
+        };
+        let freshness = self.loaded.get(&self.pool)?;
+        if tree.mode != "v6-explorer"
+            || freshness.source != Source::Mounted
+            || freshness.error.is_some()
+            || freshness.local_busy
+            || self.is_loading()
+        {
+            return None;
+        }
+        Some((tree, freshness.stamp.as_ref()?, freshness.at))
+    }
+
+    pub(super) fn explorer_delete_probe_pending(&self) -> bool {
+        self.pending.contains_key(&self.pool)
     }
 
     /// The pool, its listing, the explorer, the search and the history
@@ -403,15 +434,35 @@ impl DriveForm {
             return;
         }
         let previous = self.loaded.get(&self.pool).and_then(|f| f.stamp.clone());
+        self.probe_local(previous, false);
+    }
+
+    /// A completed Explorer command supersedes any pre-command listing. Do
+    /// not let the periodic debounce, a coarse mtime or an old reply hide a
+    /// successful local save. Never issue another write or a remote refresh.
+    pub(super) fn refresh_after_change(&mut self, ctx: &eframe::egui::Context) {
+        if self.pool.is_empty() { return; }
+        if let Some(old) = self.loaded.get_mut(&self.pool) { old.stamp = None; }
+        self.probe_local(None, true);
+        ctx.request_repaint_after(std::time::Duration::from_millis(20));
+    }
+
+    fn probe_local(&mut self, previous: Option<MountedStamp>, explicit: bool) {
+        self.probe_local_for(self.pool.clone(), previous, explicit);
+    }
+
+    fn probe_local_for(&mut self, pool: String, previous: Option<MountedStamp>, explicit: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let pool = self.pool.clone();
-        self.local_probe = Some(std::time::Instant::now());
+        if pool == self.pool {
+            self.local_probe = Some(std::time::Instant::now());
+        }
+        let target = pool.clone();
         std::thread::spawn(move || {
-            let result = crate::pool::browse_local::refresh_mounted(&pool, previous.as_ref())
+            let result = crate::pool::browse_local::refresh_mounted(&target, previous.as_ref())
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(Message::Mounted(result));
         });
-        self.pending.insert(self.pool.clone(), (false, rx));
+        self.pending.insert(pool, (explicit, rx));
     }
 
     /// An applied listing (including errors) changes the review key. Only
@@ -439,6 +490,12 @@ impl DriveForm {
     /// Explicit refresh or first load; the cache may be shown while it runs.
     pub(crate) fn start(&mut self, rclone: &str) {
         if self.pool.is_empty() || self.is_loading() {
+            return;
+        }
+        if crate::drive_history::app_session::session_id(&self.pool).is_some() {
+            // Read namespace, journal, writable bit and generation together.
+            // An app worker failure cannot silently select a cloud listing.
+            self.probe_local(None, true);
             return;
         }
         let cached_first = !self.results.contains_key(&self.pool);
@@ -531,6 +588,7 @@ impl DriveForm {
                 source: Source::Cache(saved_unix),
                 error: None,
                 stamp: None,
+                local_busy: false,
             },
         );
         self.results
@@ -566,7 +624,7 @@ impl DriveForm {
                         }
                     }
                 }
-                let source = if browse.mode == "v6-mounted" {
+                let source = if matches!(browse.mode.as_str(), "v6-mounted" | "v6-explorer") {
                     Source::Mounted
                 } else {
                     Source::Cloud
@@ -578,6 +636,7 @@ impl DriveForm {
                         source,
                         error: None,
                         stamp: None,
+                        local_busy: false,
                     },
                 );
                 let tree = DriveTree::build(browse);
@@ -601,6 +660,7 @@ impl DriveForm {
                         source: Source::Cloud,
                         error: Some(error.clone()),
                         stamp: None,
+                    local_busy: false,
                     },
                 );
                 self.results.insert(pool, DriveLoad::Failed(error));
@@ -619,6 +679,7 @@ impl DriveForm {
             Ok(MountedRead::Unchanged) => {
                 if let Some(f) = self.loaded.get_mut(&pool) {
                     f.error = None;
+                    f.local_busy = false;
                 }
             }
             Ok(MountedRead::Absent) => {
@@ -642,7 +703,11 @@ impl DriveForm {
                     "Multiple workspaces for this pool are mounted; unmount the others before browsing this view",
                 ).into()));
             }
-            Ok(MountedRead::Busy) => {}
+            Ok(MountedRead::Busy) => {
+                if let Some(f) = self.loaded.get_mut(&pool) {
+                    f.local_busy = true;
+                }
+            }
             Err(error) => {
                 if self
                     .loaded
@@ -655,8 +720,30 @@ impl DriveForm {
         }
     }
 
+    pub(crate) fn poll_workspace(&mut self, mount: &mut crate::gui::screens::storage::mount::MountForm, settings: &mut crate::gui::settings::GuiSettings) {
+        self.opening.poll();
+        if let Some(pool) = self.explorer_delete.poll() {
+            // Even an error can be ambiguous after dispatch. Supersede any
+            // pre-command listing, without a cloud fallback or another write.
+            if let Some(old) = self.loaded.get_mut(&pool) {
+                old.stamp = None;
+                self.probe_local_for(pool, None, true);
+            }
+        }
+        if let Some(pool) = self.workspace.poll(mount, settings) {
+            if pool == self.pool {
+                self.suspend_ambiguous_mount_view();
+            } else {
+                self.pending.remove(&pool);
+                self.loaded.remove(&pool);
+                self.results.remove(&pool);
+            }
+        }
+    }
+
     /// Drop only the old view and unsubmitted confirmations, not running jobs.
     pub(crate) fn suspend_ambiguous_mount_view(&mut self) {
+        self.opening.leave();
         // An identical display path in a different workspace is not the
         // previously selected revision. Require a fresh user selection.
         self.explorer = ExplorerState::default();
@@ -670,6 +757,7 @@ impl DriveForm {
         self.history.trash_open = false;
         self.new_folder.cancel();
         self.explorer_move.cancel();
+        self.explorer_delete.cancel();
         self.drive_drop.cancel_review();
         self.archive_drop.reset();
         self.folder_checkpoints.close();

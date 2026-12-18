@@ -18,6 +18,7 @@
 //! may resolve the pair), the exact full check decides.
 use super::shared::Shared;
 use super::{valid_path, Projected};
+use crate::mount::folders::Records;
 use crate::mount::shared_model::Event;
 use crate::prelude::*;
 use std::sync::Weak;
@@ -40,6 +41,8 @@ type PathsKeyed = (Projected, Weak<BTreeSet<String>>, Option<Arc<PathIndex>>);
 /// The cached check results held inside [`CheckCache`].
 #[derive(Default, Clone)]
 pub(super) struct Checked {
+    folders: Option<(Weak<Records>, Weak<BTreeSet<String>>)>,
+    complete: Option<(Weak<Records>, Weak<BTreeSet<String>>, bool)>,
     /// Events with published, bases, committed intents that passed.
     references: Option<ReferencesKey>,
     /// The projection and directories the index summarizes (`None` index:
@@ -68,6 +71,63 @@ impl CheckCache {
     /// Locks the cache, recovering the value from a poisoned mutex.
     fn lock(&self) -> std::sync::MutexGuard<'_, Checked> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// No hashes or path checks are skipped on a new record allocation.
+    pub(super) fn folders(
+        &self,
+        records: &Shared<Records>,
+        published: &Shared<BTreeSet<String>>,
+    ) -> Result<()> {
+        if self
+            .lock()
+            .folders
+            .as_ref()
+            .is_some_and(|(r, p)| records.is(r) && published.is(p))
+        {
+            return Ok(());
+        }
+        if published.iter().any(|id| !records.contains_key(id)) {
+            bail!("unknown published folder record");
+        }
+        for (id, record) in records.iter() {
+            record.validate()?;
+            if record.id()? != *id {
+                bail!("folder record identity mismatch");
+            }
+        }
+        self.lock().folders = Some((records.downgrade(), published.downgrade()));
+        Ok(())
+    }
+
+    /// True only when every candidate folder (including implicit ancestors)
+    /// is already displayed. A hidden spelling or file collision forces full
+    /// placement: deleting a file might bring that hidden directory back.
+    pub(super) fn complete_folders(
+        &self,
+        records: &Shared<Records>,
+        directories: &Shared<BTreeSet<String>>,
+    ) -> bool {
+        if records.is_empty() {
+            return directories.is_empty();
+        }
+        if let Some((_, _, value)) = self
+            .lock()
+            .complete
+            .as_ref()
+            .filter(|(r, d, _)| records.is(r) && directories.is(d))
+        {
+            return *value;
+        }
+        let candidates: BTreeSet<&str> = crate::mount::folders::live_paths(records)
+            .flat_map(|p| ancestors(p).chain([p]))
+            .collect();
+        let value = candidates
+            .iter()
+            .copied()
+            .eq(directories.iter().map(String::as_str));
+        self.lock().complete = Some((records.downgrade(), directories.downgrade(), value));
+        value
     }
 
     /// Runs `check` unless these exact collections already passed it.
@@ -172,6 +232,8 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 /// Committed files and directories that pass [`check_paths`], summarized
 /// for checking added paths against them.
 pub(super) struct PathIndex {
+    /// An observed revision must identify one and only one live slot.
+    pub(super) unambiguous: bool,
     /// Folded file path to its spelling.
     files: BTreeMap<String, String>,
     /// Folded prefix (every path and its ancestors) to its spelling.
@@ -189,6 +251,12 @@ impl PathIndex {
         let live: BTreeSet<&str> = committed_files(projected).collect();
         check_paths(&live, directories)?;
         let mut index = Self {
+            unambiguous: live.len() == projected.len() && {
+                let mut seen = std::collections::HashSet::with_capacity(projected.len());
+                projected
+                    .values()
+                    .all(|rev| seen.insert(rev.event_id.as_str()))
+            },
             files: live
                 .iter()
                 .map(|p| (p.to_lowercase(), p.to_string()))

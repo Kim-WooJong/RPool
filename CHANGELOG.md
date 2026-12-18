@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 2.28.0 — 2026-12-18
+
+- **macOS compatibility change:** Native macFUSE mounts now require read-only access, including when selected by Automatic or at login. A failed metadata copy on older writable mounts could publish an empty revision. RPool refuses the unsafe mount instead of silently switching to WebDAV. Use **Drive → Browse once with macFUSE (read-only)** or `--native-read-only`. [Copy safety and recovery](https://github.com/Kim-WooJong/RPool/blob/v2.28.0/docs/MOUNT.md#macos-copy-warning).
+- **File Explorer without an OS mount:** Open a pool in the desktop app using its persistent workspace and cache. Add files under new names, create folders, move entries, or review a batch of 2–64 published files in one folder for logical deletion. The workspace needs an initial online refresh. Close the OS mount before opening the same pool in the app.
+- **Faster local feedback:** The app responds to local request and receipt changes instead of always waiting for the next timed check. Local confirmation and remote publication remain separate.
+- **Verified document copies:** Prepare and explicitly open supported documents and media. Programs and scripts are excluded. Edits to the temporary plaintext copy do not sync back; a copy may remain after handoff.
+- **Native drive checks:** `rpool doctor --native-only` reports driver detection without opening a pool. On Windows, RPool rechecks occupied or reserved drive letters before WinFsp startup.
+- **Before upgrading:** Confirm pending writes have been published, close workspaces and unmount drives. Keep your existing workspaces, keys and independent backups. No storage-format migration is needed. [Desktop guide](https://github.com/Kim-WooJong/RPool/blob/v2.28.0/docs/GUI_WORKFLOWS.md).
 
 ## 2.27.0 — 2026-12-17
 

@@ -89,6 +89,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
                     tr("Enable for this pool")
                 };
                 if ui.button(enable).clicked() {
+                    if let Some(warning) = state.mount.mac_write_warning() {
+                        state.login_notices = vec![warning.into()];
+                        return;
+                    }
                     if profile.native_read_only {
                         let frontend = profile.frontend.resolve();
                         if frontend == crate::cli::Frontend::Dav

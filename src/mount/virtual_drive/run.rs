@@ -1,12 +1,22 @@
 //! The `rpool mount` entry point and its network monitor.
 
 use super::*;
+use crate::mount::app_workspace::Session;
 
 /// `rpool mount` for a virtual drive: handles `--recover-spool`, picks the
 /// frontend and worker name, opens (or adopts) the workspace and runs the
 /// mount or its offline action. Called by `mount::run`.
-pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Path>) -> Result<()> {
+pub(crate) fn run(
+    rclone: &str,
+    args: crate::cli::MountArgs,
+    tracked: Option<&Path>,
+    app: Option<&Session>,
+) -> Result<()> {
     let workspace_started = std::time::Instant::now();
+    if let Some(session) = app {
+        // No frontend probe, monitor registration, VFS recovery or DAV fallback.
+        return session.run(&args, || open_workspace(rclone, &args, tracked, app));
+    }
     if args.recover_spool {
         let paths = recover_spool(&args.workspace)?;
         println!("Exported {} local writes under recovered-writes; partial uploads are explicitly labelled. Checkpoints, spool and remote history unchanged.", paths.len());
@@ -23,10 +33,33 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Pa
     if args.native_read_only && frontend == crate::cli::Frontend::Dav {
         bail!("--native-read-only requires a native frontend");
     }
+    #[cfg(all(windows, feature = "winfsp"))]
+    if frontend == crate::cli::Frontend::Winfsp && !args.sync_only && !args.capacity_only
+        && !args.cleanup_cache && args.import_from.is_none()
+    {
+        if let Some(target) = &args.mountpoint {
+            crate::mount::adapter::check_native_letter(target)?;
+        }
+    }
     // Shutdown signals stop the mount like the stop file: clean unmount, no
     // rclone left behind. The guard tells a Windows close event when done.
     let _signals = crate::mount::shutdown_signal::install();
     let stop = crate::mount::lifecycle::StopControl::new(args.stop_file.clone())?;
+    let drive = open_workspace(rclone, &args, tracked, None)?;
+    println!(
+        "Virtual workspace opened in {:.3}s",
+        workspace_started.elapsed().as_secs_f64()
+    );
+    run_opened(rclone, args, frontend, stop, drive)
+}
+
+/// Shared workspace, storage reader and local budgets for OS and GUI sessions.
+fn open_workspace(
+    rclone: &str,
+    args: &crate::cli::MountArgs,
+    tracked: Option<&Path>,
+    app: Option<&Session>,
+) -> Result<Arc<VirtualDrive>> {
     let generated_worker;
     let worker = if let Some(worker) = &args.pool_worker {
         worker.as_str()
@@ -41,12 +74,15 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Pa
     };
     println!("Opening virtual workspace");
     // A pool migration may have adopted the drive into a new generation.
-    let adopted = crate::mount::adoption_fence::before_open(
-        rclone,
-        &args.pool,
-        &args.workspace,
-        args.login_mount,
-    )?;
+    let adopted = match app {
+        Some(session) => session.open_epoch(rclone, &args.pool, &args.workspace)?,
+        None => crate::mount::adoption_fence::before_open(
+            rclone,
+            &args.pool,
+            &args.workspace,
+            args.login_mount,
+        )?,
+    };
     let cache_limit = args
         .cache_gib
         .checked_mul(1073741824)
@@ -60,11 +96,16 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Pa
             cache_limit,
             &epoch,
         )?,
+        // open_for_mount can copy cloud metadata into newly added accounts.
+        // A read-only app session must instead refuse a membership change.
+        None if app.is_some() && args.native_read_only => {
+            VirtualDrive::open(rclone, &args.pool, &args.workspace, worker, cache_limit)?
+        }
         None => {
             VirtualDrive::open_for_mount(rclone, &args.pool, &args.workspace, worker, cache_limit)?
         }
     };
-    if args.mountpoint.is_some() {
+    if args.mountpoint.is_some() || app.is_some() {
         drive.cache.mounted = Some(Arc::new(crate::storage::reader::StorageReader::for_mount(
             rclone, &drive.policy.remotes, args.smart_read,
         )?));
@@ -96,11 +137,16 @@ pub(crate) fn run(rclone: &str, args: crate::cli::MountArgs, tracked: Option<&Pa
         anyhow::ensure!(cleanup.grace_days >= 1, "version reuse requires at least one day of cleanup grace");
         drive.reuse_versions = true;
     }
-    let drive = Arc::new(drive);
-    println!(
-        "Virtual workspace opened in {:.3}s",
-        workspace_started.elapsed().as_secs_f64()
-    );
+    Ok(Arc::new(drive))
+}
+
+fn run_opened(
+    rclone: &str,
+    args: crate::cli::MountArgs,
+    frontend: crate::cli::Frontend,
+    stop: crate::mount::lifecycle::StopControl,
+    drive: Arc<VirtualDrive>,
+) -> Result<()> {
     if let Some(deferral) = &drive.layout_deferral {
         println!("{}", deferral.message());
     }

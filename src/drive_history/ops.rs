@@ -65,6 +65,10 @@ pub(crate) enum Op {
     FolderCheckpoint(super::checkpoint::Request),
     ExplorerMkdir(super::drop_import::MkdirRequest),
     ExplorerMove(super::explorer_move::MoveRequest),
+    /// One reviewed selection, writable private Explorer channel only.
+    ExplorerDelete(super::explorer_delete::DeleteRequest),
+    /// Private Explorer only. Never an instruction to execute a program.
+    ExplorerOpen(super::open_copy::Request),
     ResolveConflict(super::conflict_resolution::Request),
 }
 impl Op {
@@ -153,6 +157,8 @@ pub(crate) fn read(
         | Op::FolderCheckpoint(_)
         | Op::ExplorerMkdir(_)
         | Op::ExplorerMove(_)
+        | Op::ExplorerDelete(_)
+        | Op::ExplorerOpen(_)
         | Op::ResolveConflict(_) => {
             bail!("operation requires its dedicated dispatcher")
         }

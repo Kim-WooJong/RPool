@@ -121,7 +121,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
             }
             if mounted || !running {
                 if let Some(live) = &view {
-                    ui.label(&live.frontend);
+                    ui.label(drive_name(&live.frontend));
                 } else {
                     let frontend = if mounted {
                         form.session.spec.as_ref().and_then(|s| s.frontend)
@@ -129,7 +129,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
                         form.spec_for(0).frontend
                     };
                     let name = frontend.map(super::sessions::frontend_label).unwrap_or(tr("Unknown"));
-                    ui.label(trf("Expected: {frontend}", &[("frontend", &name)]));
+                    ui.label(trf("Expected: {frontend}", &[("frontend", &drive_name(name))]));
                 }
                 let read_only = if mounted {
                     form.session.profile.as_ref().is_some_and(|p| p.native_read_only)
@@ -184,13 +184,26 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
     });
 }
 
+/// On macOS the WebDAV route is presented to the OS via rclone nfsmount.
+fn drive_name(label: &str) -> &str {
+    match label {
+        "WebDAV" if cfg!(target_os = "macos") => "WebDAV / NFS",
+        "FUSE" if cfg!(target_os = "macos") => "macFUSE",
+        other => other,
+    }
+}
+
 fn idle_controls(ui: &mut egui::Ui, form: &mut MountForm, settings: &mut GuiSettings) {
     let ready = !form.pool.trim().is_empty() && !form.workspace.trim().is_empty();
     let mount_conflict = form.conflict(0);
     let workspace_busy = form.conflict(1).is_some();
     let missing_native = form.native_read_only && !form.native_selected();
-    let can_mount =
-        ready && !form.mountpoint.trim().is_empty() && mount_conflict.is_none() && !missing_native;
+    let mac_warning = form.mac_write_warning();
+    let can_mount = ready && !form.mountpoint.trim().is_empty()
+        && mount_conflict.is_none() && !missing_native && mac_warning.is_none();
+    if let Some(warning) = mac_warning {
+        theme::hint(ui, warning);
+    }
     if missing_native {
         theme::hint(ui, tr("Read-only mounting requires a native frontend."));
     }
@@ -200,6 +213,22 @@ fn idle_controls(ui: &mut egui::Ui, form: &mut MountForm, settings: &mut GuiSett
     toolbar(ui, |ui| {
         if ui.button(tr("Connection settings")).clicked() {
             form.tab = crate::gui::state::DriveTab::Options;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::cli::Frontend::native_here() == Some(crate::cli::Frontend::Fuse)
+            && (mac_warning.is_some() || form.frontend == crate::cli::Frontend::Dav)
+        {
+            let available = ready && !form.mountpoint.trim().is_empty()
+                && mount_conflict.is_none() && form.manifests.is_empty();
+            if ui.add_enabled(available, egui::Button::new(tr("Browse once with macFUSE (read-only)")))
+                .on_hover_text(tr("Does not save settings or change login mounts. No listed archive imports."))
+                .clicked()
+            {
+                if let Err(error) = form.browse_mac_once(settings) {
+                    form.session.notice = Some(error);
+                }
+                return;
+            }
         }
         if ui
             .add_enabled(can_mount, egui::Button::new(tr("Mount")))

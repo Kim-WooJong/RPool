@@ -67,7 +67,7 @@ impl FolderEvidence {
         &self,
         state: &Namespace,
         folder: &str,
-        visible: &BTreeSet<String>,
+        visible: impl Fn(&str) -> bool,
     ) -> Result<bool> {
         if folder.is_empty() {
             return Ok(matches!(self, Self::Root));
@@ -91,7 +91,7 @@ impl FolderEvidence {
                 anchors.len() <= 32
                     && anchors.iter().any(|(path, id)| {
                         descendant(path, folder)
-                            && visible.contains(path)
+                            && visible(path)
                             && files.get(path).is_some_and(|file| &file.event_id == id)
                             && !state
                                 .pending

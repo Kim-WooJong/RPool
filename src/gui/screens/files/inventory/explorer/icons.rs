@@ -84,6 +84,12 @@ fn tile(
     let body = rect.shrink(3.0);
     if selected {
         ui.painter().rect_filled(body, 6.0, p.accent_soft);
+        ui.painter().rect_stroke(
+            body,
+            6.0,
+            egui::Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
     } else if response.hovered() {
         ui.painter().rect_filled(body, 6.0, p.surface_alt);
     }
@@ -137,7 +143,7 @@ fn tile(
         None => node.path.clone(),
     });
     let modified = ui.input(|input| input.modifiers.command || input.modifiers.shift);
-    let mut action = if !modified && response.double_clicked() && node.is_dir {
+    let mut action = if !modified && response.double_clicked() {
         Some(Action::Open(node.path.clone()))
     } else if response.clicked() {
         Some(super::action::select(ui, &node.path))

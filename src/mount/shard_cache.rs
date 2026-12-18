@@ -162,6 +162,15 @@ impl ShardCache {
         self.read_with(dispatch::Source::Inline(reader), m, offset, count, workers, retries)
     }
 
+    /// File preparation requires verified bytes, even when the same session
+    /// has opted into an interactive prefix policy for ordinary VFS reads.
+    pub(crate) fn read_for_explorer(
+        &self, m: &Manifest, offset: u64, count: usize, workers: usize, retries: u32,
+    ) -> Result<Vec<u8>> {
+        let reader = self.mounted.as_deref().context("missing Explorer workspace reader")?;
+        self.read(reader, m, offset, count, workers, retries)
+    }
+
     pub(crate) fn read_shared(
         &self,
         reader: &Arc<StorageReader>,

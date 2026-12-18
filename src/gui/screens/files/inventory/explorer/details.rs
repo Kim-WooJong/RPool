@@ -41,7 +41,7 @@ pub(crate) fn show(
             if let Some(version) = tree.versions.get(&node.path).filter(|_| !node.is_dir) {
                 super::super::history::live_version::summary(ui, version);
             }
-            if node.is_dir && ui.small_button(tr("Open")).clicked() {
+            if ui.small_button(if node.is_dir { tr("Open") } else { tr("Open file") }).clicked() {
                 *action = Some(Action::Open(node.path.clone()));
             }
             if let Some(copy) = super::copy_request(tree, &node.path) {

@@ -114,6 +114,75 @@ impl Default for MountForm {
 }
 
 impl MountForm {
+    /// This manual action has its own argv and session snapshot. It never
+    /// calls the profile saver or changes login consent. Keep conflict checks
+    /// on the actual form (including all its running sessions).
+    #[cfg(target_os = "macos")]
+    pub(super) fn browse_mac_once(&mut self, settings: &crate::gui::settings::GuiSettings) -> Result<(), String> {
+        if self.is_running() || !self.manifests.is_empty()
+            || crate::cli::Frontend::native_here() != Some(crate::cli::Frontend::Fuse)
+        {
+            return Err(tr("Check the mount target, native driver and pending imports first.").into());
+        }
+        self.with_mac_browse(settings.workers, |form| form.start_impl(&settings.rclone, 0, false))
+    }
+
+    /// Only launch inputs are temporary. start_impl binds the actual profile
+    /// to the running session before we restore the user's editable form.
+    #[cfg(target_os = "macos")]
+    fn with_mac_browse<T>(
+        &mut self,
+        workers: usize,
+        start: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let saved = (self.frontend, self.native_read_only, self.workers);
+        self.frontend = crate::cli::Frontend::Fuse;
+        self.native_read_only = true;
+        self.workers = workers.clamp(1, 256) as u64;
+        let result = start(self);
+        (self.frontend, self.native_read_only, self.workers) = saved;
+        if result.is_ok() && self.session.is_mounted() {
+            self.session.return_access = Some((saved.0, saved.1));
+        }
+        result
+    }
+
+    /// Manual, extra and login sessions must all preserve the selected access.
+    pub(super) fn mac_write_warning(&self) -> Option<&'static str> {
+        if cfg!(target_os = "macos") && self.frontend == crate::cli::Frontend::Fuse && !self.frontend.installed() {
+            return Some(tr("macFUSE files not detected. An explicit native request will not switch to NFS."));
+        }
+        self.frontend.blocks_mac_write(self.native_read_only).then(|| tr("A failed copy can empty a file on macFUSE. For viewing, select Mount read-only in Connection settings. To add files, unmount and open the writable primary workspace in File Explorer."))
+    }
+
+    /// Explorer edits the primary workspace, never an unrelated extra run.
+    pub(crate) fn explorer_profile(&self, pool: &str, settings: &crate::gui::settings::GuiSettings) -> crate::gui::settings::MountProfile {
+        if self.pool == pool && !self.additional {
+            return self.profile();
+        }
+        settings.mount_profiles.get(pool).cloned().unwrap_or_else(|| crate::gui::settings::MountProfile {
+            cache: settings.mount_cache.clone(), ..Default::default()
+        })
+    }
+
+    pub(crate) fn save_explorer_profile(
+        &mut self, pool: &str, profile: &crate::gui::settings::MountProfile,
+        settings: &mut crate::gui::settings::GuiSettings,
+    ) -> Result<(), String> {
+        let mut next = settings.clone();
+        next.mount_profiles.insert(pool.into(), profile.clone());
+        if next.mount_profiles != settings.mount_profiles {
+            crate::gui::settings::save(&next)?;
+            *settings = next;
+        }
+        if self.pool == pool && !self.additional {
+            self.workspace.clone_from(&profile.workspace);
+            self.cache_gib = profile.cache.shard_gib;
+            self.spool_gib = profile.cache.spool_gib;
+        }
+        Ok(())
+    }
+
     /// Opens offline pending-write management for a mounted pool/workspace.
     pub(crate) fn manage_pending_workspace(
         &mut self,
@@ -309,6 +378,10 @@ impl MountForm {
             .clone()
             .or_else(|| settings.mount_profiles.get(&pool).cloned())
             .unwrap_or_default();
+        if let Some((frontend, read_only)) = next.return_access {
+            profile.frontend = frontend;
+            profile.native_read_only = read_only;
+        }
         profile.workspace = spec.workspace.clone();
         if !spec.mountpoint.is_empty() {
             profile.mountpoint = spec.mountpoint.clone();
@@ -381,7 +454,8 @@ impl MountForm {
             "--frontend={}",
             self.frontend.cli_value()
         ))];
-        if self.native_read_only && self.native_selected() {
+        if self.native_read_only && (self.native_selected()
+            || (cfg!(target_os = "macos") && self.frontend == crate::cli::Frontend::Fuse)) {
             args.push("--native-read-only".into());
         }
         if self.seek_ranged_only {
@@ -709,6 +783,15 @@ impl MountForm {
 
     /// Shared start path; login mode adds its narrow restrictions to action 0.
     fn start_impl(&mut self, rclone: &str, action: u8, login: bool) -> Result<(), String> {
+        if action == 0 {
+            if let Some(warning) = self.mac_write_warning() {
+                // Keep the precise conflict diagnosis, including its owner.
+                if let Some(conflict) = self.conflict_for(action, login) {
+                    return Err(conflict.message());
+                }
+                return Err(warning.into());
+            }
+        }
         let sync_only = action != 0;
         let control = tempfile::Builder::new()
             .prefix("rpool-mount-control-")
@@ -762,9 +845,69 @@ impl MountForm {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod oneshot_tests;
+
 #[cfg(test)]
 mod login_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn one_time_native_browse_keeps_the_primary_profile_even_on_failure() {
+        use crate::cli::Frontend;
+        let mut form = MountForm {
+            pool: "one-time".into(), workspace: "/w".into(), mountpoint: "/m".into(),
+            frontend: Frontend::Dav, workers: 4, ..Default::default()
+        };
+        for previous in [Frontend::Auto, Frontend::Dav, Frontend::Fuse] {
+            form.frontend = previous;
+            for extra in [false, true] {
+                form.additional = extra;
+                let original = form.profile();
+                let (session, args) = form.with_mac_browse(9, |f| {
+                    assert_eq!(f.workers, 9);
+                    Ok((f.profile(), f.action_args(0, Path::new("/control"))?))
+                }).unwrap();
+                assert_eq!(session.frontend, Frontend::Fuse);
+                assert!(session.native_read_only);
+                assert!(args.iter().any(|arg| arg == "--frontend=fuse"));
+                assert_eq!(args.iter().filter(|arg| *arg == "--native-read-only").count(), 1);
+                assert_eq!(args.iter().any(|arg| arg == "--additional-gui-mount"), extra);
+                assert!(!args.iter().any(|arg| arg == "--login-mount"));
+                assert_eq!(form.profile(), original);
+                assert!(form.with_mac_browse::<()>(9, |_| Err("refused".into())).is_err());
+                assert_eq!(form.profile(), original);
+                assert_eq!(form.workers, 4);
+            }
+        }
+        form.manifests.push("unimported".into());
+        assert!(form.browse_mac_once(&Default::default()).is_err());
+        assert!(!form.is_running());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guarded_mount_never_changes_the_saved_access_or_starts_a_child() {
+        let root = tempfile::tempdir().unwrap();
+        let mut form = MountForm {
+            pool: "guard-fixture".into(),
+            workspace: root.path().join("w").display().to_string(),
+            mountpoint: root.path().join("target").display().to_string(),
+            frontend: crate::cli::Frontend::Fuse,
+            ..MountForm::default()
+        };
+        let warning = form.mac_write_warning().unwrap();
+        for (login, additional) in [(false, false), (true, false), (false, true)] {
+            form.additional = additional;
+            assert_eq!(form.start_impl("rclone", 0, login).unwrap_err(), warning);
+            assert!(!form.native_read_only && !form.is_running());
+            assert_eq!(form.frontend, crate::cli::Frontend::Fuse);
+            assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+        }
+        form.native_read_only = true;
+        assert!(form.mac_write_warning().is_none());
+    }
     use clap::Parser;
 
     #[test]
