@@ -25,6 +25,21 @@ pub(crate) fn recover_spool(root: &Path) -> Result<Vec<PathBuf>> {
         .open(root.join("virtual.lock"))?;
     lock.try_lock()
         .context("stop the virtual drive before recovery")?;
+    export_locked(root, &lock)
+}
+
+impl VirtualDrive {
+    /// Consume the private recovery reader, never a shared mounted drive.
+    /// The same virtual.lock remains held until the export has been synced.
+    pub(in crate::mount) fn export_spool_for_adoption(self) -> Result<Vec<PathBuf>> {
+        checked_directory(&self.root)?;
+        crate::mount::adapter::preflight_virtual(&self.root)?;
+        export_locked(&self.root, &self._lock)
+    }
+}
+
+/// Both entry points hold the workspace's exclusive virtual.lock.
+fn export_locked(root: &Path, _lock: &File) -> Result<Vec<PathBuf>> {
     checked_directory(&root.join("spool"))?;
     let output = root.join("recovered-writes");
     fs::create_dir_all(&output)?;

@@ -11,7 +11,7 @@
 //! new drive.
 use super::adoption_fence::workspace_generation;
 use super::pool_transition::{assert_no_incomplete_transition, lock_workspace_transition};
-use super::virtual_drive::{recover_spool, VirtualDrive};
+use super::virtual_drive::VirtualDrive;
 use crate::migration::drive_model::DriveAdoption;
 use crate::prelude::*;
 
@@ -65,12 +65,7 @@ pub(crate) fn switch_locked(
             adoption.source.label()
         );
     }
-    let local_only = local_only(rclone, workspace)?;
-    let exported = if local_only.is_empty() {
-        vec![]
-    } else {
-        recover_spool(workspace)?
-    };
+    let (local_only, exported) = inspect_and_export(rclone, workspace)?;
     let name = workspace
         .file_name()
         .context("workspace name missing")?
@@ -100,8 +95,10 @@ pub(crate) fn switch_locked(
     }))
 }
 
-/// Changes recorded only in this workspace. Refuses a mounted workspace.
-fn local_only(rclone: &str, workspace: &Path) -> Result<Vec<String>> {
+/// Keep the recovery opener's exclusive workspace lock from inspection through
+/// export. Reopening it between the two can race another owner or an inherited
+/// file description. Drop all workspace handles before the directory rename.
+fn inspect_and_export(rclone: &str, workspace: &Path) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let cache = tempfile::tempdir()?;
     let drive = VirtualDrive::open_recovery_source(
         rclone,
@@ -130,7 +127,13 @@ fn local_only(rclone: &str, workspace: &Path) -> Result<Vec<String>> {
             out.push(format!("unpublished folder {operation}: {}", record.path));
         }
     }
-    Ok(out)
+    drop(state);
+    let exported = if out.is_empty() {
+        Vec::new()
+    } else {
+        drive.export_spool_for_adoption()?
+    };
+    Ok((out, exported))
 }
 
 #[cfg(test)]

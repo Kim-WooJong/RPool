@@ -4,6 +4,7 @@
 
 - **Use RPool from scripts or an assistant.** Run `rpool assistant capabilities` to discover supported operations. Each request returns one JSON result. Preview incremental folder backups, confirm a plan, check job status, verify an exact snapshot or restore to a new folder. Job IDs and one-use approvals guard against duplicate requests. [CLI guide](https://github.com/Kim-WooJong/RPool/blob/v2.30.0/docs/ASSISTANT_CLI.md).
 - **Review changes locally.** The Protection center shows backup previews and local job status. Folder organization can hand off only the shared labels you select. A local receipt is not proof of remote storage or recovery.
+- **Safer workspace migration.** When switching to a migrated drive, RPool keeps the workspace locked while it identifies and exports unpublished files. This avoids a second lock attempt interrupting recovery.
 - **Backup scope:** the downloads use standard rclone backups. Interrupted transfers cannot be resumed in these builds. The [fixed SFTP candidate](https://github.com/Kim-WooJong/RPool/blob/v2.30.0/docs/WINDOWS_STRICT_BACKUP.md), including Windows support, is source-only for isolated qualification. No automatic remote writes or new background services.
 - **Upgrade:** finish pending uploads, close workspaces and unmount before replacing the executables. Keep independent backups and keys. No storage-format migration is needed. Native [macFUSE mounts remain read-only](https://github.com/Kim-WooJong/RPool/blob/v2.30.0/docs/MOUNT.md#macos-copy-warning).
 
