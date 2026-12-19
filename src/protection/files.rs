@@ -32,8 +32,11 @@ struct Published {
     excluded_partial_tail_events: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Diagnostics { Legacy, Private }
+
 /// Fetch published checkpoint/event metadata without opening a workspace or saving a cache.
-fn published(rclone: &str, pool: &str, policy: &PoolDefinition, workspace: Option<&Path>)
+fn published(rclone: &str, pool: &str, policy: &PoolDefinition, workspace: Option<&Path>, diagnostics: Diagnostics)
     -> Result<Published>
 {
     let binding = workspace.map(|root| {
@@ -47,7 +50,10 @@ fn published(rclone: &str, pool: &str, policy: &PoolDefinition, workspace: Optio
 
     let generations = crate::pool::browse_generations::discover_strict(rclone, pool, &policy.remotes)
         .map_err(|_| anyhow!("unable to list all pool metadata replicas"))?;
-    let known = drive_journal::known_strict(rclone, pool)
+    let known = match diagnostics {
+        Diagnostics::Legacy => drive_journal::known_strict(rclone, pool),
+        Diagnostics::Private => drive_journal::known_strict_quiet(rclone, pool, policy),
+    }
         .map_err(|_| anyhow!("unable to verify published migrations on all journal replicas"))?;
     let mut generations = drive_generations::effective(generations, &known).into_iter();
     let selected = match &binding {
@@ -65,7 +71,7 @@ fn published(rclone: &str, pool: &str, policy: &PoolDefinition, workspace: Optio
         anyhow::ensure!(actual == current && b.policy.native_crypt == policy.native_crypt,
             "workspace metadata binding and current pool layout disagree; reconcile before audit");
     }
-    let (events, excluded_partial_tail_events) = confirmed_events(rclone, &roots, policy.native_crypt)?;
+    let (events, excluded_partial_tail_events) = confirmed_events(rclone, &roots, policy.native_crypt, diagnostics)?;
     let projection = peer_projection::project(&events)
         .map_err(|_| anyhow!("unable to project confirmed events; retry after publication or compaction settles"))?;
     Ok(Published { epoch, projection, excluded_partial_tail_events })
@@ -74,7 +80,7 @@ fn published(rclone: &str, pool: &str, policy: &PoolDefinition, workspace: Optio
 /// Do not confuse the normal browse union with completed publication. Confirm
 /// tail objects by all-replica listing and accept only fully listed checkpoints.
 /// Read/hash one valid copy of each content-addressed record (not a replica scrub).
-fn confirmed_events(rclone: &str, roots: &[String], native_crypt: bool)
+fn confirmed_events(rclone: &str, roots: &[String], native_crypt: bool, diagnostics: Diagnostics)
     -> Result<(BTreeMap<String, Event>, usize)>
 {
     anyhow::ensure!(!roots.is_empty(), "no configured metadata replicas");
@@ -88,12 +94,16 @@ fn confirmed_events(rclone: &str, roots: &[String], native_crypt: bool)
     let gate = listing.contains_key(&family.gate_id());
     let mut cache = Snapshot::default().checkpoints;
     let mut checkpointed = BTreeMap::new();
-    let survey = checkpoints::survey(&family, &replicas, &mut cache, &mut |kind, id, text| {
+    let mut sink = |kind: &str, id: &str, text: &str| {
         anyhow::ensure!(kind == "events", "unexpected v6 checkpoint record kind");
         let event = verified_event(id, text.as_bytes())?;
         checkpointed.insert(id.to_owned(), event);
         Ok(())
-    }).map_err(|_| anyhow!("unable to survey published checkpoints"))?;
+    };
+    let survey = match diagnostics {
+        Diagnostics::Legacy => checkpoints::survey(&family, &replicas, &mut cache, &mut sink),
+        Diagnostics::Private => checkpoints::survey_quiet(&family, &replicas, &mut cache, &mut sink),
+    }.map_err(|_| anyhow!("unable to survey published checkpoints"))?;
     let complete_heads: Vec<_> = survey.heads.iter()
         .filter(|(id, _)| survey.everywhere(id, replicas.len())).collect();
     anyhow::ensure!(!gate || (survey.broken == 0 && !complete_heads.is_empty()
@@ -339,10 +349,11 @@ struct Report<'a> {
     files_with_gaps: Vec<FileGap<'a>>,
 }
 
-/// Check the requested published view. Neither file contents nor addresses are printed.
-pub(super) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, path: Option<&str>, check: Check) -> Result<()> {
+/// Inspect the published view and project its typed result without copying its identifiers.
+fn inspect<T>(rclone: &str, pool: &str, workspace: Option<&Path>, path: Option<&str>, check: Check,
+    diagnostics: Diagnostics, project: impl FnOnce(Report<'_>) -> Result<T>) -> Result<T> {
     let policy = policy(pool)?;
-    let Published { epoch, projection, excluded_partial_tail_events } = published(rclone, pool, &policy, workspace)?;
+    let Published { epoch, projection, excluded_partial_tail_events } = published(rclone, pool, &policy, workspace, diagnostics)?;
     let path = path.map(|p| p.trim_start_matches('/'));
     if let Some(p) = path {
         anyhow::ensure!(projection.files.contains_key(p), "requested path has no visible published file");
@@ -392,8 +403,44 @@ pub(super) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, path: Opti
                 unit_kind: if archive.coded { "coding-group" } else { "data-shard" }, gaps });
         }
     }
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    project(report)
+}
+
+/// Legacy report. Neither file contents nor addresses are printed.
+pub(super) fn run(rclone: &str, pool: &str, workspace: Option<&Path>, path: Option<&str>, check: Check) -> Result<()> {
+    inspect(rclone, pool, workspace, path, check, Diagnostics::Legacy, |report| {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        Ok(())
+    })
+}
+
+/// Count affected files by evidence, never archive IDs, epochs or revision IDs.
+fn summary(report: Report<'_>) -> Result<serde_json::Value> {
+    let count_readability = |status| report.files_with_gaps.iter().filter(|f| f.readability == status).count();
+    let count_outage = |status| report.files_with_gaps.iter().filter(|f| f.one_outage == status).count();
+    Ok(serde_json::json!({
+        "check": report.check,
+        "hash_requested": report.hash_requested,
+        "catalog_available": report.catalog_available,
+        "checked_files": report.checked_files,
+        "excluded_partial_tail_events": report.excluded_partial_tail_events,
+        "files_with_gaps": report.files_with_gaps.len(),
+        "gap_file_readability": {
+            "readable": count_readability(Readability::Readable),
+            "unconfirmed": count_readability(Readability::Unconfirmed),
+            "unrecoverable": count_readability(Readability::Unrecoverable),
+        },
+        "gap_file_one_outage": {
+            "survives_one": count_outage(Outage::SurvivesOne),
+            "unconfirmed": count_outage(Outage::Unconfirmed),
+            "fails_one": count_outage(Outage::FailsOne),
+            "not_applicable": count_outage(Outage::NotApplicable),
+        },
+    }))
+}
+
+pub(super) fn query(rclone: &str, pool: &str, workspace: Option<&Path>, path: Option<&str>, check: Check) -> Result<serde_json::Value> {
+    inspect(rclone, pool, workspace, path, check, Diagnostics::Private, summary)
 }
 
 #[cfg(test)]
@@ -426,5 +473,27 @@ mod tests {
         let row = gap(0, &slots, 1, &BTreeSet::from([0])).unwrap();
         assert!(row.readability == Readability::Unconfirmed);
         assert_eq!((row.unchecked, row.missing, row.corrupt), (1, 1, 0));
+    }
+
+    #[test]
+    fn assistant_counts_file_statuses_without_identifiers() {
+        let data = summary(Report {
+            epoch: Some("private-epoch".into()),
+            check: Check::Size,
+            hash_requested: false,
+            catalog_available: true,
+            checked_files: 2,
+            excluded_partial_tail_events: 3,
+            files_with_gaps: vec![FileGap {
+                path: "private-path", revision: "private-revision", archive: 7, packed: false,
+                unit_kind: "data-shard", readability: Readability::Unrecoverable,
+                one_outage: Outage::NotApplicable, gaps: Vec::new(),
+            }],
+        }).unwrap();
+        assert_eq!(data["checked_files"], 2);
+        assert_eq!(data["files_with_gaps"], 1);
+        assert_eq!(data["gap_file_readability"]["unrecoverable"], 1);
+        assert_eq!(data["gap_file_one_outage"]["not_applicable"], 1);
+        assert!(!data.to_string().contains("private-"));
     }
 }

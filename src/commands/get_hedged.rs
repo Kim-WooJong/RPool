@@ -4,6 +4,7 @@ use super::*;
 use crate::erasure::reconstruct_group;
 use crate::storage::error::{StorageError, StorageErrorKind};
 use crate::storage::reader::{check_read_context, is_restore_unavailable, ReadProgress};
+use crate::storage::writer::Scratch;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -99,7 +100,7 @@ struct Group {
     /// Data shard indexes that failed or were given up as slow.
     failed: BTreeSet<u32>,
     /// Staging directory for this group's shard files.
-    temp: tempfile::TempDir,
+    temp: Scratch,
     /// Group fully restored (directly or reconstructed).
     done: bool,
 }
@@ -193,7 +194,7 @@ pub(super) fn restore(
             if fatal.is_none() {
                 let step = (|| -> Result<()> {
                     check_read_context(reader.operation_context())?;
-                    // A finished group's TempDir outlives every losing worker.
+                    // A finished group's scratch outlives every losing worker.
                     groups.retain(|id, g| {
                         !g.done || active.values().any(|a| a.task.shard.group == *id)
                     });
@@ -243,7 +244,7 @@ pub(super) fn restore(
                                 protected_parity: BTreeSet::new(),
                                 parity: BTreeMap::new(),
                                 failed,
-                                temp: tempfile::tempdir()?,
+                                temp: Scratch::new(reader)?,
                                 done: false,
                             },
                         );

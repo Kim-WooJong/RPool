@@ -182,6 +182,18 @@ fn open_selection(path: &Path) -> Result<LocalRoot> {
     Ok(root)
 }
 
+/// Inspect only identities of the parents of a previously validated, single-link
+/// trust file. This catches alternate spellings without opening private key data.
+#[cfg(all(windows,feature="windows-strict-backup"))]
+pub(super) fn exclude_input(root: &LocalRoot, input: &Path) -> Result<()> {
+    let source = identity(root.directory())?;
+    ensure!(input.is_absolute(), "absolute trust input required");
+    for parent in input.ancestors().skip(1) {
+        ensure!(dir_id(parent)? != source, "backup source contains a protected input");
+    }
+    root.check_path()
+}
+
 /// [`source_root`] with an explicit reserved set (tests use none).
 fn source_root_with(path: &Path, reserved: &[Reserved]) -> Result<LocalRoot> {
     ensure!(

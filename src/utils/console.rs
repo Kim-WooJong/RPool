@@ -10,14 +10,31 @@
 )]
 use std::fmt::Arguments;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide to cover worker threads. Enabled only by the dedicated
+/// one-shot CLI entrypoint, never by embedded services or the GUI.
+static MACHINE: AtomicBool = AtomicBool::new(false);
+
+/// Reserve the output streams for the final structured receipt.
+pub(crate) fn reserve_for_machine() {
+    MACHINE.store(true, Ordering::Release);
+}
+
+/// True only in an opted-in machine process, including during shutdown.
+pub(crate) fn machine() -> bool {
+    MACHINE.load(Ordering::Acquire)
+}
 
 /// Writes `args` to stdout; a closed or broken stream is ignored.
 pub(crate) fn out(args: Arguments<'_>) {
+    if machine() { return; }
     let _ = std::io::stdout().lock().write_fmt(args);
 }
 
 /// Writes `args` and a newline to stdout under one lock; errors are ignored.
 pub(crate) fn out_line(args: Arguments<'_>) {
+    if machine() { return; }
     let mut out = std::io::stdout().lock();
     let _ = out.write_fmt(args).and_then(|()| out.write_all(b"\n"));
 }
@@ -25,11 +42,13 @@ pub(crate) fn out_line(args: Arguments<'_>) {
 /// Writes `args` to stderr; a closed or broken stream is ignored.
 #[allow(dead_code, reason = "backs eprint!, which no code uses today")]
 pub(crate) fn err(args: Arguments<'_>) {
+    if machine() { return; }
     let _ = std::io::stderr().lock().write_fmt(args);
 }
 
 /// Writes `args` and a newline to stderr under one lock; errors are ignored.
 pub(crate) fn err_line(args: Arguments<'_>) {
+    if machine() { return; }
     let mut err = std::io::stderr().lock();
     let _ = err.write_fmt(args).and_then(|()| err.write_all(b"\n"));
 }

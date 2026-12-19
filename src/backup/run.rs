@@ -18,6 +18,14 @@ const CURRENT: &str = "current.json";
 const STATE: &str = "state.json";
 const STATE_LIMIT: u64 = 2 * INDEX_LIMIT;
 
+mod inspect;
+
+/// A local snapshot, not live progress. Never initializes a profile, set,
+/// lock or generation, or reads through an active writer's lock.
+pub(super) fn inspect_current(pool: &str, job: &str) -> Result<Option<State>> {
+    inspect::read_in(&crate::config::app_config_dir()?, pool, job)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
@@ -96,6 +104,23 @@ enum Opening {
     Scheduled,
 }
 
+// Encode the exact resolved label, not a provider path or case-folded name.
+fn pool_dir(pool: &str) -> String {
+    format!("pool-{}", blake3::hash(pool.as_bytes()).to_hex())
+}
+
+fn current(set: &LocalRoot, job: &str) -> Result<Option<(String, LocalRoot, State)>> {
+    let Some(name) = read_json::<String>(set, CURRENT, 128)? else {
+        return Ok(None);
+    };
+    ensure!(generation_name(&name), "invalid backup run generation name");
+    let dir = child(set, &name)?.context("active backup run directory is missing")?;
+    let state: State =
+        read_json(&dir, STATE, STATE_LIMIT)?.context("active backup run state is missing")?;
+    state.validate(job)?;
+    Ok(Some((name, dir, state)))
+}
+
 impl Run {
     pub(super) fn open(root: &LocalRoot, pool: &str, job: &str, resume: bool) -> Result<Self> {
         let config = crate::config::app_config_dir()?;
@@ -136,26 +161,16 @@ impl Run {
         root.check_path()?;
         let source_identity = identity(root.directory())?;
         let config = open_config(config)?;
-        // Encode the exact resolved pool label, not a provider path or a
-        // platform-dependent/case-folding path component.
-        let pool_dir = format!("pool-{}", blake3::hash(pool.as_bytes()).to_hex());
+        let pool_dir = pool_dir(pool);
         let job_dir = format!("job-{job}");
         let journals = set_child(&config, JOURNALS, resume)?;
         let pool = set_child(&journals, &pool_dir, resume)?;
         let set = set_child(&pool, &job_dir, resume)?;
         let lock = lock_set(&set, resume)?;
-        let active = read_json::<String>(&set, CURRENT, 128)?;
-        let previous = active
-            .map(|name| -> Result<_> {
-                ensure!(generation_name(&name), "invalid backup run generation name");
-                let dir = child(&set, &name)?.context("active backup run directory is missing")?;
-                let state: State = read_json(&dir, STATE, STATE_LIMIT)?
-                    .context("active backup run state is missing")?;
-                state.validate(job)?;
-                disk::sync_dir(&dir)?;
-                Ok((name, dir, state))
-            })
-            .transpose()?;
+        let previous = current(&set, job)?;
+        if let Some((_, dir, _)) = &previous {
+            disk::sync_dir(dir)?;
+        }
         let scheduled = mode == Opening::Scheduled;
         let (generation, dir, phase) = if resume || (scheduled && previous.is_some()) {
             let (generation, dir, state) = previous.context("no backup run to resume")?;
@@ -171,8 +186,12 @@ impl Run {
                     .is_none_or(|(_, _, state)| state.completed),
                 "an unfinished backup run exists; use backup resume"
             );
-            if scheduled {
-                check_unpublished(&set)?;
+            match previous {
+                None => check_unpublished(&set)?,
+                Some((_, _, state)) if state.version == 2 => {
+                    state.validate_strict(job)?;
+                }
+                _ => (),
             }
             new_generation(&set)?
         };
@@ -308,11 +327,13 @@ fn check_unpublished(set: &LocalRoot) -> Result<()> {
 }
 
 fn generation_name(name: &str) -> bool {
-    name.strip_prefix("run-").is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    name.strip_prefix("run-").is_some_and(digest)
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn open_config(path: &Path) -> Result<LocalRoot> {
@@ -414,6 +435,38 @@ fn io_kind(error: &anyhow::Error) -> Option<io::ErrorKind> {
     error.downcast_ref::<io::Error>().map(io::Error::kind)
 }
 
+// Dispatch markers live alongside STATE and use the same pinned directory,
+// no-follow opens, owner/ACL, type, link-count and volume checks.
+pub(super) fn receipt_directory(path: &Path) -> Result<LocalRoot> {
+    let parent = LocalRoot::open(path.parent().context("missing backup receipt parent")?)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid backup receipt directory")?;
+    child(&parent, name)?.context("missing backup receipt directory")
+}
+
+pub(super) fn receipt_file(dir: &LocalRoot, name: &str) -> Result<Option<File>> {
+    ensure!(
+        name.strip_suffix(".json").is_some_and(digest),
+        "invalid backup receipt name"
+    );
+    dir.check_path()?;
+    let file = open_optional(dir, name, Access::Read)?;
+    dir.check_path()?;
+    Ok(file)
+}
+
+pub(super) fn receipt_temp(dir: &LocalRoot) -> Result<tempfile::NamedTempFile> {
+    dir.check_path()?;
+    let name = format!("tmp-{}", crate::mount::namespace::random_id()?);
+    let file = disk::open(dir, &name, Access::New)?;
+    let path = tempfile::TempPath::try_from_path(dir.path().join(name))?;
+    let temp = tempfile::NamedTempFile::from_parts(file, path);
+    disk::verify_private(temp.as_file(), Access::New)?;
+    Ok(temp)
+}
+
 fn lock_set(set: &LocalRoot, resume: bool) -> Result<File> {
     let lock = match open_optional(set, LOCK, Access::Lock)? {
         Some(file) => file,
@@ -423,6 +476,7 @@ fn lock_set(set: &LocalRoot, resume: bool) -> Result<File> {
             // A concurrent first initializer can create the lock and publish
             // in this interval; in that case reopen its existing lock.
             if open_optional(set, CURRENT, Access::Read)?.is_none() {
+                check_unpublished(set)?;
                 match disk::open(set, LOCK, Access::New) {
                     Ok(file) => {
                         disk::verify_private(&file, Access::New)?;
@@ -440,19 +494,23 @@ fn lock_set(set: &LocalRoot, resume: bool) -> Result<File> {
             }
         }
     };
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(TryLockError::WouldBlock) => bail!("backup set is already running"),
-        Err(TryLockError::Error(error)) => return Err(error).context("lock backup set"),
-    }
+    lock_result(lock.try_lock())?;
     check_lock(set, &lock)?;
     disk::sync_dir(set)?;
     Ok(lock)
 }
 
+fn lock_result(result: std::result::Result<(), TryLockError>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => bail!("backup set is already running"),
+        Err(TryLockError::Error(error)) => Err(error).context("lock backup set"),
+    }
+}
+
 fn check_lock(set: &LocalRoot, lock: &File) -> Result<()> {
     set.check_path()?;
-    let seen = open_optional(set, LOCK, Access::Lock)?.context("backup set lock disappeared")?;
+    let seen = open_optional(set, LOCK, Access::Read)?.context("backup set lock disappeared")?;
     ensure!(
         identity(lock)? == identity(&seen)?,
         "backup set lock was replaced"
@@ -649,8 +707,14 @@ mod disk {
     };
 
     pub(super) fn open(dir: &LocalRoot, name: &str, access: Access) -> io::Result<File> {
-        // No FILE_SHARE_DELETE: keep the lock name and every open directory pinned.
-        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // Peer lock handles (including read-only inspection) must coexist
+        // with a writer so LockFileEx, not sharing mode, decides contention.
+        // Never share deletion. Refuse concurrent writers on record reads.
+        let share_mode = match access {
+            Access::Read if name != LOCK => FILE_SHARE_READ,
+            Access::New if name != LOCK => 0,
+            _ => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        };
         let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
         let path = dir.path().join(name);
         let write = match access {
@@ -888,12 +952,83 @@ mod tests {
             version: 1,
             id: model::new_snapshot_id(JOB).unwrap(),
             source_identity: identity(root.directory()).unwrap(),
-            policy: "policy-digest".into(),
-            tree_hash: "tree-digest".into(),
+            policy: blake3::hash(b"policy").to_hex().to_string(),
+            tree_hash: blake3::hash(b"{}").to_hex().to_string(),
             entries: BTreeMap::new(),
             completed: false,
             reused_files: 0,
         }
+    }
+
+    #[test]
+    fn inspection_is_local_read_only_and_never_bypasses_a_writer() {
+        let (_temp, config, root) = fixture();
+        let inspect = || inspect::read_in(&config, "pool", JOB);
+        let missing = config.join("absent");
+        assert!(inspect::read_in(&missing, "pool", JOB).is_err());
+        assert!(!missing.exists());
+        assert!(inspect().unwrap().is_none());
+        assert!(!config.join(JOURNALS).exists());
+        let open = || Run::open_in(&root, &config, "pool", JOB, false);
+        let run = open().unwrap();
+        let set = run.set.path().to_owned();
+        let lock = set.join(LOCK);
+        assert!(inspect().unwrap_err().to_string().contains("already running"));
+        #[cfg(windows)]
+        assert!(fs::remove_file(&lock).is_err());
+        drop(run);
+        let before = fs::read_dir(&set).unwrap().count();
+        assert!(inspect().unwrap().is_none());
+        assert!(!set.join(CURRENT).exists());
+        assert_eq!(fs::read_dir(&set).unwrap().count(), before);
+        let run = open().unwrap();
+        let mut saved = state(&root);
+        saved.version = 2;
+        run.save(&saved).unwrap();
+        assert!(inspect().unwrap_err().to_string().contains("already running"));
+        assert!(inspect::read_in(&config, "pool", "other").unwrap().is_none());
+        assert!(!set.with_file_name("job-other").exists());
+        let state_path = run.path().join(STATE);
+        drop(run);
+        let pointer = fs::read(set.join(CURRENT)).unwrap();
+        let bytes = fs::read(&state_path).unwrap();
+        drop(root);
+        let seen = inspect().unwrap().unwrap();
+        assert_eq!(seen.id, saved.id);
+        assert!(!seen.completed);
+        assert_eq!(fs::read(&state_path).unwrap(), bytes);
+        assert_eq!(fs::read(set.join(CURRENT)).unwrap(), pointer);
+        fs::remove_file(&lock).unwrap();
+        assert!(inspect().is_err());
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn inspection_rejects_non_strict_or_inconsistent_plans_and_invalid_pointers() {
+        let (_temp, config, root) = fixture();
+        let inspect = || inspect::read_in(&config, "pool", JOB);
+        let open = || Run::open_in(&root, &config, "pool", JOB, false);
+        let run = open().unwrap();
+        let mut saved = state(&root);
+        saved.completed = true;
+        run.save(&saved).unwrap();
+        let path = run.path().join(STATE);
+        let pointer = run.set.path().join(CURRENT);
+        drop(run);
+        assert!(inspect().is_err());
+        saved.version = 2;
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(inspect().unwrap().unwrap().completed);
+        saved.entries.insert("changed".into(), Entry::Directory);
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(inspect().is_err());
+        assert!(open().is_err());
+        saved.entries.clear();
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        fs::write(&pointer, br#""../other""#).unwrap();
+        assert!(inspect().is_err());
+        assert!(open().is_err());
+        assert_eq!(fs::read(pointer).unwrap().as_slice(), br#""../other""#);
     }
 
     #[test]
@@ -984,6 +1119,13 @@ mod tests {
         let generation = run.generation.clone();
         let receipts = Receipts::open(run.path()).unwrap();
         assert!(receipts.claim("opaque-object", 4, "digest").unwrap());
+        #[cfg(windows)]
+        {
+            let id = blake3::hash(b"opaque-object").to_hex();
+            let marker = receipt_file(&run.dir, &format!("{id}.json")).unwrap().unwrap();
+            // Unlike legacy inherited markers, new ones require a protected DACL.
+            disk::verify_private(&marker, Access::New).unwrap();
+        }
         drop(run);
 
         let run = scheduled().unwrap();
@@ -1036,8 +1178,14 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         fs::remove_file(set.join(CURRENT)).unwrap();
         assert!(scheduled().is_err());
+        assert!(Run::open_in(&root, &config, "pool", JOB, false).is_err());
+        assert!(inspect::read_in(&config, "pool", JOB).is_err());
         assert_eq!(fs::read_dir(&set).unwrap().count(), count - 1);
         assert!(!set.join(CURRENT).exists());
+        fs::remove_file(set.join(LOCK)).unwrap();
+        assert!(Run::open_in(&root, &config, "pool", JOB, false).is_err());
+        assert!(!set.join(LOCK).exists());
+        assert_eq!(fs::read_dir(&set).unwrap().count(), count - 2);
     }
 
     #[test]

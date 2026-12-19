@@ -274,10 +274,11 @@ fn account_trends(rows: &[Observation], today: u64) -> Vec<AccountTrend> {
 }
 
 /// Analyze offline, or query, append and analyze under the appropriate file lock.
-pub(super) fn run(rclone: &str, pool: &str, history: &Path, observe: bool) -> Result<()> {
+fn inspect(pool: &str, history: &Path, observation_tool: Option<&str>) -> Result<Report> {
     crate::pool::validate_pool_name(pool)?;
     let scope = scope(pool);
-    let row = if observe {
+    let observe = observation_tool.is_some();
+    let row = if let Some(rclone) = observation_tool {
         let capacity = crate::pool::capacity::query(rclone, &super::policy(pool)?)
             .map_err(|_| anyhow!("pool quota observation failed; no history was appended"))?.capacity;
         Some(Observation { version: VERSION, scope: scope.clone(), unix: capacity.observed_unix,
@@ -297,13 +298,52 @@ pub(super) fn run(rclone: &str, pool: &str, history: &Path, observe: bool) -> Re
     let days = daily(&rows);
     let latest = days.values().next_back().map(|day| day.observation);
     let quota = latest.and_then(|row| row.quota.as_ref());
-    let report = Report { observation_appended: observe, accounts: account_trends(&rows, now / DAY), day_units: "UTC days since 1970-01-01",
+    Ok(Report { observation_appended: observe, accounts: account_trends(&rows, now / DAY), day_units: "UTC days since 1970-01-01",
         latest_observation_unix: latest.map(|row| row.unix),
         latest_total_bytes: quota.map(|q| q.total_bytes), latest_free_bytes: quota.map(|q| q.free_bytes),
         windows: [window(&days, now / DAY, 7), window(&days, now / DAY, 30)],
-        metric: "deduplicated physical account quota after metadata reserve (not namespace or placement fit)" };
+        metric: "deduplicated physical account quota after metadata reserve (not namespace or placement fit)" })
+}
+
+pub(super) fn run(rclone: &str, pool: &str, history: &Path, observe: bool) -> Result<()> {
+    let report = inspect(pool, history, observe.then_some(rclone))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// Pool-level totals and calendar windows only; never expose even hashed quota identities.
+fn summary(report: Report) -> serde_json::Value {
+    use serde_json::json;
+    let windows = report.windows.map(|w| json!({
+        "window_days": w.window_days,
+        "as_of_utc_day": w.as_of_utc_day,
+        "observed_days": w.observed_days,
+        "missing_days": w.missing_days,
+        "comparable_days": w.comparable_days,
+        "from_utc_day": w.from_utc_day,
+        "through_utc_day": w.through_utc_day,
+        "span_days": w.span_days,
+        // Signed decimal string (or null): the exact i128 delta can exceed i64.
+        "net_occupied_change_bytes": w.net_occupied_change_bytes.map(|n| n.to_string()),
+        "occupied_bytes_per_day": w.occupied_bytes_per_day,
+        "estimated_days_to_zero_free": w.estimated_days_to_zero_free,
+        "projection_status": w.projection_status,
+    }));
+    json!({
+        "observation_appended": report.observation_appended,
+        "quota_account_count": report.accounts.len(),
+        "day_units": report.day_units,
+        "latest_observation_unix": report.latest_observation_unix,
+        "latest_total_bytes": report.latest_total_bytes,
+        "latest_free_bytes": report.latest_free_bytes,
+        "windows": windows,
+        "metric": report.metric,
+    })
+}
+
+/// There is no observation switch or rclone invocation in the assistant route.
+pub(super) fn query(pool: &str, history: &Path) -> Result<serde_json::Value> {
+    inspect(pool, history, None).map(summary)
 }
 
 #[cfg(test)]
@@ -334,5 +374,28 @@ mod tests {
         let w = window(&days, 17, 7);
         assert_eq!((w.comparable_days, w.net_occupied_change_bytes), (2, Some(6)));
         assert_eq!(w.estimated_days_to_zero_free, None);
+    }
+
+    #[test]
+    fn assistant_keeps_exact_delta_and_omits_account_identity() {
+        let rows = [row(10, 0, u64::MAX, 0), row(17, 0, u64::MAX, u64::MAX)];
+        let days = daily(&rows);
+        let data = summary(Report {
+            observation_appended: false,
+            accounts: vec![AccountTrend {
+                quota_id: "private-quota-id".into(), total_bytes: 100, free_bytes: 65,
+                windows: [window(&days, 17, 7), window(&days, 17, 30)],
+            }],
+            day_units: "UTC days since 1970-01-01",
+            latest_observation_unix: Some(17 * DAY),
+            latest_total_bytes: Some(u64::MAX),
+            latest_free_bytes: Some(u64::MAX),
+            windows: [window(&days, 17, 7), window(&days, 17, 30)],
+            metric: "deduplicated physical account quota after metadata reserve (not namespace or placement fit)",
+        });
+        assert_eq!(data["windows"][0]["net_occupied_change_bytes"], "-18446744073709551615");
+        assert_eq!(data["quota_account_count"], 1);
+        assert!(data.get("accounts").is_none());
+        assert!(!data.to_string().contains("private-quota-id"));
     }
 }

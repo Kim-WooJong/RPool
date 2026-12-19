@@ -704,7 +704,14 @@ pub(crate) fn pool_stores_bounded(rclone: &str, pool: &str, timeout: Duration) -
         .get(pool)
         .cloned()
         .with_context(|| format!("pool {pool} is not configured"))?;
-    let cloud = roots(pool, &policy)?
+    let cloud = bounded_cloud(rclone, pool, &policy, timeout)?;
+    Ok((cloud, cache))
+}
+
+/// Use the exact policy already selected for a read-only protection view.
+/// Unlike a full journal reader, this needs no cache location or diagnostics.
+pub(super) fn bounded_cloud(rclone: &str, pool: &str, policy: &PoolDefinition, timeout: Duration) -> Result<Vec<Arc<dyn JournalStore>>> {
+    roots(pool, policy)?
         .into_iter()
         .map(|root| {
             Ok(
@@ -712,8 +719,7 @@ pub(crate) fn pool_stores_bounded(rclone: &str, pool: &str, timeout: Duration) -
                     as Arc<dyn JournalStore>,
             )
         })
-        .collect::<Result<_>>()?;
-    Ok((cloud, cache))
+        .collect()
 }
 
 /// Migration ids listed by any reachable store (no plan is read). Errors

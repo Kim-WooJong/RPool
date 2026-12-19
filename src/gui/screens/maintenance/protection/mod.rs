@@ -13,6 +13,7 @@
 //! The opt-in restic card is independent and never feeds that summary.
 
 mod assess;
+mod assistant;
 mod capacity_view;
 mod evidence_view;
 mod files_view;
@@ -58,6 +59,8 @@ pub(crate) struct Panel {
     observe_ack: Option<Key>,
     /// Independent local repository card; never contributes native evidence.
     restic: restic::Card,
+    /// Optional assistant queries never contribute to the evidence summary.
+    assistant: assistant::Card,
     scroll_schedule: bool,
 }
 
@@ -127,7 +130,7 @@ impl Panel {
         let receipts = self.receipts.poll();
         let attempt = self.attempt.poll();
         let restic = self.restic.poll();
-        scan | deep | trend | receipts | attempt | restic
+        scan | deep | trend | receipts | attempt | restic | self.assistant.poll()
     }
 
     /// Leaving the view drops only unconsumed confirmations. Running queries
@@ -135,6 +138,7 @@ impl Panel {
     pub(crate) fn leave(&mut self) {
         self.disarm_native();
         self.restic.leave();
+        self.assistant.leave();
     }
 
     /// Clears the pool-bound acknowledgements without affecting restic.
@@ -151,6 +155,7 @@ impl Panel {
             || self.receipts.running()
             || self.attempt.running()
             || self.restic.busy()
+            || self.assistant.busy()
     }
 
     /// Keeps the selected pool among the saved pools; a lone pool is preselected
@@ -177,6 +182,7 @@ impl Panel {
         self.target_card(ui, env);
         if target_at_start != self.inputs.pool {
             self.disarm_native();
+            self.assistant.leave();
             ui.ctx().request_repaint();
             return None;
         }
@@ -229,6 +235,8 @@ impl Panel {
             None => {}
         }
 
+        let blocked = self.busy() || env.task_running;
+        self.assistant.show(ui, &self.inputs, env, blocked);
         self.restic.show(ui);
         self.files_card(ui, env, &keys);
         self.capacity_card(ui, env, &keys);
@@ -271,7 +279,7 @@ impl Panel {
                 if !job.is_empty() && !request::valid_job(job) {
                     warn_text(ui, tr(request::MSG_BAD_JOB));
                 } else {
-                    theme::hint(ui, tr("Only used to find this pool's local check receipts. Nothing is created."));
+                    theme::hint(ui, tr("Used for local check receipts and optional backup queries. Nothing is created."));
                 }
             },
         );

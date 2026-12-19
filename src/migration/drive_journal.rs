@@ -135,6 +135,17 @@ pub(crate) fn known(rclone: &str, pool: &str) -> Result<Known> {
 /// Cloud-only and fail-closed scan for a folder checkpoint mutation.
 pub(crate) fn known_strict(rclone: &str, pool: &str) -> Result<Known> {
     let (cloud, _) = super::journal::pool_stores_bounded(rclone, pool, KNOWN_TIMEOUT)?;
+    known_from_cloud(pool, cloud)
+}
+
+/// Use the audited policy, without consulting a potentially stale local cache.
+pub(crate) fn known_strict_quiet(rclone: &str, pool: &str, policy: &PoolDefinition) -> Result<Known> {
+    let cloud = super::journal::bounded_cloud(rclone, pool, policy, KNOWN_TIMEOUT)?;
+    known_from_cloud(pool, cloud)
+}
+
+/// The complete-replica requirement is identical on both call paths.
+fn known_from_cloud(pool: &str, cloud: Vec<Arc<dyn JournalStore>>) -> Result<Known> {
     let ids = super::journal::list_ids_strict(&cloud)?;
     let mut known = Known {
         migration_ids: ids.clone(),

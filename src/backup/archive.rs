@@ -24,6 +24,10 @@ pub(super) struct Store<'a> {
     storage: StorageWriter,
     /// Digest of the loaded immutable strict routes and trust inputs.
     bindings: Option<String>,
+    /// Keep the inspected Windows source open through all remote work. The
+    /// private trust inputs may never be members of this source tree.
+    #[cfg(all(windows, feature = "windows-strict-backup"))]
+    source_pin: Option<super::LocalRoot>,
     quota_placement: Option<super::placement::StrictPlacement>,
 }
 
@@ -56,16 +60,42 @@ impl<'a> Store<'a> {
             context: RcloneContext::inherited(rclone),
             storage,
             bindings: None,
+            #[cfg(all(windows, feature = "windows-strict-backup"))]
+            source_pin: None,
             quota_placement: None,
         })
     }
 
-    /// Resolve explicit SFTP routes. Neither object reads nor writes fall back to rclone.
-    pub fn strict(rclone: &'a str, pool: &str, path: &Path) -> Result<Self> {
-        ensure!(super::STRICT_ROUTES, "strict SFTP routes are disabled in this build");
+    /// Resolve only the caller's requested transport. No silent downgrade. A
+    /// subsequent locked resume rechecks the journal after this local preflight.
+    pub fn for_backup(
+        rclone: &'a str,
+        pool: &str,
+        name: &str,
+        routes: Option<&Path>,
+        intent: super::Intent,
+        _source: Option<&Path>,
+    ) -> Result<Self> {
+        use super::Intent;
+        model::check_job(name)?;
+        let Some(path) = routes else {
+            ensure!(
+                intent != Intent::Resume,
+                "resume requires the original strict routes"
+            );
+            // Even a standard installation must not silently start a legacy
+            // upload over the same profile's unfinished strict generation.
+            if intent == Intent::Create {
+                ensure!(
+                    super::run::inspect_current(pool, name)?.is_none_or(|prior| prior.completed),
+                    "unfinished strict backup; reconcile the original run first"
+                );
+            }
+            return Self::new(rclone, pool);
+        };
         ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos")),
-            "fixed SFTP backup routes are supported only on Linux and macOS"
+            super::STRICT_ROUTES,
+            "strict SFTP routes are disabled in this build"
         );
         let mut store = Self::new(rclone, pool)?;
         ensure!(
@@ -76,18 +106,61 @@ impl<'a> Store<'a> {
             "strict SFTP backup requires round-robin or free-ratio-unbounded placement"
         );
         store.context.check_strict_sftp_environment()?;
+        #[cfg(all(windows, feature = "windows-strict-backup"))]
+        let (config, config_pin, config_path) = store
+            .context
+            .windows_backup_config(store.reader().operation_context())?;
+        #[cfg(not(all(windows, feature = "windows-strict-backup")))]
         let config = store
             .context
-            .config_dump(store.reader().operation_context())?;
+            .fresh_config_dump(store.reader().operation_context())?;
         if store.options.placement == Placement::FreeRatioUnbounded {
             store.quota_placement = Some(super::placement::StrictPlacement::new(
                 &config,
                 &store.options.remotes,
             )?);
         }
-        let (reader, binding) = super::sftp_routes::load(path, &store.options.remotes, &config)?;
+        let remotes = store.options.remotes.clone();
+        let reader = super::sftp_routes::load(path, &remotes, &config, |binding, _trust| {
+            #[cfg(all(windows, feature = "windows-strict-backup"))]
+            if intent != Intent::Read {
+                let source = _source.context("fixed backup requires an explicit source")?;
+                crate::mount::offline::inspection::plain(source)?;
+                let root = super::local::source_root(source)?;
+                for input in
+                    _trust
+                        .iter()
+                        .copied()
+                        .chain([path, config_path.as_path(), Path::new(rclone)])
+                {
+                    super::local::exclude_input(&root, input)?;
+                }
+                store.source_pin = Some(root);
+            }
+            #[cfg(all(windows, feature = "windows-strict-backup"))]
+            let binding = format!("win-v1:{binding}:{config_pin}");
+            store.bindings = Some(binding.to_owned());
+            if intent != Intent::Read {
+                let current = super::run::inspect_current(pool, name)?;
+                match intent {
+                    Intent::Resume => {
+                        let prior = current.context("no backup run to resume")?;
+                        ensure!(
+                            prior.version == store.journal_version()
+                                && prior.policy == store.policy(&prior.id)?,
+                            "strict backup policy or trust configuration changed; not resumed; no SSH connection made"
+                        );
+                    }
+                    Intent::Create => ensure!(
+                        current.is_none_or(|p| p.completed),
+                        "unfinished strict backup; reconcile the original run first"
+                    ),
+                    Intent::Read => unreachable!(),
+                }
+            }
+            Ok(())
+        })?;
         store.storage = StorageWriter::fixed_backup(reader)?;
-        store.bindings = Some(binding);
         Ok(store)
     }
 

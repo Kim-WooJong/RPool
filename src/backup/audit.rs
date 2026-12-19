@@ -165,6 +165,32 @@ pub(super) fn retention(
     days: u64,
     budget: Option<u64>,
 ) -> Result<()> {
+    let view = retention_view(store, job, keep, days, budget)?;
+    println!("preview_only=true visible_indexes={} logical_bytes={} newest_protected_bytes={} protected_over_budget={} review_count={} deleted=0 payloads_verified=false",
+        view.visible, view.bytes, view.protected, view.over_budget, view.flagged.len());
+    for id in view.flagged {
+        println!("review_snapshot={id}");
+    }
+    Ok(())
+}
+
+/// Shared, read-only policy result. It is never a deletion plan.
+pub(super) struct RetentionView {
+    pub visible: usize,
+    pub bytes: u64,
+    pub protected: u64,
+    pub over_budget: bool,
+    pub flagged: Vec<String>,
+}
+
+/// Both terminal and machine clients use this one catalog and ranking policy.
+pub(super) fn retention_view(
+    store: &Store<'_>,
+    job: &str,
+    keep: usize,
+    days: u64,
+    budget: Option<u64>,
+) -> Result<RetentionView> {
     let policy = Policy::new(keep, days, budget)?;
     let catalog = store.catalog(job, true)?;
     let scratch = local::scratch()?;
@@ -184,14 +210,16 @@ pub(super) fn retention(
             protected = total;
         }
         if policy.flag(rank, age, total) {
-            flagged.push(id);
+            flagged.push(id.clone());
         }
     }
-    println!("preview_only=true visible_indexes={} logical_bytes={total} newest_protected_bytes={protected} protected_over_budget={} review_count={} deleted=0 payloads_verified=false",catalog.indices.len(),budget.is_some_and(|b|protected>b),flagged.len());
-    for id in flagged {
-        println!("review_snapshot={id}");
-    }
-    Ok(())
+    Ok(RetentionView {
+        visible: catalog.indices.len(),
+        bytes: total,
+        protected,
+        over_budget: budget.is_some_and(|b| protected > b),
+        flagged,
+    })
 }
 
 #[cfg(test)]

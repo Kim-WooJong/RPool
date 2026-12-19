@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 /// Report the same default choice used by the CLI. Never infer permissions
 /// or a working filesystem from files on disk or a successful DLL load.
-fn snapshot() -> Value {
+pub(crate) fn snapshot() -> Value {
     let built = Frontend::native_built();
     let native = Frontend::native_here();
     let auto = Frontend::Auto.resolve_with(true, native);

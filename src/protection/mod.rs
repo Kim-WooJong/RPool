@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub(crate) mod assistant;
 mod files;
 /// Local-only checks using a user-selected external restic executable.
 pub(crate) mod restic;

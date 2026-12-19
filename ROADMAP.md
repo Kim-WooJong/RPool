@@ -3,6 +3,19 @@
 The working plan for rpool. Update it when scope changes. Release history is in
 [CHANGELOG.md](CHANGELOG.md); the current state is in `.project/STATE.md`.
 
+## Recommended delivery sequence
+
+The goal is an encrypted, recoverable drive across accounts, clouds, NAS and disks, without a central server. An assistant can help operate it without owning credentials or replacing the user's authority. The desktop and CLI must remain independently usable. Preserve original data and format compatibility, and distinguish local acceptance, remote publication, peer receipt and a verified restore.
+
+- **2.29.0 — shipped:** shared labels and external restic inspection.
+- **2.30.0:** structured assistant CLI with previews, operation status and scoped confirmation. The Windows fixed SFTP writer and explicit resume remain opt-in source features pending Windows and destination qualification.
+- **2.31.0:** persistent backup jobs, missed-run and failure alerts, clean-machine disaster recovery and independent restore drills.
+- **2.32.0:** advanced local document and project classification, duplicate review, guarded batch changes and undo.
+- **2.33.0:** multi-PC reconciliation, offline conflicts, streaming, small-file throughput, caching and rebalancing.
+- **3.0.0 candidate:** integrate scoped assistant tools, natural-language management, health reporting and anomaly response into the personal data platform.
+
+These are recommended milestones, not a calendar or automatic release commitment. Adjust version numbers for compatibility and demonstrated readiness. A safety fix need not wait for its feature milestone.
+
 ## Development principles
 
 1. One feature owns one source file wherever practical.

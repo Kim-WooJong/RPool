@@ -13,6 +13,7 @@ use crate::planning::{
 use crate::prelude::*;
 use anyhow::ensure;
 use crate::storage::scheduler;
+use crate::storage::writer::Scratch;
 use crate::storage::{source::UploadSource, upload_one_data_shard, writer::StorageWriter};
 use crate::utils::{
     append_suffix, ensure_positive, make_archive_id, now_unix, read_json, save_json_atomic,
@@ -401,7 +402,7 @@ fn put_source(
                 Ok(UploadResult::Stored(shard))
             }
             UploadJob::Encode(group) => {
-                let owner = Arc::new(tempfile::tempdir()?);
+                let owner = Arc::new(Scratch::new(storage.reader())?);
                 let items = generate_parity_group(
                     &snapshot_path,
                     &plan,
@@ -536,7 +537,7 @@ fn put_source(
     Ok(())
 }
 
-// TempDir ownership follows queued/in-flight parity jobs, including error paths.
+// Scratch ownership follows queued/in-flight parity jobs, including error paths.
 /// Unit of work for the upload scheduler.
 enum UploadJob {
     /// Upload one planned data shard from the source snapshot.
@@ -548,7 +549,7 @@ enum UploadJob {
         /// Generated parity shard (staged file, plan entry and hash).
         item: GeneratedParity,
         /// Keeps the group's staging directory alive until this upload finishes.
-        _owner: Arc<tempfile::TempDir>,
+        _owner: Arc<Scratch>,
     },
 }
 /// Outcome of an [`UploadJob`].
@@ -556,5 +557,5 @@ enum UploadResult {
     /// A shard was uploaded; it is recorded in the journal.
     Stored(Shard),
     /// A group was encoded: its staging directory and the parity shards to upload.
-    Encoded(Arc<tempfile::TempDir>, Vec<GeneratedParity>),
+    Encoded(Arc<Scratch>, Vec<GeneratedParity>),
 }

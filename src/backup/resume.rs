@@ -53,23 +53,7 @@ impl Cycle {
 
     fn needs_successor(self, job: &str, state: &State, now: u64) -> Result<bool> {
         let covered = self.covers(job, &state.id, now)?;
-        // Check the saved tree, not today's files. Even a completed journal
-        // must be coherent before we rely on it or supersede its pointer.
-        let tree: BTreeMap<_, _> = state
-            .entries
-            .iter()
-            .map(|(path, entry)| {
-                let file = match entry {
-                    Entry::Directory => None,
-                    Entry::File(blob) => Some((blob.size, &blob.hash)),
-                };
-                (path, file)
-            })
-            .collect();
-        ensure!(
-            blake3::hash(&serde_json::to_vec(&tree)?).to_hex().as_str() == state.tree_hash,
-            "backup run entries differ from the saved source fingerprint"
-        );
+        check_saved_tree(state)?;
         if state.completed {
             index_payload(job, state)?;
         }
@@ -77,11 +61,40 @@ impl Cycle {
     }
 }
 
+/// Check the saved entries against the journal's full source fingerprint.
+fn check_saved_tree(state: &State) -> Result<()> {
+    let tree: BTreeMap<_, _> = state
+        .entries
+        .iter()
+        .map(|(path, entry)| {
+            let file = match entry {
+                Entry::Directory => None,
+                Entry::File(blob) => Some((blob.size, &blob.hash)),
+            };
+            (path, file)
+        })
+        .collect();
+    ensure!(
+        blake3::hash(&serde_json::to_vec(&tree)?).to_hex().as_str() == state.tree_hash,
+        "backup run entries differ from the saved source fingerprint"
+    );
+    Ok(())
+}
+
+/// Even a completed journal must match the exact reviewed snapshot and tree.
+fn validate_pinned(job: &str, state: &State, expected: &str) -> Result<()> {
+    ensure!(state.id == expected, "different active snapshot");
+    ensure!(state.version == 2, "strict journal required");
+    check_saved_tree(state)?;
+    index_payload(job, state)?;
+    Ok(())
+}
+
 /// Source tree inventory before assigning or using any cloud object names.
-type Tree = BTreeMap<String, Option<(u64, String)>>;
+pub(super) type Tree = BTreeMap<String, Option<(u64, String)>>;
 
 /// Full source fingerprint, not a metadata-only change detector.
-fn inventory(root: &LocalRoot) -> Result<Tree> {
+pub(super) fn inventory(root: &LocalRoot) -> Result<Tree> {
     let mut tree = Tree::new();
     let mut folded = BTreeSet::new();
     let mut estimate = 0u64;
@@ -103,7 +116,7 @@ fn inventory(root: &LocalRoot) -> Result<Tree> {
 }
 
 /// Derives a run-private blob name from the random snapshot identity and exact content.
-fn run_blob_id(run_id: &str, size: u64, hash: &str) -> String {
+pub(super) fn run_blob_id(run_id: &str, size: u64, hash: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"rpool-backup-run-blob-v1\0");
     h.update(run_id.as_bytes());
@@ -130,21 +143,16 @@ fn retained(store: &Store<'_>, catalog: &Catalog, id: &str, size: u64, hash: &st
 }
 
 /// Assign the complete index tree before writing blobs, and freeze it for a retry.
-fn plan(
+pub(super) fn plan(
     store: &Store<'_>,
     job: &str,
     root: &LocalRoot,
     tree: &Tree,
-    tree_hash: String,
-    cycle: Option<Cycle>,
-) -> Result<State> {
-    let id = model::new_snapshot_id(job)?;
-    if let Some(cycle) = cycle {
-        ensure!(
-            cycle.covers(job, &id, now_ms()?)?,
-            "new snapshot predates --since-unix; check the local clock"
-        );
-    }
+    id: String,
+) -> Result<(State, Option<String>)> {
+    let tree_hash = blake3::hash(&serde_json::to_vec(tree)?)
+        .to_hex()
+        .to_string();
     let catalog = store.catalog(job, true)?;
     let scratch = local::scratch()?;
     let previous = catalog
@@ -152,6 +160,7 @@ fn plan(
         .last_key_value()
         .map(|(id, copies)| load_index(store, &scratch, job, id, copies))
         .transpose()?;
+    let previous_id = previous.as_ref().map(|snapshot| snapshot.id.clone());
     let known: BTreeMap<(u64, String), String> = previous
         .into_iter()
         .flat_map(|s| s.entries.into_values())
@@ -200,7 +209,7 @@ fn plan(
         };
         entries.insert(name.clone(), entry);
     }
-    Ok(State {
+    let state = State {
         version: store.journal_version(),
         policy: store.policy(&id)?,
         id,
@@ -209,7 +218,8 @@ fn plan(
         entries,
         completed: false,
         reused_files,
-    })
+    };
+    Ok((state, previous_id))
 }
 
 /// Compare a previously sealed spool or stage just the current file safely.
@@ -275,6 +285,26 @@ pub(super) fn scheduled(
     execute_locked(store, job, &root, run, Some(cycle))
 }
 
+/// Check the exact active ID under the same set lock that protects dispatch.
+/// Run::load also enforces the pinned phase header on the second read.
+pub(super) fn resume_pinned(
+    store: Store<'_>,
+    job: &str,
+    root: &LocalRoot,
+    run: Run,
+    expected: &str,
+    active: &mut Option<String>,
+) -> Result<bool> {
+    let state = run.load()?.context("missing active backup run")?;
+    *active = Some(state.id.clone());
+    ensure!(store.journal_version() == 2, "strict routes required");
+    validate_pinned(job, &state, expected)?;
+    let completed = state.completed;
+    drop(state);
+    execute_locked(store, job, root, run, None)?;
+    Ok(completed)
+}
+
 fn execute_locked(
     store: Store<'_>,
     job: &str,
@@ -306,100 +336,81 @@ fn execute_locked(
     }
     let resume = previous.is_some();
     let tree = inventory(root)?;
-    let tree_hash = blake3::hash(&serde_json::to_vec(&tree)?)
-        .to_hex()
-        .to_string();
     let mut state = match previous {
         Some(state) => {
             ensure!(
-                state.tree_hash == tree_hash,
+                state.tree_hash == blake3::hash(&serde_json::to_vec(&tree)?).to_hex().as_str(),
                 "backup source changed; original run preserved"
             );
             state
         }
-        None => plan(&store, job, root, &tree, tree_hash, cycle)?,
+        None => {
+            let id = model::new_snapshot_id(job)?;
+            if let Some(cycle) = cycle {
+                ensure!(
+                    cycle.covers(job, &id, now_ms()?)?,
+                    "new snapshot predates --since-unix; check the local clock"
+                );
+            }
+            plan(&store, job, root, &tree, id)?.0
+        }
     };
-    let payload = index_payload(job, &state)?;
-    run.save(&state)?;
+    let processed = publish_run(store, job, root, run, &tree, &mut state, |_, _| Ok(()))?;
+    if resume {
+        println!(
+            "snapshot={} reconciled_archives={} reused_files={}",
+            state.id, processed, state.reused_files
+        );
+    } else {
+        println!(
+            "snapshot={} uploaded_files={} reused_files={}",
+            state.id, processed, state.reused_files
+        );
+    }
+    Ok(())
+}
+
+/// Journaled upload. A confirmed create can additionally reject plan drift
+/// before the final source and policy checks, without affecting ordinary resume.
+pub(super) fn publish_run(
+    store: Store<'_>,
+    job: &str,
+    root: &LocalRoot,
+    run: Run,
+    tree: &Tree,
+    state: &mut State,
+    before_index: impl FnOnce(&Store<'_>, &State) -> Result<()>,
+) -> Result<usize> {
+    let payload = index_payload(job, state)?;
+    run.save(state)?;
     let store = store.with_reservations(Receipts::open(run.path())?);
-    let mut accepted = BTreeSet::new();
     let mut processed = 0usize;
-    let mut relocated_catalog = None;
     let action = (|| -> Result<()> {
         crate::mount::crash::point("backup.before_upload")?;
-        local::walk(root, |name, file| {
-            let entry = state
-                .entries
-                .get(name)
-                .context("backup source tree changed")?;
-            let (blob, file) = match (entry, file) {
-                (Entry::File(blob), Some(file)) => (blob, file),
-                (Entry::Directory, None) => return Ok(()),
-                _ => anyhow::bail!("backup source entry type changed"),
-            };
-            let Some(id) = &blob.archive else {
-                ensure!(
-                    local::digest(file)?.0 == 0,
-                    "empty backup source file changed"
-                );
-                return Ok(());
-            };
-            if !accepted.insert(id.clone()) {
+        upload_files(&store, job, root, state, |id, blob, file| {
+            let input = run.path().join(id);
+            let saved = crate::utils::append_suffix(&input, ".rpool.json");
+            if saved.is_file() {
                 let seen = local::digest(file)?;
                 ensure!(
                     seen.0 == blob.size && seen.1 == blob.hash,
                     "backup source file changed"
                 );
-                return Ok(());
-            }
-            if id == &run_blob_id(&state.id, blob.size, &blob.hash) {
-                let input = run.path().join(id);
-                let saved = crate::utils::append_suffix(&input, ".rpool.json");
-                if saved.is_file() {
-                    let seen = local::digest(file)?;
-                    ensure!(
-                        seen.0 == blob.size && seen.1 == blob.hash,
-                        "backup source file changed"
-                    );
-                } else {
-                    stage(file, &input, blob.size, &blob.hash)?;
-                }
-                store.put_resumable(&input, id, blob.size, &blob.hash)?;
-                if input.is_file() {
-                    fs::remove_file(input)?;
-                }
-                processed += 1;
-                crate::mount::crash::point("backup.after_blob")?;
             } else {
-                let seen = local::digest(file)?;
-                ensure!(
-                    seen.0 == blob.size && seen.1 == blob.hash,
-                    "backup source file changed"
-                );
-                if !retained(&store, &Catalog::default(), id, blob.size, &blob.hash)? {
-                    if relocated_catalog.is_none() {
-                        relocated_catalog = Some(store.catalog(job, true)?);
-                    }
-                    ensure!(
-                        retained(
-                            &store,
-                            relocated_catalog.as_ref().unwrap(),
-                            id,
-                            blob.size,
-                            &blob.hash
-                        )?,
-                        "retained backup archive cannot be verified; no index published"
-                    );
-                }
+                stage(file, &input, blob.size, &blob.hash)?;
             }
+            store.put_resumable(&input, id, blob.size, &blob.hash)?;
+            if input.is_file() {
+                fs::remove_file(input)?;
+            }
+            processed += 1;
+            crate::mount::crash::point("backup.after_blob")?;
             Ok(())
         })?;
-        // A file may disappear during the second walk and return unchanged
-        // before the final inventory. Never point an index at an unprocessed blob.
-        require_payload_coverage(&state, &accepted)?;
+        before_index(&store, state)?;
         let after = inventory(root)?;
         ensure!(
-            after == tree,
+            &after == tree,
             "backup source changed during upload; no index published"
         );
         ensure!(
@@ -424,7 +435,7 @@ fn execute_locked(
         store.put_resumable(&input, &state.id, payload.len() as u64, &hash)?;
         crate::mount::crash::point("backup.after_index")?;
         state.completed = true;
-        run.save(&state)?;
+        run.save(state)?;
         if input.is_file() {
             fs::remove_file(input)?;
         }
@@ -436,18 +447,74 @@ fn execute_locked(
             state.id
         )
     })?;
-    if resume {
-        println!(
-            "snapshot={} reconciled_archives={} reused_files={}",
-            state.id, processed, state.reused_files
-        );
-    } else {
-        println!(
-            "snapshot={} uploaded_files={} reused_files={}",
-            state.id, processed, state.reused_files
-        );
-    }
-    Ok(())
+    Ok(processed)
+}
+
+/// Consume only files from the frozen plan. Recheck reused archives and
+/// require coverage before returning control to either index publisher.
+pub(super) fn upload_files(
+    store: &Store<'_>,
+    job: &str,
+    root: &LocalRoot,
+    state: &State,
+    mut send: impl FnMut(&str, &Blob, fs::File) -> Result<()>,
+) -> Result<()> {
+    let mut accepted = BTreeSet::new();
+    let mut relocated_catalog = None;
+    local::walk(root, |name, file| {
+        let entry = state
+            .entries
+            .get(name)
+            .context("backup source tree changed")?;
+        let (blob, file) = match (entry, file) {
+            (Entry::File(blob), Some(file)) => (blob, file),
+            (Entry::Directory, None) => return Ok(()),
+            _ => anyhow::bail!("backup source entry type changed"),
+        };
+        let Some(id) = &blob.archive else {
+            ensure!(
+                local::digest(file)?.0 == 0,
+                "empty backup source file changed"
+            );
+            return Ok(());
+        };
+        if !accepted.insert(id.clone()) {
+            let seen = local::digest(file)?;
+            ensure!(
+                seen.0 == blob.size && seen.1 == blob.hash,
+                "backup source file changed"
+            );
+            return Ok(());
+        }
+        if id == &run_blob_id(&state.id, blob.size, &blob.hash) {
+            send(id, blob, file)?;
+        } else {
+            let seen = local::digest(file)?;
+            ensure!(
+                seen.0 == blob.size && seen.1 == blob.hash,
+                "backup source file changed"
+            );
+            if !retained(store, &Catalog::default(), id, blob.size, &blob.hash)? {
+                if relocated_catalog.is_none() {
+                    relocated_catalog = Some(store.catalog(job, true)?);
+                }
+                ensure!(
+                    retained(
+                        store,
+                        relocated_catalog.as_ref().unwrap(),
+                        id,
+                        blob.size,
+                        &blob.hash
+                    )?,
+                    "retained backup archive cannot be verified; no index published"
+                );
+            }
+        }
+        Ok(())
+    })?;
+    // A file may disappear during the second walk and return unchanged
+    // before the final inventory. Never point an index at an unprocessed blob.
+    require_payload_coverage(state, &accepted)
 }
 
 /// The policy is keyed by the *old* ID, including for a completed run that
@@ -490,7 +557,7 @@ fn require_payload_coverage(state: &State, accepted: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
-fn index_payload(job: &str, state: &State) -> Result<Vec<u8>> {
+pub(super) fn index_payload(job: &str, state: &State) -> Result<Vec<u8>> {
     let snapshot = Snapshot {
         version: 1,
         job: job.to_owned(),
@@ -508,3 +575,29 @@ fn index_payload(job: &str, state: &State) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod cycle_tests;
+
+#[cfg(test)]
+#[test]
+fn pinned_resume_rejects_a_different_current_id_or_damaged_journal_even_if_completed() {
+    let id = format!("bki-v1-job-0000000000000001-{}", "a".repeat(32));
+    let stale = format!("bki-v1-job-0000000000000001-{}", "b".repeat(32));
+    for completed in [false, true] {
+        let mut state = State {
+            version: 2,
+            id: id.clone(),
+            source_identity: (1, 2),
+            policy: "a".repeat(64),
+            tree_hash: blake3::hash(b"{}").to_hex().to_string(),
+            entries: BTreeMap::new(),
+            completed,
+            reused_files: 0,
+        };
+        validate_pinned("job", &state, &id).unwrap();
+        assert!(validate_pinned("job", &state, &stale).is_err());
+        state.version = 1;
+        assert!(validate_pinned("job", &state, &id).is_err());
+        state.version = 2;
+        state.entries.insert("unexpected".into(), Entry::Directory);
+        assert!(validate_pinned("job", &state, &id).is_err());
+    }
+}

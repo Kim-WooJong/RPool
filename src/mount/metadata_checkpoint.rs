@@ -117,6 +117,26 @@ pub(crate) fn survey(
     cache: &mut Cache,
     sink: &mut dyn FnMut(&str, &str, &str) -> Result<()>,
 ) -> Result<Survey> {
+    inspect(family, replicas, cache, sink, true)
+}
+
+/// Preserve every integrity check and issue counter, without raw provider text.
+pub(crate) fn survey_quiet(
+    family: &Family,
+    replicas: &[Replica<'_>],
+    cache: &mut Cache,
+    sink: &mut dyn FnMut(&str, &str, &str) -> Result<()>,
+) -> Result<Survey> {
+    inspect(family, replicas, cache, sink, false)
+}
+
+fn inspect(
+    family: &Family,
+    replicas: &[Replica<'_>],
+    cache: &mut Cache,
+    sink: &mut dyn FnMut(&str, &str, &str) -> Result<()>,
+    diagnostics: bool,
+) -> Result<Survey> {
     let heads: Vec<_> = replicas.iter().map(|r| r.heads).collect();
     let chunks: Vec<_> = replicas.iter().map(|r| r.chunks).collect();
     let mut result = Survey {
@@ -136,11 +156,9 @@ pub(crate) fn survey(
         let Some(head) = head.filter(|_| read.is_ok()) else {
             let error = read.unwrap_err();
             result.issues.insert(Issue::from_error(&error));
-            eprintln!(
-                "Checkpoint head {} ignored: {:#}",
-                &id[..12],
-                error
-            );
+            if diagnostics {
+                eprintln!("Checkpoint head {} ignored: {:#}", &id[..12], error);
+            }
             result.broken += 1;
             continue;
         };
@@ -167,11 +185,9 @@ pub(crate) fn survey(
                 (read_result, _) => {
                     let error = read_result.err().unwrap_or_else(|| anyhow!("no records"));
                     result.issues.insert(Issue::from_error(&error));
-                    eprintln!(
-                        "Checkpoint chunk {} unusable: {:#}",
-                        &chunk_id[..12],
-                        error
-                    );
+                    if diagnostics {
+                        eprintln!("Checkpoint chunk {} unusable: {:#}", &chunk_id[..12], error);
+                    }
                     usable = false;
                     break;
                 }

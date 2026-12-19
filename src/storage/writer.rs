@@ -10,6 +10,9 @@ use super::reader::{is_recoverable_loss, StorageReader};
 use super::traits::WriteOptions;
 use crate::prelude::*;
 
+mod scratch;
+pub(crate) use scratch::Scratch;
+
 #[derive(Debug)]
 /// Error context marking that a write was acknowledged but its readback failed;
 /// [`upload_retry`] never retries it.
@@ -367,9 +370,9 @@ impl StorageWriter {
         retries: u32,
         record: Option<&[u8]>,
     ) -> Result<()> {
-        let spool = tempfile::tempdir()?;
+        let spool = Scratch::new(self.reader())?;
         let staged = spool.path().join("logical-bytes");
-        let mut output = File::create(&staged)?;
+        let mut output = File::create_new(&staged)?;
         let count = std::io::copy(&mut input, &mut output)?;
         drop(input);
         output.flush()?;
@@ -536,9 +539,9 @@ impl StorageWriter {
     }
     /// Uploads an in-memory metadata object (manifest replica) via [`Self::write_file`].
     pub(crate) fn write_bytes(&self, destination: &str, bytes: &[u8], retries: u32) -> Result<()> {
-        let spool = tempfile::tempdir()?;
+        let spool = Scratch::new(self.reader())?;
         let path = spool.path().join("metadata");
-        fs::write(&path, bytes)?;
+        File::create_new(&path)?.write_all(bytes)?;
         self.write_file(
             &path,
             0,
@@ -558,7 +561,7 @@ impl StorageWriter {
         retries: u32,
     ) -> Result<()> {
         self.ensure_destination(destination)?;
-        let spool = tempfile::tempdir()?;
+        let spool = Scratch::new(self.reader())?;
         let path = spool.path().join("migration");
         self.reader.download(source, &path, retries, false)?;
         let mut target = source.clone();

@@ -128,17 +128,23 @@ impl RcloneContext {
                 return Ok(dump.clone());
             }
         }
-        let bytes = self.capture(ctx, &["config", "dump"])?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid rclone config JSON"))?;
-        if !value.is_object() {
-            return Err(invalid("rclone config must be an object"));
-        }
+        let value = self.fresh_config_dump(ctx)?;
         if let Ok(mut cache) = cache.lock() {
             cache.insert(key, (file, stamp, stamp.map(|_| value.clone())));
         }
         Ok(value)
     }
+    /// A trust decision must not rely on a cache indexed by size and mtime.
+    pub(crate) fn fresh_config_dump(&self, ctx: &OperationContext) -> Result<Value, StorageError> {
+        let bytes = zeroize::Zeroizing::new(self.capture(ctx, &["config", "dump"])?);
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("invalid rclone config JSON"))?;
+        if !value.is_object() {
+            return Err(invalid("rclone config must be an object"));
+        }
+        Ok(value)
+    }
+
     /// Write gate for the rclone route: `destination` must name a configured
     /// `crypt` remote with data encryption enabled, and no policy-changing env
     /// override may be present. Called by `storage::writer` before writes.
@@ -182,6 +188,27 @@ impl RcloneContext {
             _ => Err(invalid("invalid crypt encryption setting")),
         }
     }
+    /// Do not resolve a Windows config from cwd or user defaults. A user-
+    /// supplied password command, profile overrides or alternate config would
+    /// make the policy observed by the application ambiguous.
+    #[cfg(all(windows, feature="windows-strict-backup"))]
+    pub(crate) fn windows_backup_config(&self, ctx:&OperationContext) -> anyhow::Result<(Value,blake3::Hash,PathBuf)> {
+        let mut config = None;
+        for (name, value) in &self.environment {
+            let key = name.to_string_lossy().to_ascii_uppercase();
+            match key.as_str() {
+                "RCLONE_CONFIG" => anyhow::ensure!(config.replace(PathBuf::from(value)).is_none(), "ambiguous RCLONE_CONFIG"),
+                "RCLONE_CONFIG_PASS" => (),
+                _ if key.starts_with("RCLONE_") => anyhow::bail!("unexpected rclone override in fixed backup"),
+                _ => (),
+            }
+        }
+        anyhow::ensure!(matches!(self.config, ConfigSelection::Inherited), "ambiguous configuration source");
+        let path = config.ok_or_else(|| anyhow::anyhow!("explicit protected RCLONE_CONFIG required"))?;
+        let (snapshot, pin) = crate::storage::sftp_ssh::with_windows_config(&self.executable, &path, || Ok(self.fresh_config_dump(ctx)?))?;
+        Ok((snapshot,pin,path))
+    }
+
     /// The strict SFTP route must also agree with the legacy crypt reader.
     /// rclone-specific overrides may redirect that reader despite a matching dump.
     pub(crate) fn check_strict_sftp_environment(&self) -> Result<(), StorageError> {

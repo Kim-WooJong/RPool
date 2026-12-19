@@ -30,6 +30,21 @@ enum Action {
         #[arg(long)]
         details: bool,
     },
+    /// Reserve this review once. Pipe directly into `assistant organize apply --approval-stdin`.
+    Approve {
+        /// Repeat the exact review scope.
+        #[command(flatten)]
+        query: Query,
+        /// The original plan ID from plan --details. Approval does not extend its lifetime.
+        #[arg(long)]
+        confirm: String,
+        /// Exact one-based numbers to delegate, comma-separated. No implicit all.
+        #[arg(long, value_delimiter = ',', required = true)]
+        select: Vec<usize>,
+        /// Authorize sharing the selected labels with the pool when redeemed.
+        #[arg(long, required = true)]
+        confirm_share: bool,
+    },
     /// Apply only the reviewed numbers once. Shared labels keep original paths.
     Apply {
         /// Repeat the exact review scope.
@@ -55,6 +70,31 @@ pub(crate) fn run(rclone: &str, args: Options) -> Result<()> {
                 report["rows"] = serde_json::to_value(&p.rows)?;
             }
             println!("{report}");
+        }
+        Action::Approve {
+            query,
+            confirm,
+            select,
+            confirm_share,
+        } => {
+            use std::io::{IsTerminal, Write};
+            if !confirm_share || std::io::stdout().is_terminal() {
+                return Err(super::Problem::Selection.into());
+            }
+            crate::utils::console::reserve_for_machine();
+            let approval = zeroize::Zeroizing::new(super::approval::approve(
+                rclone, &query, &confirm, &select,
+            )?);
+            // `approval` is a fixed ASCII prefix and lowercase hex. No arbitrary
+            // names, labels or error text may be interleaved with the private handoff.
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "{{\"schema\":\"rpool.organize.approval.v1\",\"approval\":\"{}\",\"selected\":{}}}",
+                approval.as_str(),
+                select.len()
+            )?;
+            out.flush()?;
         }
         Action::Apply {
             query,

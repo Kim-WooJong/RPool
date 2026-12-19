@@ -11,6 +11,8 @@ Available since **2.29.0**. Choose one folder in **Files → Explorer → Organi
 
 ## CLI
 
+The [assistant handoff](ASSISTANT_CLI.md#shared-folder-labels) supports aggregate-only planning and a separate one-use selection. The original `plan --details` and `apply --select` below remain available to local operators. Do not send private plans or delegation references to a chat.
+
 ```sh
 rpool organize plan --pool POOL --folder Inbox
 rpool organize plan --pool POOL --folder Inbox --recursive --by project --details

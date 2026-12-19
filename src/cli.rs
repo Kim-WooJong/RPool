@@ -58,7 +58,8 @@ use std::path::PathBuf;
 #[command(
     name = "rpool",
     version,
-    about = "Parallel sharded storage with optional Reed-Solomon erasure coding over rclone remotes"
+    about = "Parallel sharded storage with optional Reed-Solomon erasure coding over rclone remotes",
+    after_help = "For the opt-in JSON interface: rpool assistant capabilities or rpool assistant --help"
 )]
 /// Top-level `rpool` command line. Without a subcommand the GUI starts.
 pub(crate) struct Cli {

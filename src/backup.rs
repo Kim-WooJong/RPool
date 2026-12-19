@@ -1,5 +1,7 @@
 //! Manual file-level incremental backup of local folders into a named RPool pool.
 mod archive;
+/// Typed, opt-in machine interface. Does not parse terminal output.
+pub(crate) mod assistant;
 mod audit;
 mod check;
 #[cfg(test)]
@@ -33,8 +35,22 @@ use std::{
 /// No runtime switch can activate unqualified routes in a release binary.
 pub(crate) const STRICT_ROUTES: bool = cfg!(all(
     feature = "strict-sftp-candidate",
-    any(target_os = "macos", target_os = "linux")
+    any(target_os = "macos", target_os = "linux", all(windows, feature = "windows-strict-backup"))
 ));
+
+/// Windows trials are manual only, including when both candidate features are selected.
+pub(crate) const STRICT_SCHEDULES: bool = STRICT_ROUTES && !cfg!(windows);
+
+/// Used to compare local journal and effective trust before any strict SSH I/O.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Intent {
+    /// No snapshot dispatch.
+    Read,
+    /// A new snapshot, never a substitute for resume.
+    Create,
+    /// Reconcile an already recorded strict snapshot only.
+    Resume,
+}
 
 /// Command line entry independent from drive versions and workspace backups.
 #[derive(Args, Debug)]
@@ -68,7 +84,7 @@ enum BackupCommand {
         source: PathBuf,
     },
     /// For a scheduler: reconcile unfinished work or ensure a snapshot since a UTC boundary.
-    #[command(hide = !STRICT_ROUTES)]
+    #[command(hide = !STRICT_SCHEDULES)]
     RunDue {
         /// Same dedicated source and strict route set for each invocation.
         source: PathBuf,
@@ -168,6 +184,7 @@ pub(crate) fn run(rclone: &str, args: BackupArgs) -> Result<()> {
             args.sftp_routes.is_some(),
             "run-due requires --sftp-routes; no legacy fallback"
         );
+        ensure!(STRICT_SCHEDULES, "scheduled backup writes unavailable; no legacy fallback");
     }
     if matches!(args.command, BackupCommand::Resume { .. }) {
         ensure!(
@@ -175,10 +192,16 @@ pub(crate) fn run(rclone: &str, args: BackupArgs) -> Result<()> {
             "backup resume requires --sftp-routes; legacy create is not resumable"
         );
     }
-    let store = match args.sftp_routes.as_deref() {
-        Some(path) => Store::strict(rclone, &args.pool, path)?,
-        None => Store::new(rclone, &args.pool)?,
+    let intent = match &args.command {
+        BackupCommand::Create { .. } => Intent::Create,
+        BackupCommand::Resume { .. } => Intent::Resume,
+        _ => Intent::Read,
     };
+    let source = match &args.command {
+        BackupCommand::Create {source} | BackupCommand::Resume {source} | BackupCommand::RunDue {source,..} => Some(source.as_path()),
+        _ => None,
+    };
+    let store = Store::for_backup(rclone, &args.pool, &args.name, args.sftp_routes.as_deref(), intent, source)?;
     match args.command {
         BackupCommand::RunDue { source, since_unix } => {
             resume::scheduled(store, &args.pool, &args.name, &source, since_unix)

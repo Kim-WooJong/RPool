@@ -22,13 +22,14 @@ rpool backup --pool MyPool --name pc-documents restore SNAPSHOT_ID --to /path/to
 The `strict-sftp-candidate` build feature is off by default. The following
 protocol notes are for isolated qualification, not released functionality.
 
-The strict writer currently requires macOS or Linux with a pinned OpenSSH
-client, round-robin or free-ratio-unbounded placement, and a complete one-to-one mapping of the pool's
+The shared feature enables the candidate on macOS or Linux only. The [separate Windows manual candidate](WINDOWS_STRICT_BACKUP.md) additionally requires `windows-strict-backup`. The [assistant interface](ASSISTANT_CLI.md) provides structured results and preview in standard builds. Only the separately enabled fixed transport supports pinned resume.
+
+The strict writer requires a pinned OpenSSH client, round-robin or free-ratio-unbounded placement, and a complete one-to-one mapping of the pool's
 `alias:` crypt roots to protected, distinct SFTP destinations. It does not write
 to mixed pools or silently omit any destination. The legacy rclone crypt
 section must map directly to the same host, port, user and absolute backing
 root so the archive remains readable. This candidate uses standard crypt name
-and directory encryption. The protected local JSON file is owner-only (`0600`);
+and directory encryption. The protected local JSON file is owner-only (`0600` on Unix, restricted DACL on Windows);
 its entries contain paths, not key material:
 
 ```json

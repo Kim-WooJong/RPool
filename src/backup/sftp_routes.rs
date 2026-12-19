@@ -4,26 +4,40 @@ use serde_json::Value;
 use std::path::Path;
 
 /// Load the candidate once: never fall back to rclone for a configured route.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-strict-backup")
+))]
 pub(super) fn load(
     path: &Path,
     remotes: &[String],
     config: &Value,
-) -> anyhow::Result<(StorageReader, String)> {
-    unix::load(path, remotes, config)
+    before_connect: impl FnOnce(&str, &[&Path]) -> anyhow::Result<()>,
+) -> anyhow::Result<StorageReader> {
+    fixed::load(path, remotes, config, before_connect)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-strict-backup")
+)))]
 pub(super) fn load(
     _path: &Path,
     _remotes: &[String],
     _config: &Value,
-) -> anyhow::Result<(StorageReader, String)> {
-    anyhow::bail!("fixed SFTP backup routes are supported only on Linux and macOS")
+    _before_connect: impl FnOnce(&str, &[&Path]) -> anyhow::Result<()>,
+) -> anyhow::Result<StorageReader> {
+    anyhow::bail!("fixed SFTP backup routes unavailable for this target")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix {
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "windows-strict-backup")
+))]
+mod fixed {
     use super::*;
     use crate::crypt::{
         cipher::Cipher,
@@ -40,11 +54,14 @@ mod unix {
     use std::{
         collections::{BTreeMap, BTreeSet},
         fmt,
+        path::PathBuf,
+        sync::Arc,
+    };
+    #[cfg(unix)]
+    use std::{
         fs::{self, Metadata, OpenOptions},
         io::Read,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
-        path::PathBuf,
-        sync::Arc,
     };
     use zeroize::{Zeroize, Zeroizing};
 
@@ -103,13 +120,16 @@ mod unix {
         deserializer.deserialize_map(Unique)
     }
 
+    #[cfg(unix)]
     fn euid() -> u32 {
         // SAFETY: geteuid takes no arguments and cannot fail.
         unsafe { libc::geteuid() }
     }
 
+    #[cfg(unix)]
     type Stamp = (u64, u64, u32, u64, i64, i64, i64, i64);
 
+    #[cfg(unix)]
     fn config_stamp(meta: &Metadata) -> Result<Stamp> {
         ensure!(
             meta.is_file()
@@ -131,6 +151,7 @@ mod unix {
         ))
     }
 
+    #[cfg(unix)]
     fn read_routes(path: &Path) -> Result<RouteFile> {
         let path = std::path::absolute(path).context("resolve fixed SFTP route file path")?;
         let normalized: PathBuf = path.components().collect();
@@ -163,7 +184,30 @@ mod unix {
                 && config_stamp(&fs::symlink_metadata(&path)?)? == observed,
             "fixed SFTP route file changed during reading"
         );
-        serde_json::from_slice(&bytes).map_err(|error| {
+        decode(&bytes)
+    }
+
+    #[cfg(windows)]
+    fn read_routes(path: &Path) -> Result<RouteFile> {
+        let bytes = Zeroizing::new(crate::storage::sftp_ssh::read_windows_route_file(
+            path, FILE_LIMIT,
+        )?);
+        decode(&bytes)
+    }
+
+    /// Serde also accepts struct fields positionally. Require real JSON maps
+    /// and still deserialize the original bytes to catch duplicate keys.
+    fn decode(bytes: &[u8]) -> Result<RouteFile> {
+        let shape: Value = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid fixed SFTP document"))?;
+        ensure!(
+            shape
+                .get("routes")
+                .and_then(Value::as_object)
+                .is_some_and(|map| map.values().all(Value::is_object)),
+            "fixed SFTP document requires a map of route objects"
+        );
+        serde_json::from_slice(bytes).map_err(|error| {
             // Serde diagnostics may include arbitrary keys/values from the input.
             anyhow::anyhow!(
                 "invalid fixed SFTP route JSON at line {}, column {}",
@@ -413,8 +457,14 @@ mod unix {
         path: &Path,
         remotes: &[String],
         dump: &Value,
-    ) -> Result<(StorageReader, String)> {
+        before_connect: impl FnOnce(&str, &[&Path]) -> Result<()>,
+    ) -> Result<StorageReader> {
         let (routes, policy) = prepare(path, remotes, dump)?;
+        let inputs: Vec<_> = routes
+            .iter()
+            .flat_map(|(_, route)| route.ssh.trust_inputs())
+            .collect();
+        before_connect(&policy, &inputs)?;
         let mut fixed: BTreeMap<String, Arc<dyn StorageBackend>> = BTreeMap::new();
         // All local validation and policy snapshotting precede the first SSH
         // connection. This constructor probes extension/root availability only.
@@ -422,10 +472,22 @@ mod unix {
             let backend = AtomicSftp::encrypted(route.id, route.ssh, route.root, route.cipher)?;
             fixed.insert(alias, Arc::new(backend));
         }
-        Ok((StorageReader::with_fixed_routes(fixed)?, policy))
+        StorageReader::with_fixed_routes(fixed)
     }
 
     #[cfg(test)]
+    #[test]
+    fn no_positional_routes_or_duplicate_aliases() {
+        for invalid in [
+            r#"[1,{}]"#,
+            r#"{"version":1,"routes":{"a":[]}}"#,
+            r#"{"version":1,"routes":{},"routes":{}}"#,
+        ] {
+            assert!(decode(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use serde_json::json;

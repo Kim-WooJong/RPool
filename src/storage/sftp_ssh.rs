@@ -27,6 +27,22 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(windows)]
+mod windows;
+
+/// Read one protected local NTFS route file through its checked handle.
+#[cfg(windows)]
+pub(crate) fn read_windows_route_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    windows::read_route(path, limit)
+}
+
+/// A dedicated, trusted rclone is the local configuration reader only. Do not
+/// resolve it on PATH or release either input handle before parsing finishes.
+#[cfg(all(windows, feature="windows-strict-backup"))]
+pub(crate) fn with_windows_config<T>(exe: &Path, config: &Path, read: impl FnOnce() -> Result<T>) -> Result<(T, blake3::Hash)> {
+    windows::with_config(exe, config, read)
+}
+
 /// Default hard limit of one SSH session, from spawn to forced termination.
 pub(crate) const DEFAULT_SESSION_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// Shortest accepted session limit.
@@ -121,6 +137,8 @@ impl Role {
 struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(windows)]
+    physical: windows::Physical,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -172,7 +190,15 @@ impl PinnedFile {
     }
 }
 
+// Do not follow a junction or probe a network redirector even during the
+// initial metadata-only pin, before the caller requests a backup fingerprint.
+#[cfg(windows)]
+fn observe(path: &Path, role: Role) -> Result<FileStamp> {
+    windows::observe(path, role)
+}
+
 /// Metadata policy plus exact-canonical-path check for one file.
+#[cfg(not(windows))]
 fn observe(path: &Path, role: Role) -> Result<FileStamp> {
     let label = role.label();
     let meta =
@@ -337,7 +363,7 @@ fn platform_stamp(meta: &std::fs::Metadata, role: Role) -> Result<FileStamp> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn platform_stamp(meta: &std::fs::Metadata, _role: Role) -> Result<FileStamp> {
     Ok(FileStamp {
         len: meta.len(),
@@ -429,15 +455,6 @@ fn check_platform_path(_path: &Path, _text: &str, _label: &str) -> Result<()> {
 #[cfg(not(windows))]
 fn same_path(canonical: &Path, given: &Path) -> bool {
     canonical.as_os_str() == given.as_os_str()
-}
-
-#[cfg(windows)]
-fn same_path(canonical: &Path, given: &Path) -> bool {
-    let canonical = canonical.to_string_lossy();
-    let bare: &str = canonical
-        .strip_prefix(r"\\?\")
-        .unwrap_or(canonical.as_ref());
-    bare.to_lowercase() == given.to_string_lossy().to_lowercase()
 }
 
 /// Only an OpenSSH client binary name; rejects shells and wrappers.
@@ -559,6 +576,9 @@ pub(crate) struct PinnedSsh {
     identity: PinnedFile,
     known_hosts: PinnedFile,
     session_deadline: Duration,
+    // Only backup callers request this policy. A clone cannot opt back out.
+    #[cfg(windows)]
+    backup: Arc<Mutex<windows::Policy>>,
 }
 
 impl PinnedSsh {
@@ -593,6 +613,8 @@ impl PinnedSsh {
             identity,
             known_hosts,
             session_deadline: DEFAULT_SESSION_DEADLINE,
+            #[cfg(windows)]
+            backup: Arc::default(),
         })
     }
 
@@ -620,6 +642,11 @@ impl PinnedSsh {
 
     pub(crate) fn user(&self) -> &str {
         &self.user
+    }
+
+    /// Used only for source overlap checks, never for display or serialization.
+    pub(crate) fn trust_inputs(&self) -> [&Path; 3] {
+        [&self.executable.path, &self.identity.path, &self.known_hosts.path]
     }
 
     /// Stable id of the route parameters (host, port, user and the three
@@ -718,16 +745,29 @@ impl PinnedSsh {
         Ok(digest.finalize())
     }
 
-    /// Re-verify the pinned files, spawn `ssh` for the `sftp` subsystem and
-    /// arm the session deadline. The returned channel owns the process.
-    pub(crate) fn connect(&self) -> Result<SshChannel> {
+    /// Permanently require the Windows backup policy for this route and its
+    /// clones. A failed qualification cannot fall through to ordinary SSH.
+    #[cfg(windows)]
+    pub(crate) fn backup_policy_fingerprint(&self) -> Result<blake3::Hash> {
+        lock(&self.backup).qualify(self)
+    }
+
+    fn spawn_ordinary(&self) -> Result<Child> {
         self.executable.verify()?;
         self.identity.verify()?;
         self.known_hosts.verify()?;
-        let mut child = self
-            .command()
+        self.command(false)
             .spawn()
-            .context("could not start the pinned ssh executable")?;
+            .context("could not start the pinned ssh executable")
+    }
+
+    /// Re-verify the pinned files, spawn `ssh` for the `sftp` subsystem and
+    /// arm the session deadline. The returned channel owns the process.
+    pub(crate) fn connect(&self) -> Result<SshChannel> {
+        #[cfg(windows)]
+        let (mut child, trust) = lock(&self.backup).spawn(self)?;
+        #[cfg(not(windows))]
+        let mut child = self.spawn_ordinary()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -736,6 +776,8 @@ impl PinnedSsh {
             io: None,
             watchdog: None,
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(windows)]
+            _trust: trust,
         };
         // From here every early return drops `channel`, which kills and reaps.
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
@@ -753,7 +795,15 @@ impl PinnedSsh {
     /// Exact argv after the program name. `-F none` reads no config file at
     /// all; the destination follows `--` and only the `sftp` subsystem is
     /// requested (`-s`), never a shell or command.
-    fn arguments(&self) -> Vec<OsString> {
+    fn arguments(&self, windows_backup: bool) -> Vec<OsString> {
+        let option_path = |path: &Path| {
+            if windows_backup {
+                // ssh_config treats backslashes as escapes. Strict paths are ASCII.
+                OsString::from(path.to_string_lossy().replace('\\', "/"))
+            } else {
+                path.as_os_str().to_owned()
+            }
+        };
         let mut args: Vec<OsString> = Vec::with_capacity(2 * FIXED_OPTIONS.len() + 24);
         args.push("-F".into());
         args.push("none".into());
@@ -766,7 +816,7 @@ impl PinnedSsh {
         args.push(self.user.clone().into());
         args.push("-o".into());
         let mut identity = OsString::from("IdentityFile=");
-        identity.push(self.identity.path.as_os_str());
+        identity.push(option_path(&self.identity.path));
         args.push(identity);
         for option in FIXED_OPTIONS {
             args.push("-o".into());
@@ -776,9 +826,22 @@ impl PinnedSsh {
         args.push(format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}").into());
         for key in ["UserKnownHostsFile", "GlobalKnownHostsFile"] {
             let mut option = OsString::from(format!("{key}="));
-            option.push(self.known_hosts.path.as_os_str());
+            option.push(option_path(&self.known_hosts.path));
             args.push("-o".into());
             args.push(option);
+        }
+        #[cfg(windows)]
+        if windows_backup {
+            args.push("-o".into());
+            args.push("HostKeyAlgorithms=ssh-ed25519".into());
+            args.push("-o".into());
+            args.push(
+                format!(
+                    "HostKeyAlias={}",
+                    windows::host_token(&self.host, self.port)
+                )
+                .into(),
+            );
         }
         args.push("-s".into());
         args.push("--".into());
@@ -788,15 +851,17 @@ impl PinnedSsh {
     }
 
     /// The command with a cleared environment and piped stdio; not spawned.
-    fn command(&self) -> Command {
+    fn command(&self, windows_backup: bool) -> Command {
         let mut command = Command::new(&self.executable.path);
         command
-            .args(self.arguments())
+            .args(self.arguments(windows_backup))
             .env_clear()
-            .envs(inherited_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !windows_backup {
+            command.envs(inherited_environment());
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -929,6 +994,9 @@ pub(crate) struct SshChannel {
     io: Option<(ChildStdout, ChildStdin)>,
     watchdog: Option<Watchdog>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
+    /// Retained until after Drop has killed and reaped the process.
+    #[cfg(windows)]
+    _trust: Option<windows::SessionPins>,
 }
 
 impl SshChannel {
@@ -957,6 +1025,10 @@ impl SshChannel {
 
     /// Sanitized, bounded prefix of `ssh` stderr (host-key or auth failures).
     pub(crate) fn diagnostics(&self) -> String {
+        #[cfg(windows)]
+        if self._trust.is_some() {
+            return "fixed SSH diagnostics withheld".to_owned();
+        }
         sanitize(&lock(&self.stderr_tail))
     }
 

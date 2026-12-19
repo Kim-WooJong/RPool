@@ -47,6 +47,8 @@ macro_rules! eprint {
 
 /// Command-line parsing and dispatch to the subcommands.
 mod application;
+/// Explicit structured interface; never activates via an environment variable.
+mod assistant;
 /// Versioned file-level backups of local folders into an encrypted archive pool.
 mod backup;
 /// clap definitions of all subcommands and options.
@@ -107,8 +109,13 @@ mod storage;
 /// Small shared helpers (file I/O, hashing, durable writes, time).
 mod utils;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<std::process::ExitCode> {
     // Stops this process's shared rclone read daemons when main returns.
     let _rclone_daemons = storage::rclone::DaemonShutdownGuard;
-    application::run()
+    let argv = std::env::args_os().collect::<Vec<_>>();
+    if let Some(code) = assistant::entry(&argv) {
+        return Ok(code);
+    }
+    application::run()?;
+    Ok(std::process::ExitCode::SUCCESS)
 }

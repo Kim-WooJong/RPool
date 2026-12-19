@@ -38,6 +38,33 @@ impl fmt::Debug for Options {
     }
 }
 
+/// Command-line preflight, independent of the engine used by the GUI.
+pub(super) enum CliProblem {
+    UnsupportedPreview,
+    ConfirmIdle,
+    Engine(Problem),
+}
+
+impl Options {
+    pub(super) fn operation(&self) -> &'static str {
+        match &self.request.action {
+            Action::Snapshots => "protection.restic.snapshots",
+            Action::Check { .. } => "protection.restic.check",
+            Action::Preview { .. } => "protection.restic.preview",
+        }
+    }
+
+    pub(super) fn inspect(&self) -> Result<Report, CliProblem> {
+        if cfg!(windows) && matches!(&self.request.action, Action::Preview { .. }) {
+            return Err(CliProblem::UnsupportedPreview);
+        }
+        if !self.confirm_idle {
+            return Err(CliProblem::ConfirmIdle);
+        }
+        execute(&self.request, &AtomicBool::new(false)).map_err(CliProblem::Engine)
+    }
+}
+
 /// All inputs are explicit. Nothing is inferred from a pool, PATH or RESTIC_*.
 #[derive(Clone, PartialEq, Eq, clap::Args)]
 pub(crate) struct Request {
@@ -155,13 +182,13 @@ pub(crate) fn execute(request: &Request, cancel: &AtomicBool) -> Result<Report, 
 
 /// CLI entry point. Do not print raw JSON or failed operation details.
 pub(super) fn run(options: Options) -> anyhow::Result<()> {
-    anyhow::ensure!(!cfg!(windows) || !matches!(options.request.action, Action::Preview { .. }),
-        "Restic preview requires the one-filesystem boundary available on macOS and Linux.");
-    anyhow::ensure!(
-        options.confirm_idle,
-        "Confirm exclusive, idle access with --confirm-idle first."
-    );
-    let report = execute(&options.request, &AtomicBool::new(false))?;
+    let report = options.inspect().map_err(|error| match error {
+        CliProblem::UnsupportedPreview => anyhow::anyhow!(
+            "Restic preview requires the one-filesystem boundary available on macOS and Linux."
+        ),
+        CliProblem::ConfirmIdle => anyhow::anyhow!("Confirm exclusive, idle access with --confirm-idle first."),
+        CliProblem::Engine(problem) => anyhow::Error::from(problem),
+    })?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }

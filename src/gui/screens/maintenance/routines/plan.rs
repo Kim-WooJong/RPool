@@ -61,7 +61,7 @@ fn absolute(text: &str) -> bool {
 
 impl Draft {
     pub(super) fn valid(&self) -> bool {
-        if !crate::backup::STRICT_ROUTES && (self.kind == Kind::Snapshot || !self.routes.is_empty()) {
+        if !crate::backup::STRICT_SCHEDULES && (self.kind == Kind::Snapshot || !self.routes.is_empty()) {
             return false;
         }
         if ![1, 6, 12, 24, 168].contains(&self.hours) {

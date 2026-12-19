@@ -71,7 +71,7 @@ impl Panel {
             let draft = &mut self.draft;
             ui.horizontal_wrapped(|ui| {
                 for kind in [Kind::Snapshot,Kind::Verify,Kind::Scrub,Kind::Drill] {
-                    if kind == Kind::Snapshot && !crate::backup::STRICT_ROUTES { continue; }
+                    if kind == Kind::Snapshot && !crate::backup::STRICT_SCHEDULES { continue; }
                     ui.selectable_value(&mut draft.kind,kind,kind.title());
                 }
             });
@@ -83,7 +83,7 @@ impl Panel {
             if draft.kind != Kind::Scrub {
                 field(ui,tr("Saved pool name"),&mut draft.pool);
                 field(ui,tr("Backup set name"),&mut draft.name);
-                if crate::backup::STRICT_ROUTES {
+                if crate::backup::STRICT_SCHEDULES {
                     field(ui,tr("Pinned SFTP routes file"),&mut draft.routes);
                     if draft.kind != Kind::Snapshot { ui.label(tr("Leave routes blank only for a non-strict backup.")); }
                 }

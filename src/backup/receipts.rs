@@ -1,19 +1,22 @@
 //! Write-ahead claims for a single resumable backup run. A claim says nothing
 //! about whether the remote mutation was attempted or succeeded.
 
+use super::run;
+use crate::drive_history::export_local::{identity, LocalRoot};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{self, BufReader, Write},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
+    path::Path,
+    sync::Arc,
 };
 
 const VERSION: u8 = 1;
+const CLAIM_LIMIT: u64 = 4096;
 
 #[derive(Clone)]
 pub(super) struct Receipts {
-    dir: PathBuf,
+    dir: Arc<LocalRoot>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,16 +32,10 @@ impl Receipts {
     /// The caller owns the lifecycle and durable creation of this existing
     /// private directory. Do not replace or remove it while a handle is live.
     pub(super) fn open(dir: &Path) -> Result<Self> {
-        ensure!(
-            fs::symlink_metadata(dir)
-                .context("inspect backup receipt directory")?
-                .is_dir(),
-            "backup receipt directory must be a real directory"
-        );
-        let dir = dir
-            .canonicalize()
-            .context("resolve backup receipt directory")?;
-        Ok(Self { dir })
+        let dir = run::receipt_directory(dir).context("open backup receipt directory")?;
+        Ok(Self {
+            dir: Arc::new(dir),
+        })
     }
 
     /// `true` authorizes the first attempt. `false` requires remote
@@ -46,8 +43,8 @@ impl Receipts {
     /// leave a claim (e.g. if the directory flush failed after publication).
     pub(super) fn claim(&self, address: &str, size: u64, hash: &str) -> Result<bool> {
         let address_id = blake3::hash(address.as_bytes()).to_hex().to_string();
-        let path = self.dir.join(format!("{address_id}.json"));
-        let check = |prior: Claim| -> Result<bool> {
+        let name = format!("{address_id}.json");
+        let check = |prior: Claim| -> Result<()> {
             ensure!(prior.version == VERSION, "unknown backup receipt version");
             ensure!(prior.address_id == address_id, "misplaced backup receipt");
             ensure!(
@@ -56,11 +53,11 @@ impl Receipts {
             );
             // Another claimant, or an earlier failed call, may have published
             // the record without yet successfully flushing the directory.
-            self.sync_publication()?;
-            Ok(false)
+            self.sync_publication()
         };
-        if let Some(prior) = read_claim(&path)? {
-            return check(prior);
+        if let Some(prior) = self.read_claim(&name, None)? {
+            check(prior)?;
+            return Ok(false);
         }
 
         let bytes = serde_json::to_vec(&Claim {
@@ -71,27 +68,31 @@ impl Receipts {
         })?;
         // Match the mount durable-JSON staging/sync order, but never use its
         // replacing rename: a concurrent claimant must not lose its record.
-        let mut temp =
-            tempfile::NamedTempFile::new_in(&self.dir).context("stage backup receipt")?;
+        ensure!(bytes.len() as u64 <= CLAIM_LIMIT, "backup receipt too large");
+        let mut temp = run::receipt_temp(&self.dir).context("stage backup receipt")?;
+        let original = identity(temp.as_file())?;
         temp.write_all(&bytes).context("write backup receipt")?;
         temp.as_file().sync_all().context("flush backup receipt")?;
-        match publish_new(temp, &path) {
-            Ok(()) => {
-                self.sync_publication()?;
-                Ok(true)
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                check(read_claim(&path)?.context("concurrent backup receipt disappeared")?)
-            }
-            Err(error) => Err(error).context("publish backup receipt"),
-        }
+        self.dir.check_path()?;
+        let published = match publish_new(temp, &self.dir.path().join(&name)) {
+            Ok(()) => Some(original),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(error) => return Err(error).context("publish backup receipt"),
+        };
+        // Even the winner must see its own protected, complete marker before
+        // authorizing dispatch. Never recreate a missing or ambiguous winner.
+        let prior = self
+            .read_claim(&name, published)?
+            .context("published backup receipt disappeared")?;
+        check(prior)?;
+        Ok(published.is_some())
     }
 
     /// Find an existing possibly-dispatched link without creating a marker.
     pub(super) fn has_dispatch(&self, address: &str, size: u64, hash: &str) -> Result<bool> {
         let address_id = blake3::hash(address.as_bytes()).to_hex().to_string();
-        let path = self.dir.join(format!("{address_id}.json"));
-        let Some(prior) = read_claim(&path)? else {
+        let name = format!("{address_id}.json");
+        let Some(prior) = self.read_claim(&name, None)? else {
             return Ok(false);
         };
         ensure!(
@@ -107,22 +108,29 @@ impl Receipts {
 
     fn sync_publication(&self) -> Result<()> {
         #[cfg(unix)]
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
+        self.dir
+            .directory()
+            .sync_all()
             .context("flush backup receipt directory")?;
-        Ok(())
+        self.dir.check_path()
     }
-}
 
-fn read_claim(path: &Path) -> Result<Option<Claim>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => ensure!(metadata.is_file(), "backup receipt must be a regular file"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect backup receipt"),
+    fn read_claim(&self, name: &str, expected: Option<(u64, u64)>) -> Result<Option<Claim>> {
+        let Some(file) = run::receipt_file(&self.dir, name).context("open backup receipt")? else {
+            return Ok(None);
+        };
+        if let Some(expected) = expected {
+            ensure!(
+                identity(&file)? == expected,
+                "published backup receipt changed"
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(CLAIM_LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= CLAIM_LIMIT, "backup receipt too large");
+        let claim = serde_json::from_slice(&bytes).context("decode backup receipt")?;
+        Ok(Some(claim))
     }
-    let file = File::open(path).context("open backup receipt")?;
-    let claim = serde_json::from_reader(BufReader::new(file)).context("decode backup receipt")?;
-    Ok(Some(claim))
 }
 
 #[cfg(not(windows))]
@@ -135,9 +143,7 @@ fn publish_new(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn publish_new(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, MOVEFILE_WRITE_THROUGH,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
     let wide = |path: &Path| {
         path.as_os_str()
@@ -145,17 +151,14 @@ fn publish_new(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
             .chain([0])
             .collect::<Vec<u16>>()
     };
-    let from = wide(temp.path());
+    // CREATE_NEW gave us a protected, non-temporary file without delete
+    // sharing. Close it for rename, retaining cleanup on publication failure.
+    let temp = temp.into_temp_path();
+    let from = wide(&temp);
     let to = wide(path);
-    // SAFETY: both paths are live, NUL-terminated wide strings. Clear the
-    // temporary attribute as tempfile's persist does. Same-directory move,
-    // with no replace/copy flag; write-through requests durable publication.
-    unsafe {
-        if SetFileAttributesW(from.as_ptr(), FILE_ATTRIBUTE_NORMAL) == 0
-            || MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+    // SAFETY: terminated names under one pinned directory. No replace or copy.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -163,11 +166,17 @@ fn publish_new(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Barrier, thread};
+    use std::{fs, sync::Barrier, thread};
+
+    fn fixture() -> (tempfile::TempDir, LocalRoot) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = LocalRoot::open(temp.path()).unwrap();
+        (temp, root.create_child("receipts").unwrap())
+    }
 
     #[test]
     fn claims_survive_reopen_and_reject_conflicting_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_temp, dir) = fixture();
         let address = "remote:opaque/object";
         let receipts = Receipts::open(dir.path()).unwrap();
         assert!(receipts.claim(address, 42, "hash").unwrap());
@@ -191,7 +200,7 @@ mod tests {
 
     #[test]
     fn concurrent_handles_have_exactly_one_winner() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_temp, dir) = fixture();
         let start = Barrier::new(8);
         let handles: Vec<_> = (0..8)
             .map(|_| Receipts::open(dir.path()).unwrap())
@@ -218,12 +227,60 @@ mod tests {
 
     #[test]
     fn corrupt_receipt_fails_closed_without_replacement() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_temp, dir) = fixture();
         let receipts = Receipts::open(dir.path()).unwrap();
         let id = blake3::hash(b"object").to_hex();
         let path = dir.path().join(format!("{id}.json"));
+        assert!(receipts.claim("object", 42, "hash").unwrap());
         fs::write(&path, b"{").unwrap();
         assert!(receipts.claim("object", 42, "hash").is_err());
         assert_eq!(fs::read(path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn refuses_extra_links_and_oversized_but_parseable_claims() {
+        let (_temp, dir) = fixture();
+        let receipts = Receipts::open(dir.path()).unwrap();
+        let id = blake3::hash(b"object").to_hex();
+        let path = dir.path().join(format!("{id}.json"));
+        let extra = dir.path().join("extra");
+        assert!(!receipts.has_dispatch("object", 42, "hash").unwrap());
+        assert!(receipts.claim("object", 42, "hash").unwrap());
+        let mut bytes = fs::read(&path).unwrap();
+        fs::hard_link(&path, &extra).unwrap();
+        assert!(receipts.has_dispatch("object", 42, "hash").is_err());
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        fs::remove_file(extra).unwrap();
+        bytes.resize(CLAIM_LIMIT as usize + 1, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(receipts.has_dispatch("object", 42, "hash").is_err());
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_public_mode_links_and_a_replaced_generation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (_temp, dir) = fixture();
+        let receipts = Receipts::open(dir.path()).unwrap();
+        let id = blake3::hash(b"object").to_hex();
+        let path = dir.path().join(format!("{id}.json"));
+        let original = dir.path().join("original");
+        assert!(receipts.claim("object", 42, "hash").unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&path, &original).unwrap();
+        symlink(&original, &path).unwrap();
+        assert!(receipts.has_dispatch("object", 42, "hash").is_err());
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        fs::remove_file(original).unwrap();
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        fs::rename(dir.path(), dir.path().with_file_name("moved")).unwrap();
+        fs::create_dir(dir.path()).unwrap();
+        assert!(receipts.has_dispatch("object", 42, "hash").is_err());
+        assert!(receipts.claim("object", 42, "hash").is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

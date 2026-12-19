@@ -1,6 +1,10 @@
 //! On-demand organization. A plan is scoped to one online pool generation,
 //! one folder, one rule set and immutable revisions. Paths are never host paths.
 
+/// Local one-use handoff of a reviewed selection, never a list of files.
+mod approval;
+/// Aggregate-only machine interface for shared labels.
+pub(crate) mod assistant;
 /// Command-line presentation; by default it does not print names.
 mod cli;
 /// Local, durable single-use markers and input-bound review references.
@@ -25,7 +29,7 @@ const MAX_ROWS: usize = 64;
 pub(crate) const LAB: bool = false;
 
 /// One strategy per review. Changing it invalidates the approval.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum By {
     /// File type or a filtered custom label.
@@ -41,7 +45,8 @@ pub(crate) enum By {
 }
 
 /// The complete scope shared by CLI and Explorer. No implicit root or watch.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, clap::Args)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize, clap::Args)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Query {
     /// Saved pool to read from the published metadata replicas.
     #[arg(long)]
@@ -184,20 +189,44 @@ pub(crate) fn apply(
     selected: &[usize],
 ) -> Result<Outcome, Problem> {
     let q = rules::checked(q)?;
+    let _lease = crate::config_sync::location_use::acquire(false).map_err(|_| Problem::Blocked)?;
+    apply_checked(rclone, &q, confirm, selected, consent::claim)
+}
+
+/// Both local approval and dispatch must observe exactly the same review.
+/// The caller holds the location lease and supplies a checked query.
+fn reviewed(
+    rclone: &str,
+    q: &Query,
+    confirm: &str,
+    selected: &[usize],
+) -> Result<(planner::Review, Plan, Vec<usize>), Problem> {
     consent::validate(confirm)?;
     let moving = q.move_to.is_some();
     let numbers = selection(MAX_ROWS, selected, moving)?;
-    let _lease = crate::config_sync::location_use::acquire(false).map_err(|_| Problem::Blocked)?;
-    let current = planner::observe(rclone, &q)?;
-    let plan = current.issue(rclone, &q, Some(confirm))?;
+    let current = planner::observe(rclone, q)?;
+    let plan = current.issue(rclone, q, Some(confirm))?;
     selection(plan.rows.len(), &numbers, moving)?;
     if !moving && !current.can_add(numbers.len()) {
         return Err(Problem::Blocked);
     }
+    Ok((current, plan, numbers))
+}
+
+/// Direct application claims the plan; delegated application claims redemption
+/// of its already-reserved plan. Caller holds the location lease throughout.
+fn apply_checked(
+    rclone: &str,
+    q: &Query,
+    confirm: &str,
+    selected: &[usize],
+    claim: impl FnOnce(&str) -> Result<(), Problem>,
+) -> Result<Outcome, Problem> {
+    let (current, plan, numbers) = reviewed(rclone, q, confirm, selected)?;
     dispatch(
         &numbers,
-        moving,
-        || consent::claim(confirm),
+        q.move_to.is_some(),
+        || claim(confirm),
         |n| {
             let row = &plan.rows[n - 1];
             if !planner::still_current(&q.pool, current.stamp.as_ref(), row) {
