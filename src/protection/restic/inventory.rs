@@ -11,6 +11,85 @@ use std::time::UNIX_EPOCH;
 /// Keep a malicious directory from producing unbounded work or allocations.
 const ENTRY_LIMIT: usize = 250_000;
 
+/// Per-object stamps for append-only local snapshot checks, never persisted.
+pub(super) type Objects = std::collections::BTreeMap<String, blake3::Hash>;
+
+/// Observe existing objects independently of the parent directory mtimes that
+/// change when restic appends. Bind config by content as well as identity.
+pub(super) fn objects(repo: &LocalRoot, cancel: &AtomicBool) -> Result<Objects, Problem> {
+    use std::io::Read;
+    let mut records = Objects::new();
+    let mut remaining = ENTRY_LIMIT;
+    idle(repo)?;
+    let config = safe::file(repo, "config")
+        .map_err(|_| Problem::Path)?
+        .ok_or(Problem::Path)?;
+    let mut h = blake3::Hasher::new();
+    stamp(&mut h, "config", &config)?;
+    let mut bytes = crate::models::sensitive::SensitiveBytes(Vec::new());
+    let n = config
+        .take(1_048_577)
+        .read_to_end(&mut bytes.0)
+        .map_err(|_| Problem::Path)?;
+    if n == 0 || n > 1_048_576 {
+        return Err(Problem::Path);
+    }
+    records.insert("config".to_owned(), h.update(&bytes.0).finalize());
+    for name in ["keys", "index", "snapshots", "data"] {
+        let dir = safe::child(repo, name).map_err(|_| Problem::Path)?;
+        let mut collect =
+            |dir: &LocalRoot, base: &str, remaining: &mut usize| -> Result<(), Problem> {
+                for leaf in names(dir, remaining, cancel)? {
+                    checkpoint(cancel)?;
+                    if !object_id(&leaf) {
+                        return Err(Problem::Path);
+                    }
+                    let file = safe::file(dir, &leaf)
+                        .map_err(|_| Problem::Path)?
+                        .ok_or(Problem::Path)?;
+                    let mut h = blake3::Hasher::new();
+                    stamp(&mut h, &leaf, &file)?;
+                    records.insert(format!("{base}/{leaf}"), h.finalize());
+                }
+                dir.check_path().map_err(|_| Problem::Path)
+            };
+        if name == "data" {
+            for part in names(&dir, &mut remaining, cancel)? {
+                if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Problem::Path);
+                }
+                let child = safe::child(&dir, &part).map_err(|_| Problem::Path)?;
+                collect(&child, &format!("data/{part}"), &mut remaining)?;
+            }
+        } else {
+            collect(&dir, name, &mut remaining)?;
+        }
+    }
+    idle(repo)?;
+    Ok(records)
+}
+
+/// A successful append adds just the named snapshot and optional index and
+/// data objects. Existing stamps are not a replacement for a full pack check.
+pub(super) fn require_append(before: &Objects, after: &Objects, id: &str) -> Result<(), Problem> {
+    let expected = format!("snapshots/{id}");
+    if before.contains_key(&expected)
+        || !after.contains_key(&expected)
+        || before
+            .iter()
+            .any(|(name, stamp)| after.get(name) != Some(stamp))
+        || after.keys().any(|name| {
+            !before.contains_key(name)
+                && *name != expected
+                && !name.starts_with("index/")
+                && !name.starts_with("data/")
+        })
+    {
+        return Err(Problem::Changed);
+    }
+    Ok(())
+}
+
 /// An offline replica can omit locks altogether. Never accept a nonempty one.
 pub(super) fn idle(root: &LocalRoot) -> Result<(), Problem> {
     root.check_path().map_err(|_| Problem::Path)?;

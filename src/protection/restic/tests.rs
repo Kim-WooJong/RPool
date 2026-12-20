@@ -112,3 +112,256 @@ fn full_check_does_not_accept_a_damaged_or_incomplete_summary() {
     }
     assert!(report::decode(&action, br#"{"message_type":"summary","num_errors":0}"#).is_err());
 }
+
+#[test]
+fn build_gates_match_compile_time_cli_surface() {
+    assert_eq!(
+        LOCAL_WRITES,
+        cfg!(all(
+            feature = "restic-operations",
+            any(target_os = "macos", target_os = "linux")
+        ))
+    );
+    assert_eq!(
+        POOL_WRITES,
+        cfg!(all(
+            feature = "restic-operations",
+            feature = "strict-sftp-candidate",
+            any(target_os = "macos", target_os = "linux")
+        ))
+    );
+    assert!(!cfg!(windows) || (!LOCAL_WRITES && !POOL_WRITES && !schedule::ENABLED));
+    let owned = "a".repeat(64);
+    let id = owned.as_str();
+    let base = [
+        "rpool",
+        "protection",
+        "restic",
+        "--confirm-idle",
+        "--executable",
+        "/tool/restic",
+        "--sha256",
+        "abcd",
+        "--repo",
+        "/local/store",
+        "--password-file",
+        "/private/path",
+    ];
+    let parses = |extra: &[&str]| {
+        crate::cli::Cli::try_parse_from(base.iter().copied().chain(extra.iter().copied())).is_ok()
+    };
+    // Write verbs do not exist in a default parser; in lab builds each is still gated at execute.
+    assert_eq!(
+        parses(&["backup", "--source", "/docs", "--confirm", id]),
+        LOCAL_WRITES
+    );
+    assert_eq!(
+        parses(&[
+            "restore",
+            "--snapshot",
+            id,
+            "--to",
+            "/new",
+            "--confirm-restore"
+        ]),
+        LOCAL_WRITES
+    );
+    assert_eq!(
+        parses(&[
+            "pool-plan",
+            "--pool",
+            "Lab-01",
+            "--sftp-routes",
+            "/routes",
+            "--snapshot",
+            id
+        ]),
+        LOCAL_WRITES
+    );
+    assert!(!parses(&["preview", "--source", "/docs", "--confirm", id]));
+    for (enabled, argv) in [
+        (
+            schedule::ENABLED,
+            &[
+                "rpool",
+                "protection",
+                "schedule",
+                "--repo",
+                "/repo",
+                "status",
+            ][..],
+        ),
+        (
+            POOL_WRITES,
+            &[
+                "rpool",
+                "protection",
+                "recovery",
+                "inspect",
+                "--record",
+                "/r",
+                "--key-file",
+                "/k",
+            ][..],
+        ),
+        (
+            POOL_WRITES,
+            &[
+                "rpool",
+                "protection",
+                "retire-plan",
+                "--repo",
+                "/repo",
+                "--pool",
+                "Lab-01",
+                "--ticket",
+                "t",
+                "--confirm-retire",
+            ][..],
+        ),
+    ] {
+        let parsed = crate::cli::Cli::try_parse_from(argv.iter().copied());
+        assert_eq!(parsed.is_ok(), enabled);
+        if let Ok(cli) = parsed {
+            let command = cli.command.unwrap();
+            // These own their lock and lease order; the dispatcher must not add one.
+            assert!(matches!(&command, crate::cli::Commands::Protection(p) if p.is_local_restic()));
+            assert!(crate::history::describe_command(&command).is_none());
+        }
+    }
+}
+
+#[test]
+fn writers_are_refused_before_any_io_unless_explicitly_built() {
+    let id = "a".repeat(64);
+    let request = |action: Action| Request {
+        executable: "/nonexistent/restic".into(),
+        sha256: id.clone(),
+        repository: "/nonexistent/repository".into(),
+        password_file: "/nonexistent/password".into(),
+        action,
+    };
+    let target = Target {
+        pool: "Lab-01".into(),
+        routes: "/nonexistent/routes".into(),
+        snapshot: id.clone(),
+    };
+    let cancel = AtomicBool::new(false);
+    for (local, action) in [
+        (
+            true,
+            Action::Backup {
+                source: "/nonexistent/source".into(),
+                confirm: id.clone(),
+            },
+        ),
+        (
+            true,
+            Action::Restore {
+                snapshot: id.clone(),
+                to: "/nonexistent/new".into(),
+                confirm_restore: true,
+            },
+        ),
+        (
+            false,
+            Action::PoolPlan {
+                target: target.clone(),
+            },
+        ),
+        (
+            false,
+            Action::PoolSend {
+                target: target.clone(),
+                ticket: "ticket".into(),
+            },
+        ),
+        (
+            false,
+            Action::PoolResume {
+                target: target.clone(),
+                ticket: "ticket".into(),
+            },
+        ),
+        (
+            false,
+            Action::PoolRecover {
+                target: target.clone(),
+                ticket: "ticket".into(),
+                confirm_recover: true,
+            },
+        ),
+    ] {
+        assert!(!action.read_only());
+        // The assistant/default engine refuses every writer before the build gate or any I/O.
+        assert_eq!(
+            inspect(&request(action.clone()), &cancel).err(),
+            Some(Problem::Consent)
+        );
+        let built = if local { LOCAL_WRITES } else { POOL_WRITES };
+        if !built {
+            assert_eq!(action.permit(), Err(Problem::Disabled));
+            assert_eq!(
+                execute(&request(action), "", &cancel).err(),
+                Some(Problem::Disabled)
+            );
+        }
+    }
+    // Missing or non-exact consent is refused even in lab builds.
+    let unconfirmed = [
+        (
+            LOCAL_WRITES,
+            Action::Backup {
+                source: "/s".into(),
+                confirm: "latest".into(),
+            },
+        ),
+        (
+            LOCAL_WRITES,
+            Action::Restore {
+                snapshot: id.clone(),
+                to: "/new".into(),
+                confirm_restore: false,
+            },
+        ),
+        (
+            POOL_WRITES,
+            Action::PoolRecover {
+                target,
+                ticket: "ticket".into(),
+                confirm_recover: false,
+            },
+        ),
+    ];
+    for (built, action) in unconfirmed {
+        let expected = if built {
+            Problem::Consent
+        } else {
+            Problem::Disabled
+        };
+        assert_eq!(action.permit(), Err(expected));
+    }
+}
+
+#[test]
+fn inspection_verbs_map_only_to_read_actions_and_keep_windows_preview_denial() {
+    for verb in [
+        Inspection::Snapshots,
+        Inspection::Check { read_data: true },
+        Inspection::Preview {
+            source: "/docs".into(),
+        },
+    ] {
+        let action = Action::from(verb);
+        assert!(action.read_only());
+        let windows_preview = cfg!(windows) && matches!(action, Action::Preview { .. });
+        assert_eq!(
+            action.permit(),
+            if windows_preview {
+                Err(Problem::Path)
+            } else {
+                Ok(())
+            }
+        );
+    }
+}

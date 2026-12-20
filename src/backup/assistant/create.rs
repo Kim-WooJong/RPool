@@ -380,6 +380,7 @@ mod tests {
             tree_hash: "source".into(),
             completed: false,
             reused_files: 2,
+            transfer: None,
             entries: [
                 ("a".into(), new.clone()),
                 ("b".into(), new),

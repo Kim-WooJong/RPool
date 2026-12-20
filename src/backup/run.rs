@@ -13,8 +13,12 @@ use std::path::{Component, Path};
 use std::sync::Mutex;
 
 const JOURNALS: &str = "backup-runs-v1";
+/// Transfer plans never share a pointer or sidecars with native backup jobs.
+const TRANSFERS: &str = "transfer-runs-v1";
 const LOCK: &str = "set.lock";
 const CURRENT: &str = "current.json";
+/// Separate evidence. Retiring never rewrites an old plan as completed.
+const RETIRED: &str = "retired-v1.json";
 const STATE: &str = "state.json";
 const STATE_LIMIT: u64 = 2 * INDEX_LIMIT;
 
@@ -37,10 +41,33 @@ pub(super) struct State {
     pub entries: BTreeMap<String, Entry>,
     pub completed: bool,
     pub reused_files: usize,
+    /// Absent in native journals; present only in the isolated transfer namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<Delivery>,
+}
+
+/// Approval frozen before returning from plan, with a write-ahead dispatch bit.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Delivery {
+    /// Non-secret plan token, compared with the independently held copy.
+    pub ticket: String,
+    /// Set before attempting a write; only explicit resume can proceed thereafter.
+    pub dispatched: bool,
 }
 
 impl State {
     fn validate(&self, job: &str) -> Result<()> {
+        ensure!(
+            match &self.transfer {
+                Some(delivery) =>
+                    model::transfer_job(job)
+                        && self.version == 2
+                        && (!self.completed || delivery.dispatched),
+                None => !model::transfer_job(job),
+            },
+            "backup journal namespace mismatch"
+        );
         ensure!(
             matches!(self.version, 1 | 2),
             "unsupported backup run journal version"
@@ -102,6 +129,10 @@ enum Opening {
     Create,
     Resume,
     Scheduled,
+    /// Reopen an unfinished transfer or plan a fresh run.
+    TransferPlan,
+    /// Dispatch and resume may only open an existing plan.
+    TransferExisting,
 }
 
 // Encode the exact resolved label, not a provider path or case-folded name.
@@ -149,6 +180,21 @@ impl Run {
         Self::open_mode(root, &config, pool, job, Opening::Scheduled)
     }
 
+    /// Lock the dedicated transfer set. Only an explicit plan may allocate a run.
+    pub(super) fn open_transfer(
+        root: &LocalRoot,
+        pool: &str,
+        job: &str,
+        planning: bool,
+    ) -> Result<Self> {
+        let mode = if planning {
+            Opening::TransferPlan
+        } else {
+            Opening::TransferExisting
+        };
+        Self::open_mode(root, &crate::config::app_config_dir()?, pool, job, mode)
+    }
+
     fn open_mode(
         root: &LocalRoot,
         config: &Path,
@@ -156,14 +202,20 @@ impl Run {
         job: &str,
         mode: Opening,
     ) -> Result<Self> {
-        let resume = mode == Opening::Resume;
-        model::check_job(job)?;
+        let resume = matches!(mode, Opening::Resume | Opening::TransferExisting);
+        let scope = if matches!(mode, Opening::TransferPlan | Opening::TransferExisting) {
+            ensure!(model::transfer_job(job), "invalid transfer job");
+            TRANSFERS
+        } else {
+            model::check_job(job)?;
+            JOURNALS
+        };
         root.check_path()?;
         let source_identity = identity(root.directory())?;
         let config = open_config(config)?;
         let pool_dir = pool_dir(pool);
         let job_dir = format!("job-{job}");
-        let journals = set_child(&config, JOURNALS, resume)?;
+        let journals = set_child(&config, scope, resume)?;
         let pool = set_child(&journals, &pool_dir, resume)?;
         let set = set_child(&pool, &job_dir, resume)?;
         let lock = lock_set(&set, resume)?;
@@ -171,8 +223,22 @@ impl Run {
         if let Some((_, dir, _)) = &previous {
             disk::sync_dir(dir)?;
         }
+        let retired = match (&previous, scope == TRANSFERS) {
+            (Some((_, dir, state)), true) => is_retired(dir, state)?,
+            _ => false,
+        };
+        ensure!(
+            !retired || mode == Opening::TransferPlan,
+            "transfer plan was retired"
+        );
         let scheduled = mode == Opening::Scheduled;
-        let (generation, dir, phase) = if resume || (scheduled && previous.is_some()) {
+        // Replanning reopens only the identical unfinished, unretired plan.
+        let pending = mode == Opening::TransferPlan
+            && !retired
+            && previous
+                .as_ref()
+                .is_some_and(|(_, _, state)| !state.completed);
+        let (generation, dir, phase) = if resume || pending || (scheduled && previous.is_some()) {
             let (generation, dir, state) = previous.context("no backup run to resume")?;
             ensure!(
                 state.source_identity == source_identity,
@@ -183,7 +249,7 @@ impl Run {
             ensure!(
                 previous
                     .as_ref()
-                    .is_none_or(|(_, _, state)| state.completed),
+                    .is_none_or(|(_, _, state)| state.completed || retired),
                 "an unfinished backup run exists; use backup resume"
             );
             match previous {
@@ -230,6 +296,21 @@ impl Run {
     /// before creating sidecars or starting remote work in this generation.
     pub(super) fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Mark only a never-dispatched generation. The set remains locked through sync.
+    pub(super) fn retire(self, ticket: &str) -> Result<()> {
+        let state = self.load()?.context("no active plan")?;
+        let delivery = state.transfer.as_ref().context("not a transfer")?;
+        ensure!(
+            !state.completed && !delivery.dispatched && delivery.ticket == ticket,
+            "only an exact, never-sent plan can be retired"
+        );
+        ensure!(!is_retired(&self.dir, &state)?, "already retired");
+        let digest = blake3::hash(ticket.as_bytes()).to_hex().to_string();
+        write_bytes(&self.dir, RETIRED, &serde_json::to_vec(&digest)?)?;
+        ensure!(is_retired(&self.dir, &state)?, "retirement not confirmed");
+        check_lock(&self.set, &self.lock)
     }
 
     pub(super) fn load(&self) -> Result<Option<State>> {
@@ -296,6 +377,75 @@ impl Run {
         );
         Ok(())
     }
+}
+
+fn is_retired(dir: &LocalRoot, state: &State) -> Result<bool> {
+    let Some(pin) = read_json::<String>(dir, RETIRED, 96)? else {
+        return Ok(false);
+    };
+    let delivery = state.transfer.as_ref().context("missing transfer record")?;
+    ensure!(
+        !state.completed
+            && !delivery.dispatched
+            && blake3::hash(delivery.ticket.as_bytes()).to_hex().as_str() == pin,
+        "ambiguous transfer retirement"
+    );
+    Ok(true)
+}
+
+/// Read existing transfer sets only. The caller holds the repository config
+/// inode lock shared with plan/send/resume. No new run, lock file or pointer
+/// is created here. Unknown state blocks local capture rather than changing a
+/// generation whose delivery might still need reconciliation.
+pub(super) fn allow_capture(root: &LocalRoot, config: &Path) -> Result<()> {
+    let config = open_config(config)?;
+    let Some(runs) = child(&config, TRANSFERS)? else {
+        return Ok(());
+    };
+    let source = identity(root.directory())?;
+    let mut examined = 0usize;
+    for (i, item) in fs::read_dir(runs.path())?.enumerate() {
+        ensure!(i < 256, "transfer pool budget exceeded");
+        let name = item?
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid pool directory"))?;
+        ensure!(
+            name.strip_prefix("pool-").is_some_and(digest),
+            "invalid pool directory"
+        );
+        let pool = child(&runs, &name)?.context("missing transfer pool")?;
+        for entry in fs::read_dir(pool.path())? {
+            examined += 1;
+            ensure!(examined <= 1024, "transfer job budget exceeded");
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid job directory"))?;
+            let job = name
+                .strip_prefix("job-")
+                .filter(|j| model::transfer_job(j))
+                .context("invalid transfer job")?;
+            let set = child(&pool, &name)?.context("missing transfer job")?;
+            let lock = lock_set(&set, true)?;
+            match current(&set, job)? {
+                Some((_, dir, state)) => {
+                    let retired = is_retired(&dir, &state)?;
+                    ensure!(
+                        state.source_identity != source || state.completed || retired,
+                        "unfinished delivery: reconcile or retire its unsent plan first"
+                    );
+                    dir.check_path()?;
+                }
+                None => check_unpublished(&set)?,
+            }
+            check_lock(&set, &lock)?;
+        }
+        pool.check_path()?;
+    }
+    runs.check_path()?;
+    config.check_path()?;
+    root.check_path()
 }
 
 fn new_generation(set: &LocalRoot) -> Result<(String, LocalRoot, Phase)> {
@@ -957,7 +1107,86 @@ mod tests {
             entries: BTreeMap::new(),
             completed: false,
             reused_files: 0,
+            transfer: None,
         }
+    }
+
+    #[test]
+    fn only_explicit_planning_can_start_an_isolated_transfer_generation() {
+        let (_temp, config, root) = fixture();
+        let job = format!("r3-{}", "a".repeat(32));
+        let open = |mode| Run::open_mode(&root, &config, "pool", &job, mode);
+        assert!(open(Opening::Create).is_err());
+        assert!(open(Opening::TransferExisting).is_err());
+        let run = open(Opening::TransferPlan).unwrap();
+        assert!(run.path().starts_with(config.join(TRANSFERS)));
+        let mut plan = state(&root);
+        plan.id = model::new_snapshot_id(&job).unwrap();
+        plan.version = 2;
+        assert!(run.save(&plan).is_err());
+        plan.transfer = Some(Delivery {
+            ticket: "synthetic".into(),
+            dispatched: false,
+        });
+        run.save(&plan).unwrap();
+        let original = run.path().to_owned();
+        assert!(open(Opening::TransferExisting).is_err());
+        drop(run);
+        assert_eq!(open(Opening::TransferPlan).unwrap().path(), original);
+        let run = open(Opening::TransferExisting).unwrap();
+        plan.transfer.as_mut().unwrap().dispatched = true;
+        run.save(&plan).unwrap();
+        plan.completed = true;
+        run.save(&plan).unwrap();
+        drop(run);
+        assert_eq!(open(Opening::TransferExisting).unwrap().path(), original);
+        assert_ne!(open(Opening::TransferPlan).unwrap().path(), original);
+        // Native inspection never reads the isolated transfer namespace.
+        assert!(inspect::read_in(&config, "pool", &job).is_err());
+    }
+
+    #[test]
+    fn capture_barrier_preserves_retired_and_dispatched_generations() {
+        let (_temp, config, root) = fixture();
+        let job = format!("r3-{}", "b".repeat(32));
+        let open = |mode| Run::open_mode(&root, &config, "test", &job, mode);
+        allow_capture(&root, &config).unwrap();
+        assert!(!config.join(TRANSFERS).exists());
+        let run = open(Opening::TransferPlan).unwrap();
+        let mut plan = state(&root);
+        plan.id = model::new_snapshot_id(&job).unwrap();
+        plan.version = 2;
+        plan.transfer = Some(Delivery {
+            ticket: "first".into(),
+            dispatched: false,
+        });
+        run.save(&plan).unwrap();
+        let original = run.path().to_owned();
+        let bytes = fs::read(original.join(STATE)).unwrap();
+        assert!(run.retire("other").is_err());
+        assert!(allow_capture(&root, &config).is_err());
+        open(Opening::TransferExisting)
+            .unwrap()
+            .retire("first")
+            .unwrap();
+        assert!(open(Opening::TransferExisting).is_err());
+        allow_capture(&root, &config).unwrap();
+        let next = open(Opening::TransferPlan).unwrap();
+        assert_ne!(original, next.path());
+        plan.id = model::new_snapshot_id(&job).unwrap();
+        plan.transfer = Some(Delivery {
+            ticket: "second".into(),
+            dispatched: true,
+        });
+        next.save(&plan).unwrap();
+        assert!(next.retire("second").is_err());
+        assert!(allow_capture(&root, &config).is_err());
+        let next = open(Opening::TransferExisting).unwrap();
+        plan.completed = true;
+        next.save(&plan).unwrap();
+        drop(next);
+        allow_capture(&root, &config).unwrap();
+        assert_eq!(fs::read(original.join(STATE)).unwrap(), bytes);
     }
 
     #[test]

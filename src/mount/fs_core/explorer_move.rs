@@ -181,13 +181,13 @@ impl MovePlan {
         } else {
             None
         };
-        for dir in &self.dirs {
-            state.remove_folder(dir)?;
-        }
+        // Read ancestry only from the pre-move state. Never project an
+        // incomplete group just to prepare the next destination.
+        let prior = state.clone();
         for (path, source, content) in self.files {
             let target = format!("{to}{}", &path[from.len()..]);
             let mut destination = VirtualDrive::draft_intent(&target)?;
-            destination.parents = state.heads_at(&target)?;
+            destination.parents = prior.heads_at(&target)?;
             anyhow::ensure!(
                 destination
                     .parents
@@ -209,16 +209,22 @@ impl MovePlan {
                 to: target.clone(),
             });
             // Departures first also permit a case-only rename in legacy local namespaces.
-            state.commit_tagged(&departure, None, tag.clone())?;
-            let id = state.commit_tagged(&destination, Some(content), tag)?;
+            state.stage_move_event(&departure, None, tag.clone())?;
+            let id = state.stage_move_event(&destination, Some(content), tag)?;
             anyhow::ensure!(
                 expected_files.insert(target, id).is_none(),
                 "a destination entry already exists"
             );
         }
-        for dir in self.dirs {
-            state.add_folder(&format!("{to}{}", &dir[from.len()..]))?;
-        }
+        let relocated = self
+            .dirs
+            .into_iter()
+            .map(|dir| {
+                let target = format!("{to}{}", &dir[from.len()..]);
+                (dir, target)
+            })
+            .collect();
+        state.relocate_folders(&relocated)?;
         crate::mount::virtual_drive::preserve_parent_directories(state, from)?;
         state
             .bases
@@ -263,7 +269,7 @@ impl FsCore {
                 "close open files at the source or destination before moving"
             );
         }
-        let mut state = self
+        let state = self
             .drive
             .state
             .lock()
@@ -272,10 +278,21 @@ impl FsCore {
             state.generation == generation,
             "the drive changed; refresh and review the move again"
         );
-        let plan = MovePlan::inspect(&state, from, to)?;
+        let stamp = state.revision();
         let mut next = state.clone();
+        drop(state);
+        let plan = MovePlan::inspect(&next, from, to)?;
         let grouped = next.version == 6 && self.drive.move_lineage_enabled();
         let directory = plan.apply(&mut next, from, to, grouped)?;
+        let mut state = self
+            .drive
+            .state
+            .lock()
+            .map_err(|_| anyhow!("namespace lock poisoned"))?;
+        anyhow::ensure!(
+            state.revision() == stamp && state.generation == generation,
+            "the drive changed; refresh and review the move again"
+        );
         anyhow::ensure!(
             !stopped.load(Ordering::Acquire),
             "the drive is stopping; nothing changed"

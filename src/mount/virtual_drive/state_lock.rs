@@ -8,7 +8,8 @@
 use super::visible::{Pending, Projection};
 use super::Namespace;
 use crate::prelude::*;
-use std::sync::{LockResult, MutexGuard, PoisonError};
+use std::sync::{LockResult, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 /// `VirtualDrive::state`: the namespace mutex plus the visible-view cache
 /// keyed by a mutation counter.
@@ -30,6 +31,16 @@ struct Slot {
 /// Lock guard that bumps the revision on every mutable access.
 pub(crate) struct StateGuard<'a>(MutexGuard<'a, Slot>);
 
+/// Result of a bounded, nonblocking attempt to read the namespace.
+pub(crate) enum Probe<'a> {
+    /// The lock was acquired.
+    Ready(StateGuard<'a>),
+    /// A writer held the lock for the whole grace period. Transient.
+    Busy,
+    /// A holder panicked. Permanent, exactly like `lock()` returning an error.
+    Poisoned,
+}
+
 impl StateLock {
     /// Wraps `namespace` with an empty view cache.
     pub(crate) fn new(namespace: Namespace) -> Self {
@@ -50,6 +61,23 @@ impl StateLock {
     #[cfg(test)]
     pub(in crate::mount) fn try_lock(&self) -> Option<StateGuard<'_>> {
         self.0.try_lock().ok().map(StateGuard)
+    }
+    /// Observer lock: polls `try_lock` for at most `grace`, never parks the
+    /// calling thread behind a long writer. A poisoned lock is reported at once.
+    pub(in crate::mount) fn probe(&self, grace: Duration) -> Probe<'_> {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.0.try_lock() {
+                Ok(slot) => return Probe::Ready(StateGuard(slot)),
+                Err(TryLockError::Poisoned(_)) => return Probe::Poisoned,
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Probe::Busy;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
     }
     /// Locks the namespace; a poisoned lock still yields a guard (in the error).
     pub(crate) fn lock(&self) -> LockResult<StateGuard<'_>> {

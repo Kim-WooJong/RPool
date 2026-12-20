@@ -47,7 +47,8 @@ pub(crate) fn run() -> Result<()> {
     // File names, custom classifications and plan IDs do not enter task history.
     if matches!(command, Commands::Organize(_)) { return dispatch(cli); }
 
-    // Local restic inspection needs neither a pool lease nor command history.
+    // Local restic inspection never needs a pool lease. Operations that use a
+    // pool acquire their own location lease; private selections bypass history.
     if matches!(command, Commands::Protection(args) if args.is_local_restic()) {
         return dispatch(cli);
     }

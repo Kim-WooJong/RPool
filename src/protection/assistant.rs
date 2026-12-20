@@ -1,4 +1,7 @@
 //! Read-only protection queries projected from typed results, never terminal text.
+//! Read-only by construction in every build: restic uses `ReadOptions`, which
+//! has no writer, approval, scheduler, recovery or pool variant, and schedules
+//! are only inspected through the readiness reader.
 use super::{files, restic, trend, Check};
 use crate::assistant::Reply;
 use clap::Subcommand;
@@ -22,7 +25,21 @@ impl fmt::Debug for Options {
 #[derive(Subcommand)]
 enum Command {
     /// Inspect an idle, local restic repository.
-    Restic(restic::Options),
+    Restic(restic::ReadOptions),
+    /// Read the local checkpoint only. No recovery key, enrolment or execution options.
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    Schedule {
+        /// Absolute spelling of the originally enrolled local repository.
+        #[arg(long)]
+        repo: PathBuf,
+    },
+    /// Report an actionable local schedule alert. Never runs or retries a job.
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    Alerts {
+        /// Exact enrolled local repository path.
+        #[arg(long)]
+        repo: PathBuf,
+    },
     /// Count protection gaps without returning paths or revision IDs.
     Files {
         /// Saved pool name.
@@ -51,13 +68,17 @@ impl Options {
     pub(crate) fn operation(&self) -> &'static str {
         match &self.command {
             Command::Restic(options) => options.operation(),
+            #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+            Command::Schedule { .. } => "protection.schedule",
+            #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+            Command::Alerts { .. } => "protection.alerts",
             Command::Files { .. } => "protection.files",
             Command::Trend { .. } => "protection.trend",
         }
     }
 
     pub(crate) fn needs_lease(&self) -> bool {
-        !matches!(&self.command, Command::Restic(_))
+        matches!(&self.command, Command::Files { .. } | Command::Trend { .. })
     }
 }
 
@@ -65,6 +86,16 @@ impl Options {
 pub(crate) fn execute(rclone: &str, options: Options) -> Reply {
     match options.command {
         Command::Restic(options) => restic_query(options),
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        Command::Schedule { repo } => match super::readiness::schedule_data(&repo) {
+            Ok(report) => Reply::ok(report),
+            Err(_) => Reply::error("schedule_unavailable", "inspect"),
+        },
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        Command::Alerts { repo } => match super::readiness::alert_data(&repo) {
+            Ok(alert) => Reply::ok(alert),
+            Err(_) => Reply::error("schedule_unavailable", "inspect"),
+        },
         Command::Files {
             pool,
             workspace,
@@ -81,14 +112,28 @@ pub(crate) fn execute(rclone: &str, options: Options) -> Reply {
     }
 }
 
-fn restic_query(options: restic::Options) -> Reply {
+/// Only inspection results with no approval may leave this boundary.
+fn inspection_only(data: &restic::Data) -> bool {
+    match data {
+        restic::Data::Snapshots { .. } | restic::Data::Check { .. } => true,
+        restic::Data::Preview { approval, .. } => approval.is_empty(),
+        restic::Data::Saved { .. }
+        | restic::Data::Restored { .. }
+        | restic::Data::PoolPlan { .. }
+        | restic::Data::Delivered { .. }
+        | restic::Data::Recovered { .. } => false,
+    }
+}
+
+fn restic_query(options: restic::ReadOptions) -> Reply {
     use restic::CliProblem;
     match options.inspect() {
         // This engine report already allowlists fields, including validated snapshot IDs and times.
-        Ok(report) => match serde_json::to_value(report) {
+        Ok(report) if inspection_only(&report.data) => match serde_json::to_value(report) {
             Ok(data) => Reply::ok(data),
             Err(_) => Reply::error("restic_output", "none"),
         },
+        Ok(_) => Reply::error("restic_output", "none"),
         Err(CliProblem::UnsupportedPreview) => Reply::error("restic_preview_unsupported", "none"),
         Err(CliProblem::ConfirmIdle) => Reply::approval("restic_confirm_idle"),
         Err(CliProblem::Engine(problem)) => {
@@ -104,6 +149,15 @@ fn restic_query(options: restic::Options) -> Reply {
                 restic::Problem::Limit => ("restic_limit", "none"),
                 restic::Problem::Output => ("restic_output", "inspect"),
                 restic::Problem::Failed => ("restic_failed", "inspect"),
+                // Writer-only outcomes cannot arise from the read-only engine.
+                restic::Problem::Disabled
+                | restic::Problem::Consent
+                | restic::Problem::Changed
+                | restic::Problem::Space(_)
+                | restic::Problem::Unconfirmed
+                | restic::Problem::PartialRestore
+                | restic::Problem::PartialBackup
+                | restic::Problem::Transfer => ("restic_failed", "none"),
             };
             Reply::error(code, retry)
         }
@@ -130,6 +184,83 @@ mod tests {
         assert!(!format!("{options:?}").contains("private-history"));
         assert!(TestCli::try_parse_from(args.into_iter().chain(["--observe"])).is_err());
         assert!(TestCli::try_parse_from(["q", "trend", "my-pool"]).is_err());
+    }
+
+    #[test]
+    fn writers_schedulers_recovery_and_approvals_are_unparseable_in_every_build() {
+        let owned = "a".repeat(64);
+        let id = owned.as_str();
+        let base = [
+            "q",
+            "restic",
+            "--confirm-idle",
+            "--executable",
+            "/tool",
+            "--sha256",
+            "hash",
+            "--repo",
+            "/repo",
+            "--password-file",
+            "/password",
+        ];
+        let target = ["--pool", "Lab-01", "--sftp-routes", "/routes", "--snapshot", id];
+        for verb in [
+            &["backup", "--source", "/docs", "--confirm", id][..],
+            &["restore", "--snapshot", id, "--to", "/new", "--confirm-restore"][..],
+            &["preview", "--source", "/docs", "--confirm", id][..],
+            &["snapshots", "--approval", id][..],
+        ] {
+            let args = base.iter().chain(verb).copied();
+            assert!(TestCli::try_parse_from(args).is_err());
+        }
+        for (verb, extra) in [
+            ("pool-plan", &[][..]),
+            ("pool-send", &["--ticket", "t"][..]),
+            ("pool-resume", &["--ticket", "t"][..]),
+            ("pool-recover", &["--ticket", "t", "--confirm-recover"][..]),
+        ] {
+            let args = base
+                .iter()
+                .copied()
+                .chain([verb])
+                .chain(target.iter().copied())
+                .chain(extra.iter().copied());
+            assert!(TestCli::try_parse_from(args).is_err());
+        }
+        for argv in [
+            &["q", "schedule", "--repo", "/repo", "run-due"][..],
+            &["q", "schedule", "--repo", "/repo", "--confirm-renew"][..],
+            &["q", "recovery", "inspect", "--record", "/r", "--key-file", "/k"][..],
+            &["q", "retire-plan", "--repo", "/repo", "--pool", "Lab-01", "--ticket", "t"][..],
+            &["q", "readiness", "schedule", "--repo", "/repo"][..],
+        ] {
+            assert!(TestCli::try_parse_from(argv.iter().copied()).is_err());
+        }
+    }
+
+    #[test]
+    fn approvals_and_write_receipts_never_leave_the_assistant() {
+        let preview = |approval: &str| restic::Data::Preview {
+            approval: approval.into(),
+            files_new: 1,
+            files_changed: 0,
+            files_unmodified: 0,
+            total_bytes_processed: 1,
+            data_added: 1,
+            data_added_packed: 1,
+        };
+        assert!(inspection_only(&preview("")));
+        assert!(!inspection_only(&preview(&"a".repeat(64))));
+        assert!(!inspection_only(&restic::Data::Saved {
+            snapshot: "a".repeat(64),
+            files: 1,
+            bytes: 1,
+            data_added_packed: 1,
+        }));
+        assert!(!inspection_only(&restic::Data::Recovered {
+            archive: "archive".into(),
+            snapshot: "a".repeat(64),
+        }));
     }
 
     #[test]

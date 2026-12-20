@@ -10,17 +10,33 @@
 //! consent. Results are kept per selection; one that no longer matches the
 //! chosen pool, its saved definition, scope or backup name is flagged and left
 //! out of the summary, and old results are labeled stale.
-//! The opt-in restic card is independent and never feeds that summary.
+//! The opt-in backup health card (assurance builds only) is a manual, read-only
+//! reading of three points in time and is likewise independent of that summary.
+//! The opt-in restic card (local inspections and, only in builds with the
+//! engine's write gates, an explicitly approved save and the two-stage clean-PC
+//! recovery wizard) is independent and never feeds that summary.
 
 mod assess;
 mod assistant;
 mod capacity_view;
 mod evidence_view;
+#[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+/// Dev-only frozen copy of a local repository; every step needs explicit approval.
+mod freeze;
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+/// Independent post-interruption guide. No recovery worker or approval lives here.
+mod incident;
 mod files_view;
+#[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+/// Opt-in, human-only three-point backup health reading; never part of the summary.
+mod health;
 mod overview;
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+/// Manual, session-only schedule and recovery record status card.
+mod readiness;
 mod report;
 mod request;
-/// Session-only checks of an independent local restic repository.
+/// Session-only restic card and clean-PC recovery wizard, independent of native evidence.
 mod restic;
 mod runner;
 mod slot;
@@ -57,10 +73,25 @@ pub(crate) struct Panel {
     deep_ack: Option<Key>,
     /// Consent for one exact remote observation plus local append (pool, file).
     observe_ack: Option<Key>,
-    /// Independent local repository card; never contributes native evidence.
+    /// Independent restic card and recovery wizard; never contributes native evidence.
     restic: restic::Card,
     /// Optional assistant queries never contribute to the evidence summary.
     assistant: assistant::Card,
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    /// Manual read-only schedule status and recovery record check; never in the summary.
+    readiness: readiness::Card,
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    /// A single manual observation; never evidence of a completed restore.
+    incident: incident::Card,
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    /// Discard observations and checklists after a pool or environment change.
+    incident_context: (String, String, String),
+    #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+    /// Opt-in, human-approved frozen copy; never part of the summary.
+    freeze: freeze::Card,
+    #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+    /// Opt-in, manual, read-only status of three points in time; never in the summary.
+    health: health::Card,
     scroll_schedule: bool,
 }
 
@@ -130,7 +161,14 @@ impl Panel {
         let receipts = self.receipts.poll();
         let attempt = self.attempt.poll();
         let restic = self.restic.poll();
-        scan | deep | trend | receipts | attempt | restic | self.assistant.poll()
+        let running = scan | deep | trend | receipts | attempt | restic | self.assistant.poll();
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        let running = running | self.readiness.poll() | self.incident.poll();
+        #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+        let running = running | self.freeze.poll();
+        #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+        let running = running | self.health.poll();
+        running
     }
 
     /// Leaving the view drops only unconsumed confirmations. Running queries
@@ -139,6 +177,15 @@ impl Panel {
         self.disarm_native();
         self.restic.leave();
         self.assistant.leave();
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        {
+            self.readiness.leave();
+            self.incident.leave();
+        }
+        #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+        self.freeze.leave();
+        #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+        self.health.leave();
     }
 
     /// Clears the pool-bound acknowledgements without affecting restic.
@@ -149,13 +196,20 @@ impl Panel {
 
     /// Whether any query is running.
     pub(crate) fn busy(&self) -> bool {
-        self.scan.running()
+        let busy = self.scan.running()
             || self.deep.running()
             || self.trend.running()
             || self.receipts.running()
             || self.attempt.running()
             || self.restic.busy()
-            || self.assistant.busy()
+            || self.assistant.busy();
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        let busy = busy || self.readiness.busy() || self.incident.busy();
+        #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+        let busy = busy || self.freeze.busy();
+        #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+        let busy = busy || self.health.busy();
+        busy
     }
 
     /// Keeps the selected pool among the saved pools; a lone pool is preselected
@@ -183,6 +237,17 @@ impl Panel {
         if target_at_start != self.inputs.pool {
             self.disarm_native();
             self.assistant.leave();
+            // The restic card and wizard bind to the saved pool: disarm them too.
+            self.restic.invalidate();
+            #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+            {
+                self.incident.leave();
+                self.readiness.leave();
+            }
+            #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+            self.freeze.invalidate();
+            #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+            self.health.leave();
             ui.ctx().request_repaint();
             return None;
         }
@@ -237,7 +302,45 @@ impl Panel {
 
         let blocked = self.busy() || env.task_running;
         self.assistant.show(ui, &self.inputs, env, blocked);
-        self.restic.show(ui);
+        #[cfg(not(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux"))))]
+        self.restic.show(ui, env, &self.inputs.pool);
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        {
+            let context = &mut self.incident_context;
+            if context.0 != self.inputs.pool || context.1 != env.fingerprint || context.2 != env.rclone {
+                self.incident.leave();
+                self.readiness.leave();
+                *context = (self.inputs.pool.clone(), env.fingerprint.clone(), env.rclone.to_owned());
+            }
+            let guide_busy = self.incident.busy();
+            #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+            let guide_busy = guide_busy || self.health.busy();
+            ui.add_enabled_ui(!guide_busy, |ui| self.restic.show(ui, env, &self.inputs.pool));
+            let busy = self.busy() || env.task_running;
+            let navigate = self.incident.show(ui, env.rclone, busy);
+            if navigate && !self.busy() && !env.task_running {
+                // Navigation only: no paths, selections, keys or consents cross this boundary.
+                self.restic.leave();
+                #[cfg(feature = "restic-scheduled")]
+                self.freeze.leave();
+                self.readiness.open_recovery_check();
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+                ui.ctx().request_repaint();
+            }
+            let check_blocked = self.busy() || env.task_running;
+            self.readiness.show(ui, env.rclone, check_blocked);
+        }
+        #[cfg(all(feature = "restic-scheduled", any(target_os = "macos", target_os = "linux")))]
+        {
+            let copy_blocked = self.busy() || env.task_running;
+            self.freeze.show(ui, env, &self.inputs.pool, copy_blocked);
+        }
+        #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+        {
+            // Any other running task or query blocks it, and it blocks the others.
+            let health_blocked = self.busy() || env.task_running;
+            self.health.show(ui, env, &self.inputs.pool, health_blocked);
+        }
         self.files_card(ui, env, &keys);
         self.capacity_card(ui, env, &keys);
         self.evidence_card(ui, env, &keys);

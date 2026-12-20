@@ -378,9 +378,9 @@ fn read_folders_observed(
     records
 }
 
-/// Fan out a single record, not the whole tree. A failed batch may have
-/// verified siblings. Join every in-flight attempt before returning the
-/// first error in configured order; never acknowledge a partial publication.
+mod publication;
+
+/// Total outstanding folder calls across all records and roots in a pass.
 const FOLDER_REPLICAS_IN_FLIGHT: usize = 8;
 
 #[cfg(test)]
@@ -389,9 +389,17 @@ fn publish_folder_everywhere<T: EventStore + Sync>(
     id: &str,
     record: &FolderRecord,
 ) -> Result<()> {
-    publish_folder_timed(transports, id, record, None)
+    publication::publish_folder_wave(
+        &[(id.to_owned(), record.clone())],
+        || transports,
+        None,
+        || Ok(()),
+        |_| Ok(()),
+    )
 }
 
+// Pre-batching implementation, retained only for the paired synthetic baseline.
+#[cfg(test)]
 fn publish_folder_timed<T: EventStore + Sync>(
     transports: &[T],
     id: &str,
@@ -589,11 +597,7 @@ impl super::virtual_drive::VirtualDrive {
         let mut remaining: BTreeMap<String, Event> = pending.into_iter().collect();
         while !remaining.is_empty() {
             let published = self.state.lock().unwrap().published.clone();
-            let wave: Vec<(String, Event)> = remaining
-                .iter()
-                .filter(|(_, e)| e.parents.iter().all(|p| published.contains(p)))
-                .map(|(id, e)| (id.clone(), e.clone()))
-                .collect();
+            let wave = publication::event_wave(&remaining, &published);
             if wave.is_empty() {
                 bail!("missing or cyclic publication ancestry");
             }
@@ -666,29 +670,35 @@ impl super::virtual_drive::VirtualDrive {
                     state.folder_records.clone(),
                 )
             };
-            let ready: Vec<_> = remaining
-                .iter()
-                .filter(|(_, record)| {
-                    record
-                        .parents
-                        .iter()
-                        .all(|p| published.contains(p) || !known.contains_key(p))
-                })
-                .map(|(id, record)| (id.clone(), record.clone()))
-                .collect();
+            let ready = publication::folder_wave(&remaining, &published, &known);
             if ready.is_empty() {
                 bail!("missing or cyclic folder publication ancestry");
             }
-            for (id, record) in ready {
-                super::adoption_fence::check_publish(self)?;
-                publish_folder_timed(&folders, &id, &record, meter)?;
-                let mut state = self.state.lock().unwrap();
-                let mut next = state.clone();
-                next.folders_published.insert(id.clone());
-                next.save(&self.root)?;
-                *state = next;
-                remaining.remove(&id);
-            }
+            publication::publish_folder_wave(
+                &ready,
+                || {
+                    folders
+                        .iter()
+                        .map(SharedTransport::publication_chunk)
+                        .collect::<Vec<_>>()
+                },
+                meter,
+                || super::adoption_fence::check_publish(self),
+                |ids| {
+                    // Merge only fully verified receipts into the latest state.
+                    // A failed save leaves both live state and pending ids intact.
+                    let mut state = self.state.lock().unwrap();
+                    let mut next = state.clone();
+                    next.folders_published.extend(ids.iter().cloned());
+                    next.save(&self.root)?;
+                    *state = next;
+                    drop(state);
+                    for id in ids {
+                        remaining.remove(&id);
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
@@ -716,6 +726,8 @@ impl super::virtual_drive::VirtualDrive {
 
 #[cfg(test)]
 mod folder_publication_tests;
+#[cfg(test)]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {

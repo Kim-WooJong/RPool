@@ -57,6 +57,7 @@ fn current_journal_status_is_not_remote_proof_and_exposes_no_private_fields() {
         entries: Default::default(),
         completed: false,
         reused_files: 0,
+        transfer: None,
     };
     assert_eq!(review::status_data(Some(&state))["state"], "unfinished");
     state.completed = true;

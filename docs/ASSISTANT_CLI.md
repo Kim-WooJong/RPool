@@ -71,6 +71,8 @@ The left side reserves the plan instead of writing labels. The right side takes 
 
 ## Other observations
 
+If `capabilities` reports `restic.schedule_status: true`, `rpool assistant protection schedule --repo REPO` can [inspect a private local checkpoint](RESTIC_READINESS.md). A successful query is not evidence of a successful backup. The assistant cannot enroll, renew, run, retire or activate a schedule. Its restic preview never supplies a write approval, even when manual operations are compiled in. Repository delivery, key-file selection and recovery remain separate operator actions.
+
 ```text
 rpool assistant protection files POOL --check metadata
 rpool assistant protection trend POOL --history PRIVATE_HISTORY

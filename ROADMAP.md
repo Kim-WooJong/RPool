@@ -8,13 +8,20 @@ The working plan for rpool. Update it when scope changes. Release history is in
 The goal is an encrypted, recoverable drive across accounts, clouds, NAS and disks, without a central server. An assistant can help operate it without owning credentials or replacing the user's authority. The desktop and CLI must remain independently usable. Preserve original data and format compatibility, and distinguish local acceptance, remote publication, peer receipt and a verified restore.
 
 - **2.29.0 — shipped:** shared labels and external restic inspection.
-- **2.30.0:** structured assistant CLI with previews, operation status and scoped confirmation. The Windows fixed SFTP writer and explicit resume remain opt-in source features pending Windows and destination qualification.
-- **2.31.0:** persistent backup jobs, missed-run and failure alerts, clean-machine disaster recovery and independent restore drills.
+- **2.30.0 — shipped:** structured assistant CLI with previews, operation status and scoped confirmation. The Windows fixed SFTP writer and explicit resume remain opt-in source features pending Windows and destination qualification.
+- **2.31.0:** macOS and Linux [scoped local jobs](docs/RESTIC_SCOPED.md), [recovery rehearsals](docs/RESTIC_ASSURANCE.md) and [retention previews](docs/RESTIC_RETENTION.md). Windows keeps local restic inspection. Large local moves use one final projection and bounded folder publication. Remote restic delivery, recovery and coordinated cross-PC moves are separate qualification tracks.
 - **2.32.0:** advanced local document and project classification, duplicate review, guarded batch changes and undo.
 - **2.33.0:** multi-PC reconciliation, offline conflicts, streaming, small-file throughput, caching and rebalancing.
 - **3.0.0 candidate:** integrate scoped assistant tools, natural-language management, health reporting and anomaly response into the personal data platform.
 
 These are recommended milestones, not a calendar or automatic release commitment. Adjust version numbers for compatibility and demonstrated readiness. A safety fix need not wait for its feature milestone.
+
+## Backup and recovery milestones
+
+- **R1–R4:** external restic inspection; local save, verification and restore on macOS and Linux. Fixed-route encrypted repository delivery is development-only.
+- **R5–R6:** local foreground scheduling, alerts and frozen copies. The authenticated remote recovery workflow still needs independent hardware and provider qualification.
+- **R7–R9:** distinguish evidence from current availability, protect rehearsed points in retention previews and limit automatic local saves by target, time and size. No automatic remote upload, cleanup or unconfirmed retry.
+- **Next:** scoped readiness views, device identity and a mixed-version rollout for coordinated moves. Do not enable the [receipt experiment](docs/MOVE_BUNDLE_LAB.md) in a production pool.
 
 ## Development principles
 

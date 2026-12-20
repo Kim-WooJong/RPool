@@ -278,7 +278,9 @@ pub(super) fn restore(
                                     state.completed.insert(shard.index);
                                 }
                                 persist_restore_state(&state_path, &mut state)?;
-                                eprintln!("[hedge] group {id} recovered from verified inputs");
+                                if !crate::backup::transfer::quiet() {
+                                    eprintln!("[hedge] group {id} recovered from verified inputs");
+                                }
                             }
                             group.done = true;
                             continue;
@@ -374,7 +376,9 @@ pub(super) fn restore(
                             if let Some(shard) = take_candidate(
                                 reader, &mut group.candidates, &active, &pending, &samples, threshold,
                             ) {
-                                eprintln!("[hedge] requesting parity for slow group {id}");
+                                if !crate::backup::transfer::quiet() {
+                                    eprintln!("[hedge] requesting parity for slow group {id}");
+                                }
                                 pending.push_front(Task {
                                     shard,
                                     attempt: 1,
@@ -672,7 +676,9 @@ pub(super) fn restore(
         bail!("incomplete hedged restore");
     }
     fs::remove_file(state_path)?;
-    println!("restored={}", output.display());
+    if !crate::backup::transfer::quiet() {
+        println!("restored={}", output.display());
+    }
     Ok(())
 }
 

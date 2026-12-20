@@ -154,8 +154,12 @@ pub(super) fn satisfies(
 pub(super) type Tree = BTreeMap<String, Option<(u64, String)>>;
 
 pub(super) fn expected_tree(snapshot: &Snapshot) -> Tree {
-    snapshot
-        .entries
+    entries_tree(&snapshot.entries)
+}
+
+/// Project both journal and snapshot entries onto the same logical inventory.
+pub(super) fn entries_tree(entries: &BTreeMap<String, Entry>) -> Tree {
+    entries
         .iter()
         .map(|(path, entry)| {
             let leaf = match entry {

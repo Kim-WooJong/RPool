@@ -444,6 +444,6 @@ pub(super) fn net_monitor(
             remotes: drive.policy.remotes.clone(),
             rclone: drive.rclone.clone(),
         },
-        super::delivery::observer(drive.clone()),
+        super::delivery::observe(drive.clone()),
     )
 }

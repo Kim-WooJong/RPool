@@ -5,6 +5,7 @@ use super::{
     model::{self, Blob, Entry, Snapshot, INDEX_LIMIT},
     receipts::Receipts,
     run::{Run, State},
+    transfer::{checkpoint, Approval},
 };
 use crate::drive_history::export_local::{identity, LocalRoot};
 use anyhow::{ensure, Context, Result};
@@ -12,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::atomic::AtomicBool,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -93,12 +95,30 @@ fn validate_pinned(job: &str, state: &State, expected: &str) -> Result<()> {
 /// Source tree inventory before assigning or using any cloud object names.
 pub(super) type Tree = BTreeMap<String, Option<(u64, String)>>;
 
+/// The same canonical tree commitment for native journals and transfer approvals.
+pub(super) fn tree_hash(tree: &Tree) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(tree)?).to_hex().to_string())
+}
+
 /// Full source fingerprint, not a metadata-only change detector.
 pub(super) fn inventory(root: &LocalRoot) -> Result<Tree> {
+    inventory_with(root, None, |_| Ok(()))
+}
+
+/// Cancellable walk. Admission runs at the entry boundary, before directory
+/// descent or byte reads; native callers pass no cancellation and admit all.
+pub(super) fn inventory_with(
+    root: &LocalRoot,
+    cancel: Option<&AtomicBool>,
+    admit: impl Fn(&str) -> Result<()>,
+) -> Result<Tree> {
+    checkpoint(cancel)?;
     let mut tree = Tree::new();
     let mut folded = BTreeSet::new();
     let mut estimate = 0u64;
     local::walk(root, |name, file| {
+        checkpoint(cancel)?;
+        admit(name)?;
         model::check_path(name)?;
         ensure!(
             folded.insert(name.to_lowercase()),
@@ -109,9 +129,13 @@ pub(super) fn inventory(root: &LocalRoot) -> Result<Tree> {
             estimate <= INDEX_LIMIT,
             "backup index would exceed its size limit"
         );
-        tree.insert(name.to_owned(), file.map(local::digest).transpose()?);
+        let leaf = file
+            .map(|f| local::digest_with_cancel(f, cancel))
+            .transpose()?;
+        tree.insert(name.to_owned(), leaf);
         Ok(())
     })?;
+    checkpoint(cancel)?;
     Ok(tree)
 }
 
@@ -150,9 +174,7 @@ pub(super) fn plan(
     tree: &Tree,
     id: String,
 ) -> Result<(State, Option<String>)> {
-    let tree_hash = blake3::hash(&serde_json::to_vec(tree)?)
-        .to_hex()
-        .to_string();
+    let tree_hash = tree_hash(tree)?;
     let catalog = store.catalog(job, true)?;
     let scratch = local::scratch()?;
     let previous = catalog
@@ -177,6 +199,7 @@ pub(super) fn plan(
     let mut reused_files = 0;
     let mut entries = BTreeMap::new();
     for (name, actual) in tree {
+        checkpoint(store.cancel)?;
         let entry = match actual {
             None => Entry::Directory,
             Some((size, hash)) => {
@@ -218,12 +241,19 @@ pub(super) fn plan(
         entries,
         completed: false,
         reused_files,
+        transfer: None,
     };
     Ok((state, previous_id))
 }
 
 /// Compare a previously sealed spool or stage just the current file safely.
-fn stage(file: fs::File, path: &Path, size: u64, hash: &str) -> Result<()> {
+fn stage(
+    file: fs::File,
+    path: &Path,
+    size: u64,
+    hash: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let parent = path.parent().context("backup spool parent missing")?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -233,7 +263,7 @@ fn stage(file: fs::File, path: &Path, size: u64, hash: &str) -> Result<()> {
                     && crate::utils::hash_file_range(path, 0, size)? == hash,
                 "saved backup spool differs from frozen source"
             );
-            let seen = local::digest(file)?;
+            let seen = local::digest_with_cancel(file, cancel)?;
             ensure!(
                 seen.0 == size && seen.1 == hash,
                 "backup source changed after inventory"
@@ -241,7 +271,7 @@ fn stage(file: fs::File, path: &Path, size: u64, hash: &str) -> Result<()> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-            let seen = local::capture_into(file, temp.as_file_mut())?;
+            let seen = local::capture_into(file, temp.as_file_mut(), cancel)?;
             ensure!(
                 seen.0 == size && seen.1 == hash,
                 "backup source changed after inventory"
@@ -312,6 +342,8 @@ fn execute_locked(
     mut run: Run,
     cycle: Option<Cycle>,
 ) -> Result<()> {
+    // Native create/resume/schedule never plans or replays a transfer set.
+    ensure!(!model::transfer_job(job), "transfer jobs require approval");
     store.check_destinations()?;
     let mut previous = run.load()?;
     if let Some(state) = &previous {
@@ -381,6 +413,74 @@ pub(super) fn publish_run(
     state: &mut State,
     before_index: impl FnOnce(&Store<'_>, &State) -> Result<()>,
 ) -> Result<usize> {
+    publish_run_with(store, job, root, run, tree, state, before_index, |_| Ok(()), true)
+}
+
+/// Execute only an existing, approved transfer plan under its held set lock.
+/// It never plans, advances or re-sends a completed run: a completed plan is
+/// only read back again. The dispatch bit is saved before the first write.
+pub(super) fn execute_transfer(
+    store: Store<'_>,
+    job: &str,
+    root: &LocalRoot,
+    run: Run,
+    approval: &Approval<'_>,
+) -> Result<()> {
+    checkpoint(store.cancel)?;
+    ensure!(
+        model::transfer_job(job) && store.cancel.is_some() && store.journal_version() == 2,
+        "transfer requires an existing approved plan"
+    );
+    store.check_destinations()?;
+    let mut state = run
+        .load()?
+        .context("transfer requires an existing approved plan")?;
+    check_binding(
+        &state,
+        job,
+        identity(root.directory())?,
+        store.journal_version(),
+        |id| store.policy(id),
+    )?;
+    let tree = inventory_with(root, store.cancel, |_| Ok(()))?;
+    ensure!(
+        state.tree_hash == tree_hash(&tree)?,
+        "backup source changed; original run preserved"
+    );
+    let payload = index_payload(job, &state)?;
+    approval.authorize(&mut state, &tree, &payload)?;
+    if state.completed {
+        return approval.verify_delivery(&store, root);
+    }
+    checkpoint(store.cancel)?;
+    publish_run_with(
+        store,
+        job,
+        root,
+        run,
+        &tree,
+        &mut state,
+        |_, _| Ok(()),
+        |store| approval.verify_delivery(store, root),
+        false,
+    )
+    .map(|_| ())
+}
+
+/// Shared journaled upload. `after_index` runs after the index write and before
+/// the completion record; `native` adds the CLI resume hint to failures.
+#[allow(clippy::too_many_arguments)]
+fn publish_run_with(
+    store: Store<'_>,
+    job: &str,
+    root: &LocalRoot,
+    run: Run,
+    tree: &Tree,
+    state: &mut State,
+    before_index: impl FnOnce(&Store<'_>, &State) -> Result<()>,
+    after_index: impl FnOnce(&Store<'_>) -> Result<()>,
+    native: bool,
+) -> Result<usize> {
     let payload = index_payload(job, state)?;
     run.save(state)?;
     let store = store.with_reservations(Receipts::open(run.path())?);
@@ -391,13 +491,13 @@ pub(super) fn publish_run(
             let input = run.path().join(id);
             let saved = crate::utils::append_suffix(&input, ".rpool.json");
             if saved.is_file() {
-                let seen = local::digest(file)?;
+                let seen = local::digest_with_cancel(file, store.cancel)?;
                 ensure!(
                     seen.0 == blob.size && seen.1 == blob.hash,
                     "backup source file changed"
                 );
             } else {
-                stage(file, &input, blob.size, &blob.hash)?;
+                stage(file, &input, blob.size, &blob.hash, store.cancel)?;
             }
             store.put_resumable(&input, id, blob.size, &blob.hash)?;
             if input.is_file() {
@@ -408,7 +508,7 @@ pub(super) fn publish_run(
             Ok(())
         })?;
         before_index(&store, state)?;
-        let after = inventory(root)?;
+        let after = inventory_with(root, store.cancel, |_| Ok(()))?;
         ensure!(
             &after == tree,
             "backup source changed during upload; no index published"
@@ -434,6 +534,7 @@ pub(super) fn publish_run(
         }
         store.put_resumable(&input, &state.id, payload.len() as u64, &hash)?;
         crate::mount::crash::point("backup.after_index")?;
+        after_index(&store)?;
         state.completed = true;
         run.save(state)?;
         if input.is_file() {
@@ -441,6 +542,9 @@ pub(super) fn publish_run(
         }
         Ok(())
     })();
+    if !native {
+        return action.map(|()| processed);
+    }
     action.with_context(|| {
         format!(
             "backup {} not confirmed complete; use backup resume with the same source and pool",
@@ -462,6 +566,7 @@ pub(super) fn upload_files(
     let mut accepted = BTreeSet::new();
     let mut relocated_catalog = None;
     local::walk(root, |name, file| {
+        checkpoint(store.cancel)?;
         let entry = state
             .entries
             .get(name)
@@ -473,13 +578,13 @@ pub(super) fn upload_files(
         };
         let Some(id) = &blob.archive else {
             ensure!(
-                local::digest(file)?.0 == 0,
+                local::digest_with_cancel(file, store.cancel)?.0 == 0,
                 "empty backup source file changed"
             );
             return Ok(());
         };
         if !accepted.insert(id.clone()) {
-            let seen = local::digest(file)?;
+            let seen = local::digest_with_cancel(file, store.cancel)?;
             ensure!(
                 seen.0 == blob.size && seen.1 == blob.hash,
                 "backup source file changed"
@@ -489,7 +594,7 @@ pub(super) fn upload_files(
         if id == &run_blob_id(&state.id, blob.size, &blob.hash) {
             send(id, blob, file)?;
         } else {
-            let seen = local::digest(file)?;
+            let seen = local::digest_with_cancel(file, store.cancel)?;
             ensure!(
                 seen.0 == blob.size && seen.1 == blob.hash,
                 "backup source file changed"
@@ -519,7 +624,7 @@ pub(super) fn upload_files(
 
 /// The policy is keyed by the *old* ID, including for a completed run that
 /// predates this period. Never check it against a proposed successor ID.
-fn check_binding(
+pub(super) fn check_binding(
     state: &State,
     job: &str,
     source_identity: (u64, u64),
@@ -591,6 +696,7 @@ fn pinned_resume_rejects_a_different_current_id_or_damaged_journal_even_if_compl
             entries: BTreeMap::new(),
             completed,
             reused_files: 0,
+            transfer: None,
         };
         validate_pinned("job", &state, &id).unwrap();
         assert!(validate_pinned("job", &state, &stale).is_err());

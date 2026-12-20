@@ -59,6 +59,11 @@ pub(super) fn check_job(job: &str) -> Result<()> {
     Ok(())
 }
 
+/// Longer than every native NAME; backup CLI jobs cannot select this namespace.
+pub(super) fn transfer_job(job: &str) -> bool {
+    job.strip_prefix("r3-").is_some_and(|key| hex(key, 32))
+}
+
 /// Snapshot id with a sortable ID allocation timestamp and 128 bits of randomness.
 pub(super) fn new_snapshot_id(job: &str) -> Result<String> {
     let ms = u64::try_from(
@@ -79,6 +84,12 @@ pub(super) fn snapshot_id(job: &str, id: &str) -> bool {
     id.strip_prefix(&format!("{INDEX}{job}-"))
         .and_then(|tail| tail.split_once('-'))
         .is_some_and(|(ms, rand)| hex(ms, 16) && hex(rand, 32))
+}
+
+/// Decode only the reserved repository transfer namespace, never a user job.
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn valid_transfer_snapshot(job: &str, id: &str) -> bool {
+    job.strip_prefix("r3-").is_some_and(|key| hex(key, 32)) && snapshot_id(job, id)
 }
 
 /// True only for this format's IDs (not the ID of an unrelated put archive).

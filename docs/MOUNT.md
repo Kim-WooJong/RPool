@@ -374,6 +374,15 @@ If either outgoing stage is pending or unknown, keep the same workspace and its 
 Restart that connection or run **Sync now** with that workspace to retry, then
 check the destination PC separately. Unmount does not wait for publication.
 
+In `rpool mount monitor --json`, the per-mount `delivery` object separates
+`pending_file_data` (sealed writes and deletions), `unpublished_events`
+(file and folder changes), and `peer_receipt` (`unknown`: no peer ACK).
+`delivery.sampling.state` is `sampled`, `busy` or `unavailable`. A `busy`
+observation is **not** a fresh count. The CLI may show the age of the last
+valid figures and an optional `namespace_busy` note for the same mount run.
+Old samples still expire after 10 seconds. A temporarily busy writer does
+not stop the sampler or turn unavailable figures into zeros.
+
 #### A list that might be out of date
 
 An incomplete pull warns immediately. A missing complete pull, a clock that
@@ -655,6 +664,21 @@ base for an unrelated file is rejected; refresh and read the intended file
 before retrying (remount if the session still fences reads at that name).
 This is eventual synchronization, not a lock or a promise that other PCs
 have already published any edits they still hold locally.
+
+**Large directory moves.** A quiet, committed tree can be moved locally by
+reusing the existing content references. Changes are prepared together and
+saved as one namespace update, not as individual visible moves. If that
+snapshot changes during preparation, refresh and review the destination.
+After an uncertain save, reopen and inspect both paths before doing anything
+else; do not repeat a move just because its caller timed out.
+
+Publication still sends separate immutable records. In each metadata family
+ready additions are processed ahead of ready removals, with parents first.
+Folder receipts are saved in bounded batches only for records verified on
+every required replica. During partial delivery another PC may still show
+both paths or an incomplete tree. File events and empty-folder records are
+not one network transaction. Never clean up apparent duplicates based on a
+partial listing; compare the receiving workspace after it has refreshed.
 
 **Experimental move lineage is off by default.** On an isolated test pool
 with updated clients only, set `RPOOL_MOVE_LINEAGE_POOL` to that exact pool

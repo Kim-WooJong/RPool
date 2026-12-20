@@ -118,7 +118,9 @@ fn capabilities() -> Reply {
         "backup":{"incremental":true,"strict_routes":backup::STRICT_ROUTES,
             "resume":backup::STRICT_ROUTES,"unattended":false,"routes_qualified":false},
         "organize":{"shared_labels":true,"batch_limit":64,"body_reads":false,"moves":false},
-        "restic":{"required_version":"0.20.0","preview":!cfg!(windows),"writes":false},
+        "restic":{"required_version":"0.20.0","preview":!cfg!(windows),"writes":false,
+            "schedule_status":cfg!(all(feature="restic-readiness",any(target_os="macos",target_os="linux"))),
+            "schedule_alerts":cfg!(all(feature="restic-readiness",any(target_os="macos",target_os="linux")))},
         "mutations":{"job_id_required":true,"automatic_replay":false,"profile_local":true},
         "exit_codes":{"ok":0,"usage":2,"error":10,"partial":11,"unknown":12,"approval_required":13,"output_failure":70}
     }))

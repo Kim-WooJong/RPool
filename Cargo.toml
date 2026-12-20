@@ -1,6 +1,6 @@
 [package]
 name = "rpool"
-version = "2.30.0"
+version = "2.31.0"
 edition = "2021"
 description = "Parallel sharded storage with Reed-Solomon erasure coding over rclone remotes"
 license = "MIT"
@@ -28,6 +28,16 @@ default = ["winfsp"]
 strict-sftp-candidate = []
 # Separately gated Windows client; never enables automatic publication.
 windows-strict-backup = ["strict-sftp-candidate"]
+# Local evidence readers only. Neither selects a transport nor starts a scheduler.
+restic-readiness = []
+# A manual local save or restore requires its own approval. Transfers also
+# require strict-sftp-candidate; neither feature authorizes a scheduled job.
+restic-operations = []
+# Local execution only, with a separate standing grant for one repository.
+restic-scheduled = ["restic-operations", "restic-readiness"]
+# Human-only recovery evidence, retention previews and scoped local schedules.
+# Does not select the remote transport, a background service or any AI writer.
+restic-assurance = ["restic-scheduled"]
 # Native WinFsp frontend (mount milestone M4), default on Windows. Building it
 # needs WinFsp with its SDK import library (MSVC toolchain) on the Windows build
 # machine; the DLL is delay-loaded, so PCs without WinFsp fall back to WebDAV.

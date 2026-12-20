@@ -35,7 +35,9 @@ pub(crate) fn advance(completed_bytes: u64, transferred_bytes: u64) {
 
 /// Whether a GUI (or other parent) asked for progress events.
 pub(crate) fn enabled() -> bool {
-    !crate::utils::console::machine() && std::env::var_os(PROGRESS_ENV).is_some()
+    !crate::utils::console::machine()
+        && !crate::backup::transfer::quiet()
+        && std::env::var_os(PROGRESS_ENV).is_some()
 }
 
 /// Signals that the operation finished, so the GUI can close its progress bar.

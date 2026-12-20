@@ -9,6 +9,12 @@ mod check_tests;
 mod drill;
 mod local;
 mod model;
+// Reuse the same physical exclusions and snapshot grammar as the backup engine.
+// This does not make a transfer identifier a valid manual backup set name.
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+pub(crate) use local::outside_config;
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+pub(crate) use model::valid_transfer_snapshot;
 mod placement;
 mod receipts;
 mod resume;
@@ -18,6 +24,17 @@ mod run;
 mod sftp_routes;
 #[cfg(test)]
 mod tests;
+/// Exact, explicitly approved deliveries over pinned backup routes. Always
+/// compiled so shared coordinators can consult `quiet()`; every network or
+/// journal-changing operation is gated by `transfer::ENABLED`.
+#[cfg_attr(
+    not(all(
+        feature = "restic-operations",
+        any(target_os = "macos", target_os = "linux")
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod transfer;
 
 use crate::drive_history::export_local::{LocalRoot, PrivateDir};
 use crate::models::Manifest;
@@ -165,7 +182,10 @@ pub(crate) fn is_backup_archive_name(name: &str) -> bool {
         || name
             .strip_prefix("bki-v1-")
             .and_then(|rest| rest.rsplitn(3, '-').nth(2))
-            .is_some_and(|job| model::check_job(job).is_ok() && model::snapshot_id(job, name))
+            .is_some_and(|job| {
+                (model::check_job(job).is_ok() || model::transfer_job(job))
+                    && model::snapshot_id(job, name)
+            })
 }
 
 /// Dispatch and print the observed result (an uncertain commit includes its id).
@@ -452,6 +472,14 @@ fn load_index(
             );
             let snapshot = serde_json::from_slice(&bytes).context("invalid backup index")?;
             model::validate(&snapshot, name, id)?;
+            if store.cancel.is_some() {
+                // A ticket pins the exact bytes, not a parsed value that may
+                // have dropped duplicate or noncanonical keys.
+                ensure!(
+                    serde_json::to_vec(&snapshot)? == bytes,
+                    "noncanonical transfer index"
+                );
+            }
             Ok(snapshot)
         })();
         match result {
@@ -522,6 +550,7 @@ fn restore_entries(
     entries.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
     let mut open: Vec<(String, LocalRoot)> = Vec::new();
     for (path, entry) in entries {
+        transfer::checkpoint(store.cancel)?;
         let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
         while open.last().is_some_and(|(path, _)| path != parent) {
             open.pop();
@@ -613,6 +642,7 @@ fn restore_file(
         return target.install_new(leaf, |_| Ok(()));
     }
     let (_stage, mut file) = recovered_blob(store, name, catalog, scratch, blob)?;
+    transfer::checkpoint(store.cancel)?;
     target.install_new(leaf, move |out| {
         ensure!(
             io::copy(&mut file, out)? == blob.size,

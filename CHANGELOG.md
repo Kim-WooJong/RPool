@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.31.0 — 2026-12-21
+
+- **Move large folders with less waiting.** Prepare local changes as a batch, detect concurrent changes before saving and group folder publication receipts. [Mount monitoring](https://github.com/Kim-WooJong/RPool/blob/v2.31.0/docs/MOUNT.md#reading-the-status-before-unmounting) distinguishes a busy workspace, pending transfers and unpublished metadata. Synchronization is still eventual: a second PC can show partial results. Coordinated tree delivery and device receipts are lab-only.
+- **Local backup and recovery on macOS and Linux.** Use a separately installed, trusted **restic 0.20.0**. Preview and confirm a local backup, [rehearse an exact restore](https://github.com/Kim-WooJong/RPool/blob/v2.31.0/docs/RESTIC_ASSURANCE.md) to a new folder and review the evidence in the Protection center. A snapshot or an authenticated record alone does not prove a restore. Keep a separate backup and independently protected keys.
+- **Review retention without deleting anything.** [Calendar previews](https://github.com/Kim-WooJong/RPool/blob/v2.31.0/docs/RESTIC_RETENTION.md) protect the newest backup and the last successful rehearsal. Space estimates are not guaranteed savings.
+- **Opt-in foreground schedules.** [Scoped jobs](https://github.com/Kim-WooJong/RPool/blob/v2.31.0/docs/RESTIC_SCOPED.md) bind local inputs, UTC windows, expiry and size limits. Use `protection schedule --repo REPO status` for these jobs. Older readiness views cannot read scoped policies. No service is installed, no existing job is converted, and no AI backup writer is enabled.
+- **Compatibility.** Windows keeps restic inspection only. Fixed SFTP delivery, remote recovery and remote verification are not in the downloads. Close workspaces and wait for both uploads and metadata publication before upgrading. No shared drive format change.
+
 ## 2.30.0 — 2026-12-19
 
 - **Use RPool from scripts or an assistant.** Run `rpool assistant capabilities` to discover supported operations. Each request returns one JSON result. Preview incremental folder backups, confirm a plan, check job status, verify an exact snapshot or restore to a new folder. Job IDs and one-use approvals guard against duplicate requests. [CLI guide](https://github.com/Kim-WooJong/RPool/blob/v2.30.0/docs/ASSISTANT_CLI.md).

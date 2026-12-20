@@ -232,20 +232,83 @@ impl VirtualDrive {
         {
             bail!("overlapping directory move");
         }
-        let view = self.view()?;
+        // Acquire leases and the mutation token together. Work on a private
+        // snapshot: a pull can change the namespace even under the core's
+        // exclusive path lock. The local-only fixture seeds bases as it goes.
+        let (view, base) = {
+            let (state, projection, pending) = self.locked_visible()?;
+            let view = self.full_view(&pending, &projection)?;
+            let base = (state.version == 6 && !self.pool_sync_roots.is_empty())
+                .then(|| (state.revision(), state.clone()));
+            (view, base)
+        };
         for (path, intent) in sealed_sources {
             self.require_move_source(view.get(path), intent)?;
         }
         let prefix = format!("{from}/");
         if view
             .keys()
-            .any(|p| p == to || p.starts_with(&format!("{to}/")))
+            .any(|p| !p.starts_with(&prefix) && overlaps(p, to))
         {
             bail!("directory move destination exists");
+        }
+        let quiet = base
+            .as_ref()
+            .map(|(_, s)| s)
+            .filter(|s| s.pending.is_empty());
+        if let Some((_, state)) = &base {
+            let target_prefix = format!("{folded_to}/");
+            // record_deletion keeps an empty parent for a pending unlink.
+            // Reuse only that exact root when its pending path corresponds
+            // to a moving file. Descendants and other spellings still block.
+            let retained_parent = state.pending.iter().any(|intent| {
+                intent.spool.is_none()
+                    && intent.path.strip_prefix(to).is_some_and(|suffix| {
+                        suffix.starts_with('/') && view.contains_key(&format!("{from}{suffix}"))
+                    })
+            });
+            if folded_from != folded_to
+                && state
+                    .directories
+                    .iter()
+                    .map(String::as_str)
+                    .chain(super::super::folders::live_paths(&state.folder_records))
+                    .any(|p| {
+                        let folded = p.to_lowercase();
+                        (folded == folded_to && !(retained_parent && p == to))
+                            || folded.starts_with(&target_prefix)
+                    })
+            {
+                bail!("directory move destination exists");
+            }
         }
         let mut changes = vec![];
         for (name, revision) in view.iter().filter(|(name, _)| name.starts_with(&prefix)) {
             let target = format!("{to}/{}", &name[prefix.len()..]);
+            // This slot is absent, and with no pending intents its only
+            // permissible ancestry is its exact tombstone heads. No spool,
+            // payload, per-file lock or editor baseline is needed.
+            if let (Some(snapshot), Revision::Cloud { id, content }) = (quiet, revision) {
+                let mut destination = Self::draft_intent(&target)?;
+                destination.parents = snapshot.heads_at(&target)?;
+                anyhow::ensure!(
+                    destination
+                        .parents
+                        .iter()
+                        .all(|p| snapshot.events[p].content.is_none()),
+                    "directory move destination has a hidden revision"
+                );
+                let mut deletion = Self::draft_intent(name)?;
+                deletion.event_path = snapshot
+                    .events
+                    .get(id)
+                    .context("missing move source")?
+                    .path
+                    .clone();
+                deletion.parents.push(id.clone());
+                changes.push((name.clone(), destination, deletion, Some(content.clone())));
+                continue;
+            }
             let mut destination = self.move_destination(&target)?;
             let deletion = self.deletion_for(name, revision)?;
             let inline = matches!(revision, Revision::Cloud { .. })
@@ -267,7 +330,14 @@ impl VirtualDrive {
             };
             changes.push((name.clone(), destination, deletion, content));
         }
-        let mut state = self.state.lock().unwrap();
+        let no_pending = quiet.is_some();
+        let (stamp, mut next) = match base {
+            Some(base) => base,
+            None => {
+                let state = self.state.lock().unwrap();
+                (state.revision(), state.clone())
+            }
+        };
         let grouping = if self.move_lineage_enabled()
             && !changes.is_empty()
             && changes.len() <= MAX_MOVE_MEMBERS as usize
@@ -275,7 +345,17 @@ impl VirtualDrive {
         {
             let mut eligible = true;
             for (name, destination, deletion, _) in &changes {
-                eligible &= move_member(&state, name, destination, deletion)?;
+                // The root check above already ruled out every other file
+                // under/above the target, including case variants. A quiet
+                // move uses only the exact revisions of this snapshot.
+                eligible &= if no_pending && folded_from != folded_to {
+                    deletion.event_path == *name && deletion.parents.len() == 1
+                } else {
+                    move_member(&next, name, destination, deletion)?
+                };
+                if !eligible {
+                    break;
+                }
             }
             if eligible {
                 Some((random_id()?, changes.len() as u32))
@@ -285,7 +365,6 @@ impl VirtualDrive {
         } else {
             None
         };
-        let mut next = state.clone();
         // The projected directory list can hide a live record behind a file
         // or another spelling. Move those known heads too, or moving the
         // file away can reveal the old tree again. Match whole components:
@@ -311,28 +390,24 @@ impl VirtualDrive {
                 Some((directory.to_owned(), target))
             })
             .collect();
-        // Retire all source variants before adding targets, also for a
-        // case-only folder move whose source and destination fold together.
-        for directory in directories.keys() {
-            next.remove_folder(directory)?;
-        }
-        for target in directories.values() {
-            next.add_folder(target)?;
-        }
+        anyhow::ensure!(
+            !directories.is_empty() || !changes.is_empty(),
+            "directory move source missing"
+        );
         let mut new_pins = vec![];
         for (name, destination, deletion, content) in changes {
-            let ready = next.settle_move_destination(&destination)?;
+            let ready = next.stage_move_deletions(&destination)?;
             let revision = if let Some(content) = content {
                 anyhow::ensure!(ready, "prepared move destination is no longer ready");
                 let tag = grouping
                     .as_ref()
                     .map(|(op, count)| move_tag(op.clone(), *count, &destination, &deletion));
-                let id = next.commit_tagged(&destination, Some(content.clone()), tag.clone())?;
+                let id = next.stage_move_event(&destination, Some(content.clone()), tag.clone())?;
                 // Commit deletion only if its dependency is already committed.
                 if deletion.depends_on.is_some() {
                     next.pending.push(deletion);
                 } else {
-                    next.commit_tagged(&deletion, None, tag)?;
+                    next.stage_move_event(&deletion, None, tag)?;
                 }
                 Revision::Cloud { id, content }
             } else {
@@ -347,8 +422,23 @@ impl VirtualDrive {
             };
             new_pins.push((name, destination.path, revision));
         }
+        next.relocate_folders(&directories)?;
         super::preserve_parent_directories(&mut next, from)?;
-        next.save(&self.root)?;
+        next.full_projection()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("namespace lock poisoned"))?;
+        if state.revision() != stamp {
+            return Err(anyhow!(crate::mount::fs_core::FsError::Stale));
+        }
+        crate::mount::crash::point("rename.before_namespace_save")?;
+        if let Err(error) = next.save(&self.root) {
+            state.fence_checkpoint_writes();
+            return Err(error.context(
+                "directory move result is uncertain; reopen and inspect before retrying",
+            ));
+        }
         *state = next;
         let mut pins = self.pins.lock().unwrap();
         for (old, new, revision) in new_pins {
@@ -357,6 +447,7 @@ impl VirtualDrive {
         }
         drop(pins);
         drop(state);
+        self.publish.notify();
         self.upload.notify();
         Ok(())
     }

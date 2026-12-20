@@ -2,7 +2,10 @@
 //! traffic counters about once per second into `net-status.json`, appends
 //! the per-minute history and cleans everything up on a clean exit.
 use super::files::{history_dir, status_path, write_json_atomic};
-use super::model::{Backlog, MountEntry, Publication};
+#[cfg(test)]
+use super::model::Backlog;
+use super::model::{MountEntry, Publication};
+use super::observation::{self, ObserveFn, Observed};
 use super::sampler::{PendingItem, Sampler};
 use super::{history, registry};
 use crate::storage::rclone::traffic;
@@ -55,6 +58,8 @@ fn metadata_alert() -> Option<super::model::Alert> {
 }
 
 /// A single observation. Failure must never issue an empty-queue sample.
+/// Cannot say "busy"; the mount uses [`ObserveFn`] instead.
+#[cfg(test)]
 pub(crate) type QueueFn = Box<dyn FnMut() -> Option<(Vec<PendingItem>, Backlog)> + Send>;
 
 /// What a mount tells its monitor.
@@ -88,6 +93,8 @@ pub(crate) struct MountMonitor {
     thread: Option<JoinHandle<()>>,
     /// Status file removed on drop.
     status: PathBuf,
+    /// Busy note removed on drop (see `observation`).
+    busy: PathBuf,
     /// Registry entry file removed on drop; `None` when registration failed.
     entry: Option<PathBuf>,
 }
@@ -99,7 +106,7 @@ impl MountMonitor {
 
     /// Starts the monitor. Monitoring problems never fail the mount; they
     /// are reported on stderr.
-    pub(crate) fn start(spec: Spec, queue: QueueFn) -> Self {
+    pub(crate) fn start(spec: Spec, observe: ObserveFn) -> Self {
         let started = traffic::now_unix();
         let workspace = std::path::absolute(&spec.workspace).unwrap_or(spec.workspace.clone());
         let entry = MountEntry {
@@ -120,11 +127,11 @@ impl MountMonitor {
                 None
             }
         };
-        Self::start_with(spec, workspace, started, queue, entry, TICK)
+        Self::start_with_observed(spec, workspace, started, observe, entry, TICK)
     }
 
-    /// Spawns the monitor thread with an explicit registry entry and tick
-    /// (used by `start` and by tests).
+    /// `start_with_observed` for an observer that cannot report `Busy`.
+    #[cfg(test)]
     pub(crate) fn start_with(
         spec: Spec,
         workspace: PathBuf,
@@ -133,8 +140,29 @@ impl MountMonitor {
         entry: Option<PathBuf>,
         tick: Duration,
     ) -> Self {
+        Self::start_with_observed(
+            spec,
+            workspace,
+            started,
+            observation::from_queue(queue),
+            entry,
+            tick,
+        )
+    }
+
+    /// Spawns the monitor thread with an explicit registry entry and tick
+    /// (used by `start` and by tests).
+    pub(crate) fn start_with_observed(
+        spec: Spec,
+        workspace: PathBuf,
+        started: u64,
+        observe: ObserveFn,
+        entry: Option<PathBuf>,
+        tick: Duration,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let status = status_path(&workspace);
+        let busy = observation::busy_path(&workspace);
         let flag = stop.clone();
         let mount_id = entry
             .as_deref()
@@ -146,13 +174,14 @@ impl MountMonitor {
         }
         let thread = std::thread::Builder::new()
             .name("rpool-monitor".into())
-            .spawn(move || run(spec, &workspace, started, queue, &flag, tick, mount_id))
+            .spawn(move || run_observed(spec, &workspace, started, observe, &flag, tick, mount_id))
             .map_err(|error| eprintln!("Mount monitor unavailable: {error}"))
             .ok();
         Self {
             stop,
             thread,
             status,
+            busy,
             entry,
         }
     }
@@ -165,6 +194,7 @@ impl Drop for MountMonitor {
             let _ = thread.join();
         }
         let _ = std::fs::remove_file(&self.status);
+        let _ = std::fs::remove_file(&self.busy);
         if let Some(entry) = &self.entry {
             let _ = std::fs::remove_file(entry);
         }
@@ -195,13 +225,40 @@ fn mtime(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// Monitor loop: per tick, samples traffic and queue, writes the status file
-/// and history, prunes old history hourly; flushes history on stop.
+/// Test adapter for observers that can only be ready or unavailable.
+#[cfg(test)]
 fn run(
     spec: Spec,
     workspace: &Path,
     started: u64,
-    mut queue: QueueFn,
+    queue: QueueFn,
+    stop: &AtomicBool,
+    tick: Duration,
+    mount_id: Option<String>,
+) {
+    run_observed(
+        spec,
+        workspace,
+        started,
+        observation::from_queue(queue),
+        stop,
+        tick,
+        mount_id,
+    );
+}
+
+/// Monitor loop: per tick, samples traffic and queue, writes the status file
+/// and history, prunes old history hourly; flushes history on stop.
+///
+/// A busy namespace (a long writer holds its lock) is not a sample: the
+/// status file is left exactly as the last valid tick wrote it, so it ages
+/// and fails closed for every reader, a side note says why, and traffic
+/// history keeps accumulating. Only a poisoned namespace ends the loop.
+fn run_observed(
+    spec: Spec,
+    workspace: &Path,
+    started: u64,
+    mut observe: ObserveFn,
     stop: &AtomicBool,
     tick: Duration,
     mount_id: Option<String>,
@@ -212,6 +269,13 @@ fn run(
     let mut next_prune = 0;
     let mut next_backends = 0;
     let mut reported = false;
+    // The last queue actually read. While busy it only keeps the sampler's
+    // clocks (first sighting, stall alert) going; it is never published.
+    let mut held: Vec<PendingItem> = Vec::new();
+    // `updated_unix` of the newest status this run wrote successfully.
+    let mut published: Option<u64> = None;
+    // Start of the current uninterrupted busy period.
+    let mut busy_since: Option<u64> = None;
     loop {
         let now = traffic::now_unix();
         if !sampler.has_backends() && now >= next_backends {
@@ -225,34 +289,57 @@ fn run(
             .iter()
             .map(|remote| traffic::snapshot_at(remote, now))
             .collect();
-        let Some((pending, unpublished)) = queue() else {
-            // A poisoned namespace is not a transient empty queue. Stop sampling
-            // and invalidate this transient observation, not the durable state.
-            let _ = write_json_atomic(&status, &Option::<()>::None);
-            let _ = history::append(&history, &sampler.flush());
-            eprintln!("Mount status unavailable: cannot sample the local namespace");
-            break;
+        let result = match observe() {
+            Observed::Unavailable => {
+                // A poisoned namespace is not a transient empty queue. Stop sampling
+                // and invalidate this transient observation, not the durable state.
+                let _ = write_json_atomic(&status, &Option::<()>::None);
+                observation::clear_busy(workspace);
+                let _ = history::append(&history, &sampler.flush());
+                eprintln!("Mount status unavailable: cannot sample the local namespace");
+                break;
+            }
+            Observed::Busy => {
+                let since = *busy_since.get_or_insert(now);
+                let (_, points) = sampler.sample(now, &counters, &held, last_sync(), mtime);
+                let noted = match &mount_id {
+                    Some(id) => observation::note_busy(workspace, id, now, since, published),
+                    None => Ok(()),
+                };
+                noted.and(history::append(&history, &points))
+            }
+            Observed::Ready(pending, unpublished) => {
+                let (mut net, points) =
+                    sampler.sample(now, &counters, &pending, last_sync(), mtime);
+                net.publication = mount_id.as_ref().map(|id| Publication {
+                    mount_id: id.clone(),
+                    control_key: spec.control_key.clone(),
+                    unpublished,
+                });
+                if net.publication.is_some() {
+                    net.performance = spec.performance.as_ref().map(|meter| meter.snapshot());
+                    net.reception = spec.reception.as_ref().and_then(|(tracker, interval)| tracker.snapshot(*interval));
+                    net.phase_timing = spec.reception.as_ref()
+                        .and_then(|(tracker, _)| super::phase::meter(tracker))
+                        .map(|meter| meter.snapshot());
+                }
+                net.alerts.extend(metadata_alert());
+                net.alerts
+                    .extend(super::upload_limit::current(now, sampler.remotes()));
+                let mut result = write_json_atomic(&status, &net);
+                if result.is_ok() {
+                    published = Some(now);
+                    result = history::append(&history, &points);
+                }
+                // Status first, note second: a reader never sees "busy" next to
+                // a newer status, and a missing note never hides a held sample.
+                if busy_since.take().is_some() {
+                    observation::clear_busy(workspace);
+                }
+                held = pending;
+                result
+            }
         };
-        let (mut net, points) = sampler.sample(now, &counters, &pending, last_sync(), mtime);
-        net.publication = mount_id.as_ref().map(|id| Publication {
-            mount_id: id.clone(),
-            control_key: spec.control_key.clone(),
-            unpublished,
-        });
-        if net.publication.is_some() {
-            net.performance = spec.performance.as_ref().map(|meter| meter.snapshot());
-            net.reception = spec.reception.as_ref().and_then(|(tracker, interval)| tracker.snapshot(*interval));
-            net.phase_timing = spec.reception.as_ref()
-                .and_then(|(tracker, _)| super::phase::meter(tracker))
-                .map(|meter| meter.snapshot());
-        }
-        net.alerts.extend(metadata_alert());
-        net.alerts
-            .extend(super::upload_limit::current(now, sampler.remotes()));
-        let mut result = write_json_atomic(&status, &net);
-        if result.is_ok() {
-            result = history::append(&history, &points);
-        }
         if now >= next_prune {
             let _ = history::prune(&history, now);
             next_prune = now + PRUNE_EVERY;
@@ -276,6 +363,9 @@ fn run(
         }
     }
 }
+
+#[cfg(test)]
+mod busy_tests;
 
 #[cfg(test)]
 mod tests {

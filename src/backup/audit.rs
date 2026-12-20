@@ -86,17 +86,28 @@ pub(super) fn check_payloads(
         id,
         catalog.indices.get(id).context("snapshot unavailable")?,
     )?;
-    let (files, bytes) = summary(&snapshot)?;
+    check_snapshot_payloads(store, &snapshot, &scratch, Some(catalog))
+}
+
+/// Verify the very index already checked by the caller, without a second lookup.
+pub(super) fn check_snapshot_payloads(
+    store: &Store<'_>,
+    snapshot: &Snapshot,
+    scratch: &PrivateDir,
+    mut catalog: Option<Catalog>,
+) -> Result<Report> {
+    let (files, bytes) = summary(snapshot)?;
     let mut seen = BTreeSet::new();
-    let mut catalog = Some(catalog);
     for entry in snapshot.entries.values() {
+        transfer::checkpoint(store.cancel)?;
         let Entry::File(blob) = entry else { continue };
         let Some(archive) = &blob.archive else {
             continue;
         };
         // model::validate ensures one canonical (length,hash) per archive ID.
         if seen.insert(archive.as_str()) {
-            let (_stage, _verified) = recovered_blob(store, name, &mut catalog, &scratch, blob)?;
+            let (_stage, _verified) =
+                recovered_blob(store, &snapshot.job, &mut catalog, scratch, blob)?;
         }
     }
     Ok(Report {
@@ -104,7 +115,7 @@ pub(super) fn check_payloads(
         directories: snapshot.entries.len() - files,
         bytes,
         blobs: seen.len(),
-        digest: super::check::inventory_digest(&snapshot),
+        digest: super::check::inventory_digest(snapshot),
     })
 }
 

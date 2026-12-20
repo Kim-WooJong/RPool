@@ -104,7 +104,14 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin rpool --bin rpool-gui
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux|macOS) features=(--features restic-assurance) ;;
+            Windows) features=() ;;
+            *) exit 1 ;;
+          esac
+          cargo build --release --locked --target ${{ matrix.target }} --bin rpool --bin rpool-gui "${features[@]}"
 
       - name: Package
         shell: bash

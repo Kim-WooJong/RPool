@@ -42,7 +42,7 @@ fn folded(path: &Path) -> PathBuf {
 }
 
 /// Uses component boundaries, not filename prefixes.
-fn inside(path: &Path, tree: &Path) -> bool {
+pub(super) fn inside(path: &Path, tree: &Path) -> bool {
     folded(path).starts_with(folded(tree))
 }
 
@@ -172,7 +172,7 @@ pub(super) struct Selection {
     secret: Pin,
     /// Local-only restic repository.
     repository: LocalRoot,
-    /// Only preview accepts a source.
+    /// Only preview and approved local capture accept a source.
     source: Option<LocalRoot>,
     /// Non-secret metadata fingerprint, never a restore or authentication proof.
     before: blake3::Hash,
@@ -183,8 +183,21 @@ impl Selection {
     pub(super) fn open(req: &Request, cancel: &AtomicBool) -> Result<Self, Problem> {
         let executable = Pin::open(&req.executable).map_err(|_| Problem::Binary)?;
         let repository = root(&req.repository).map_err(|_| Problem::Path)?;
+        if matches!(
+            req.action,
+            Action::Backup { .. }
+                | Action::Restore { .. }
+                | Action::PoolPlan { .. }
+                | Action::PoolSend { .. }
+                | Action::PoolResume { .. }
+        ) {
+            crate::backup::transfer::outside_config(repository.path(), repository.path())
+                .map_err(|_| Problem::Path)?;
+        }
         let source = match &req.action {
-            Action::Preview { source } => Some(root(source).map_err(|_| Problem::Path)?),
+            Action::Preview { source } | Action::Backup { source, .. } => {
+                Some(root(source).map_err(|_| Problem::Path)?)
+            }
             _ => None,
         };
         let secret = Pin::open(&req.password_file).map_err(|_| Problem::Password)?;
@@ -238,6 +251,62 @@ impl Selection {
         tmp.private_dir().map_err(|_| Problem::Path)
     }
 
+    /// Repository root held for this selection's lifetime.
+    pub(super) fn repository(&self) -> &LocalRoot {
+        &self.repository
+    }
+
+    /// Only preview and local backup own a source handle.
+    pub(super) fn source(&self) -> Result<&LocalRoot, Problem> {
+        self.source.as_ref().ok_or(Problem::Path)
+    }
+
+    /// Bind the user's approval to the generation and the actual selections,
+    /// never to password bytes. The source content digest is added separately.
+    pub(super) fn binding(&self, req: &Request) -> Result<blake3::Hasher, Problem> {
+        let mut h = blake3::Hasher::new_derive_key("RPool restic local approval v1");
+        h.update(self.before.as_bytes());
+        h.update(req.sha256.to_ascii_lowercase().as_bytes());
+        let source = self.source()?;
+        let spelling = match &req.action {
+            Action::Preview { source } | Action::Backup { source, .. } => source.as_path(),
+            _ => return Err(Problem::Consent),
+        };
+        for (name, handle) in [
+            (req.executable.as_path(), &self.executable.file),
+            (req.password_file.as_path(), &self.secret.file),
+            (req.repository.as_path(), self.repository.directory()),
+            (spelling, source.directory()),
+        ] {
+            let (dev, ino) = identity(handle).map_err(|_| Problem::Path)?;
+            h.update(&dev.to_le_bytes());
+            h.update(&ino.to_le_bytes());
+            h.update(name.as_os_str().as_encoded_bytes());
+            h.update(&[0]);
+        }
+        Ok(h)
+    }
+
+    /// Reject a restoration into the repository or into an existing name.
+    pub(super) fn unused_output(&self, to: &Path) -> Result<LocalRoot, Problem> {
+        let parent = new_parent(to)?;
+        if inside(parent.path(), self.repository.path())
+            || inside(&self.secret.path(), to)
+            || inside(&self.executable.path(), to)
+        {
+            return Err(Problem::Path);
+        }
+        Ok(parent)
+    }
+
+    /// Require the original metadata generation for all read-only steps.
+    pub(super) fn unchanged(&self, cancel: &AtomicBool) -> Result<(), Problem> {
+        if inventory::observe(&self.repository, cancel)? != self.before {
+            return Err(Problem::Busy);
+        }
+        Ok(())
+    }
+
     /// Use an already-opened, checked handle as stdin; never pass a credential path to restic.
     pub(super) fn password(&self) -> Result<File, Problem> {
         let file = self.secret.current().map_err(|_| Problem::Password)?;
@@ -267,11 +336,58 @@ impl Selection {
         if let super::Data::Snapshots { entries } = data {
             inventory::require_listing(&self.repository, entries, cancel)?;
         }
-        if inventory::observe(&self.repository, cancel)? != self.before {
-            return Err(Problem::Busy);
-        }
+        self.unchanged(cancel)?;
         self.recheck(req, cancel)?;
         self.password()?;
         Ok(())
     }
+}
+
+/// Inspect but never create a requested final name. Installation is separately exclusive.
+pub(super) fn new_parent(to: &Path) -> Result<LocalRoot, Problem> {
+    safe::plain(to).map_err(|_| Problem::Path)?;
+    let leaf = to
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Problem::Path)?;
+    crate::mount::namespace::valid_path(leaf).map_err(|_| Problem::Path)?;
+    let dir = root(to.parent().ok_or(Problem::Path)?).map_err(|_| Problem::Path)?;
+    // A restore must not turn the transfer-only copy or its wrapper into a
+    // mutable workspace. Also reject a destination nested under its payload.
+    if super::schedule::frozen(to)? || dir.path().ancestors().any(|p| {
+        p.file_name().is_some_and(|name| name.eq_ignore_ascii_case("rpool-frozen-repo-v1"))
+    }) {
+        return Err(Problem::Path);
+    }
+    crate::backup::transfer::outside_config(&dir.path().join(leaf), dir.path())
+        .map_err(|_| Problem::Path)?;
+    if safe::metadata(to).map_err(|_| Problem::Path)?.is_some() {
+        return Err(Problem::Path);
+    }
+    dir.check_path().map_err(|_| Problem::Path)?;
+    Ok(dir)
+}
+
+/// A recovery destination does not yet exist; check all other inputs before
+/// the first remote read and run the regular selection checks after recovery.
+pub(super) fn preflight_recovery(req: &Request, cancel: &AtomicBool) -> Result<LocalRoot, Problem> {
+    let parent = new_parent(&req.repository)?;
+    let tool = Pin::open(&req.executable).map_err(|_| Problem::Binary)?;
+    tool.executable(&req.sha256, cancel)?;
+    let secret = Pin::open(&req.password_file).map_err(|_| Problem::Password)?;
+    safe::owner_only(&secret.file, false).map_err(|_| Problem::Password)?;
+    if !(1..=4096).contains(&secret.size) {
+        return Err(Problem::Password);
+    }
+    let temporary = user_temp_dir()
+        .and_then(|p| LocalRoot::open(&p))
+        .map_err(|_| Problem::Path)?;
+    #[cfg(target_os = "macos")]
+    parent
+        .check_staging_volume(&temporary)
+        .map_err(|_| Problem::Path)?;
+    let work = temporary.private_dir().map_err(|_| Problem::Path)?;
+    let version = super::process::version(req, work.path(), cancel)?;
+    super::report::version(&version.0)?;
+    Ok(parent)
 }

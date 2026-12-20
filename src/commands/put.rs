@@ -202,6 +202,7 @@ fn put_source(
 ) -> Result<()> {
     ensure_positive(workers, "workers")?;
     let fixed = storage.uses_fixed_backup();
+    let quiet = fixed && crate::backup::transfer::quiet();
     if fixed {
         ensure!(
             (placement == Placement::RoundRobin && fixed_assign.is_none())
@@ -277,7 +278,9 @@ fn put_source(
                 plan_path.display()
             );
         }
-        eprintln!("[resume] using upload plan: {}", plan_path.display());
+        if !quiet {
+            eprintln!("[resume] using upload plan: {}", plan_path.display());
+        }
         if fixed {
             validate_fixed_plan(&plan)?;
         } else {
@@ -319,8 +322,10 @@ fn put_source(
     };
     let shard_size = plan.shard_size;
 
-    if let Some(coding) = &plan.coding {
-        warn_plan_failure_domains(&plan, coding);
+    if !quiet {
+        if let Some(coding) = &plan.coding {
+            warn_plan_failure_domains(&plan, coding);
+        }
     }
 
     // No journal yet: nothing of this archive was written by an earlier try.
@@ -328,7 +333,9 @@ fn put_source(
     let mut upload_journal = load_or_create_upload_journal(&journal_path, &plan)?;
     let invalidated = validate_upload_journal(storage, &snapshot_path, &plan, &mut upload_journal)?;
     if invalidated > 0 {
-        eprintln!("[resume] invalidated {invalidated} stale upload journal entries");
+        if !quiet {
+            eprintln!("[resume] invalidated {invalidated} stale upload journal entries");
+        }
         save_json_atomic(&journal_path, &upload_journal)?;
     }
     let completed_indexes: BTreeSet<u32> = upload_journal.completed.keys().copied().collect();
@@ -345,13 +352,15 @@ fn put_source(
         .filter(|s| s.kind == ShardKind::Parity)
         .count();
 
-    eprintln!(
-        "[put] {} bytes -> {} data + {} parity shards, {} workers",
-        source_size,
-        data_plan.len(),
-        parity_count,
-        workers
-    );
+    if !quiet {
+        eprintln!(
+            "[put] {} bytes -> {} data + {} parity shards, {} workers",
+            source_size,
+            data_plan.len(),
+            parity_count,
+            workers
+        );
+    }
 
     let shared_journal = Arc::new(Mutex::new(upload_journal));
     let mut jobs: Vec<UploadJob> = data_plan.into_iter().map(UploadJob::Data).collect();
@@ -509,7 +518,9 @@ fn put_source(
     }
     let publication = crate::manifest::publication_remotes(&manifest, &remotes, placement);
     for dst in replicate_manifest_with_storage(storage, &manifest, &publication, retries)? {
-        eprintln!("[manifest] {dst}");
+        if !quiet {
+            eprintln!("[manifest] {dst}");
+        }
     }
 
     if !storage.tracks_writes() {
@@ -521,6 +532,9 @@ fn put_source(
         }
     }
 
+    if quiet {
+        return Ok(());
+    }
     println!("manifest={}", local_manifest.display());
     println!("archive_id={archive_id}");
     if let Some(pool_name) = pool_name {

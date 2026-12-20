@@ -1,12 +1,16 @@
 //! One observation of this workspace's intent queue and publication receipts.
 //! No remote I/O, projections, or decisions about cleanup/stop are made here.
+use super::state_lock::{Probe, StateGuard};
 use super::{Namespace, VirtualDrive};
 use crate::monitor::model::{Backlog, QueueOperation};
+use crate::monitor::observation::{ObserveFn, Observed};
+#[cfg(test)]
 use crate::monitor::runtime::QueueFn;
 use crate::monitor::sampler::PendingItem;
 use crate::mount::{folders, shared_model::Event};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 /// The five copy-on-write collections and device are the complete inputs to
 /// the count. Weak keys invalidate on mutation without keeping old maps alive
@@ -42,61 +46,96 @@ impl ReceiptKey {
     }
 }
 
+/// Longest the monitor thread polls for the namespace lock per tick. A
+/// writer holding it longer is reported as busy, never waited for.
+const GRACE: Duration = Duration::from_millis(20);
+
+/// Reads the queue and counts from a held namespace guard. Only cheap clones
+/// happen under the lock; the receipt count is walked after releasing it.
+fn read(
+    drive: &VirtualDrive,
+    cached: &mut Option<(ReceiptKey, Backlog)>,
+    state: StateGuard<'_>,
+) -> (Vec<PendingItem>, Backlog) {
+    let pending = state
+        .pending
+        .iter()
+        .map(|intent| PendingItem {
+            id: intent.id.clone(),
+            path: intent.path.clone(),
+            operation: if intent.spool.is_some() {
+                QueueOperation::Write
+            } else {
+                QueueOperation::Delete
+            },
+            size: intent.size,
+            spool: intent.spool.as_ref().map(|_| drive.spool_path(intent)),
+        })
+        .collect();
+    if let Some((_, backlog)) = cached.as_ref().filter(|(key, _)| key.matches(&state)) {
+        return (pending, *backlog);
+    }
+    // The maps/sets are copy-on-write. Release the namespace lock before
+    // walking history and retain only counts between ticks.
+    let key = ReceiptKey::new(&state);
+    let events = state.events.clone();
+    let receipts = state.committed_intents.clone();
+    let published = state.published.clone();
+    let folders = state.folder_records.clone();
+    let folders_published = state.folders_published.clone();
+    drop(state);
+
+    // A direct import has no intent. Conversely a commit receipt can outlive
+    // a device change. A single event witnessed both ways counts only once.
+    let local = events
+        .iter()
+        .filter(|(_, event)| event.device == key.device)
+        .map(|(id, _)| id);
+    let files: HashSet<_> = receipts
+        .values()
+        .chain(local)
+        .filter(|id| !published.contains(*id))
+        .collect();
+    let folder_changes = folders
+        .iter()
+        .filter(|(id, folder)| folder.device == key.device && !folders_published.contains(*id))
+        .count();
+    let backlog = Backlog {
+        file_changes: files.len() as u64,
+        folder_changes: folder_changes as u64,
+    };
+    *cached = Some((key, backlog));
+    (pending, backlog)
+}
+
+/// Blocking observer with the old `Option` contract: kept for tests of the
+/// observation itself. The mount uses [`observe`].
+#[cfg(test)]
 pub(super) fn observer(drive: Arc<VirtualDrive>) -> QueueFn {
     let mut cached: Option<(ReceiptKey, Backlog)> = None;
     Box::new(move || {
         let state = drive.state.lock().ok()?;
-        let pending = state
-            .pending
-            .iter()
-            .map(|intent| PendingItem {
-                id: intent.id.clone(),
-                path: intent.path.clone(),
-                operation: if intent.spool.is_some() {
-                    QueueOperation::Write
-                } else {
-                    QueueOperation::Delete
-                },
-                size: intent.size,
-                spool: intent.spool.as_ref().map(|_| drive.spool_path(intent)),
-            })
-            .collect();
-        if let Some((_, backlog)) = cached.as_ref().filter(|(key, _)| key.matches(&state)) {
-            return Some((pending, *backlog));
-        }
-        // The maps/sets are copy-on-write. Release the namespace lock before
-        // walking history and retain only counts between ticks.
-        let key = ReceiptKey::new(&state);
-        let events = state.events.clone();
-        let receipts = state.committed_intents.clone();
-        let published = state.published.clone();
-        let folders = state.folder_records.clone();
-        let folders_published = state.folders_published.clone();
-        drop(state);
-
-        // A direct import has no intent. Conversely a commit receipt can outlive
-        // a device change. A single event witnessed both ways counts only once.
-        let local = events
-            .iter()
-            .filter(|(_, event)| event.device == key.device)
-            .map(|(id, _)| id);
-        let files: HashSet<_> = receipts
-            .values()
-            .chain(local)
-            .filter(|id| !published.contains(*id))
-            .collect();
-        let folder_changes = folders
-            .iter()
-            .filter(|(id, folder)| folder.device == key.device && !folders_published.contains(*id))
-            .count();
-        let backlog = Backlog {
-            file_changes: files.len() as u64,
-            folder_changes: folder_changes as u64,
-        };
-        cached = Some((key, backlog));
-        Some((pending, backlog))
+        Some(read(&drive, &mut cached, state))
     })
 }
+
+/// Monitor observer: one bounded `try_lock` per call. A held namespace is
+/// `Busy` (the monitor keeps running and publishes nothing new), a poisoned
+/// one `Unavailable` (the monitor stops, as before).
+pub(super) fn observe(drive: Arc<VirtualDrive>) -> ObserveFn {
+    let mut cached: Option<(ReceiptKey, Backlog)> = None;
+    Box::new(move || match drive.state.probe(GRACE) {
+        Probe::Ready(state) => {
+            let (pending, backlog) = read(&drive, &mut cached, state);
+            Observed::Ready(pending, backlog)
+        }
+        Probe::Busy => Observed::Busy,
+        Probe::Poisoned => Observed::Unavailable,
+    })
+}
+
+#[cfg(test)]
+mod busy_tests;
 
 #[cfg(test)]
 mod tests {

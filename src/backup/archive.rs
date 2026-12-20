@@ -29,6 +29,8 @@ pub(super) struct Store<'a> {
     #[cfg(all(windows, feature = "windows-strict-backup"))]
     source_pin: Option<super::LocalRoot>,
     quota_placement: Option<super::placement::StrictPlacement>,
+    /// Present only for the cancellable, single-attempt transfer facade.
+    pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// Snapshot archive locations by stable id, including known relocated copies.
@@ -63,6 +65,7 @@ impl<'a> Store<'a> {
             #[cfg(all(windows, feature = "windows-strict-backup"))]
             source_pin: None,
             quota_placement: None,
+            cancel: None,
         })
     }
 
@@ -164,6 +167,60 @@ impl<'a> Store<'a> {
         Ok(store)
     }
 
+    /// Pinned SFTP routes for a repository transfer only (never Windows, never a
+    /// legacy rclone fallback). `before_connect` sees the final binding, so the
+    /// caller can compare its already locked journal before any SSH connection.
+    pub fn for_transfer(
+        rclone: &'a str,
+        pool: &str,
+        path: &Path,
+        cancel: &'a std::sync::atomic::AtomicBool,
+        before_connect: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<Self> {
+        ensure!(
+            super::transfer::ENABLED && cfg!(any(target_os = "macos", target_os = "linux")),
+            "repository transfers are unavailable in this build"
+        );
+        let mut store = Self::new(rclone, pool)?;
+        store.cancel = Some(cancel);
+        super::transfer::checkpoint(store.cancel)?;
+        ensure!(
+            matches!(
+                store.options.placement,
+                Placement::RoundRobin | Placement::FreeRatioUnbounded
+            ),
+            "strict SFTP backup requires round-robin or free-ratio-unbounded placement"
+        );
+        store.context.check_strict_sftp_environment()?;
+        let config = store
+            .context
+            .fresh_config_dump(store.reader().operation_context())?;
+        if store.options.placement == Placement::FreeRatioUnbounded {
+            store.quota_placement = Some(super::placement::StrictPlacement::new(
+                &config,
+                &store.options.remotes,
+            )?);
+        }
+        let remotes = store.options.remotes.clone();
+        let reader = super::sftp_routes::load(path, &remotes, &config, |binding, _trust| {
+            store.bindings = Some(binding.to_owned());
+            super::transfer::checkpoint(store.cancel)?;
+            before_connect(&store)
+        })?;
+        store.storage = StorageWriter::fixed_backup(reader)?;
+        super::transfer::checkpoint(store.cancel)?;
+        Ok(store)
+    }
+
+    /// Override attempts, not the immutable configured policy used for binding.
+    fn attempts(&self) -> u32 {
+        if self.cancel.is_some() {
+            1
+        } else {
+            self.options.retries
+        }
+    }
+
     /// Strict runs never adopt old mutable-route journals.
     pub fn journal_version(&self) -> u32 {
         if self.bindings.is_some() {
@@ -216,6 +273,7 @@ impl<'a> Store<'a> {
 
     /// Finish the exact already prepared manifest, or prepare it with the usual upload path.
     pub fn put_resumable(&self, input: &Path, id: &str, size: u64, hash: &str) -> Result<()> {
+        super::transfer::checkpoint(self.cancel)?;
         let saved = crate::utils::append_suffix(input, ".rpool.json");
         match std::fs::symlink_metadata(&saved) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.put(input, id),
@@ -246,6 +304,7 @@ impl<'a> Store<'a> {
                     &self.options.remotes,
                     self.options.placement,
                 );
+                super::transfer::checkpoint(self.cancel)?;
                 crate::manifest::replicate_manifest_with_storage(
                     &self.storage,
                     &manifest,
@@ -315,7 +374,7 @@ impl<'a> Store<'a> {
                 options.shard_mib,
                 options.workers,
                 options.placement,
-                options.retries,
+                self.attempts(),
                 options.data_shards,
                 options.parity_shards,
                 id.to_owned(),
@@ -331,7 +390,7 @@ impl<'a> Store<'a> {
             options.shard_mib,
             options.workers,
             options.placement,
-            options.retries,
+            self.attempts(),
             options.data_shards,
             options.parity_shards,
             Some(id.to_owned()),
@@ -341,13 +400,14 @@ impl<'a> Store<'a> {
 
     /// Hydrate a scoped manifest into a private staging file using the normal shard verifier.
     pub fn get(&self, manifest: &Manifest, output: &Path) -> Result<()> {
+        super::transfer::checkpoint(self.cancel)?;
         self.check_manifest(manifest)?;
         crate::commands::get_manifest_with_storage(
             self.reader(),
             manifest,
             output,
             self.options.workers,
-            self.options.retries,
+            self.attempts(),
         )
     }
 
@@ -355,6 +415,7 @@ impl<'a> Store<'a> {
     pub fn reusable(&self, manifest: &Manifest, expected_hash: &str) -> Result<bool> {
         let mut hash = blake3::Hasher::new();
         for shard in &manifest.shards {
+            super::transfer::checkpoint(self.cancel)?;
             let result = match shard.kind {
                 crate::models::ShardKind::Data => self.reader().verified_read(shard, &mut hash),
                 crate::models::ShardKind::Parity => self.reader().verify_unchanged(shard),
@@ -376,6 +437,7 @@ impl<'a> Store<'a> {
         let mut failures = Vec::new();
         let mut listed = 0;
         for remote in &self.options.remotes {
+            super::transfer::checkpoint(self.cancel)?;
             let items = if self.bindings.is_some() {
                 self.reader().fixed_root_directories(remote)
             } else {
@@ -411,8 +473,10 @@ impl<'a> Store<'a> {
             "cannot establish the backup catalog: {}",
             failures.join("; ")
         );
-        for failure in failures {
-            eprintln!("[backup] incomplete catalog: {failure}");
+        if self.cancel.is_none() {
+            for failure in failures {
+                eprintln!("[backup] incomplete catalog: {failure}");
+            }
         }
         let mut catalog = Catalog::default();
         for (physical_id, roots) in locations {
@@ -432,7 +496,9 @@ impl<'a> Store<'a> {
                 Ok(None) => continue,
                 Err(error) if strict => return Err(error),
                 Err(error) => {
-                    eprintln!("[backup] incomplete catalog: {error:#}");
+                    if self.cancel.is_none() {
+                        eprintln!("[backup] incomplete catalog: {error:#}");
+                    }
                     continue;
                 }
             };
@@ -508,6 +574,7 @@ impl<'a> Store<'a> {
     ) -> Result<Option<Manifest>> {
         let mut errors = Vec::new();
         for root in roots {
+            super::transfer::checkpoint(self.cancel)?;
             let address = remote_join(root, &format!("{physical_id}/manifest.json"));
             match self.reader().read_optional_metadata(&address) {
                 Ok(Some(bytes)) => {

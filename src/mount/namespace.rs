@@ -9,6 +9,7 @@ use crate::prelude::*;
 pub(crate) use shared::Shared;
 
 mod copy_target;
+mod directory_move;
 mod foreground;
 mod journal;
 mod shared;
@@ -1034,6 +1035,20 @@ impl Namespace {
         content: Option<Content>,
         moved: Option<shared_model::MoveTag>,
     ) -> Result<String> {
+        let id = self.stage_move_event(intent, content, moved)?;
+        self.resolved_shared()?;
+        Ok(id)
+    }
+
+    /// Only for a private candidate. The caller must validate/project the
+    /// completed batch before saving or exposing it. Receipts are available
+    /// immediately to later members, but intermediate projections are not.
+    pub(in crate::mount) fn stage_move_event(
+        &mut self,
+        intent: &Intent,
+        content: Option<Content>,
+        moved: Option<shared_model::MoveTag>,
+    ) -> Result<String> {
         let event = Event {
             version: if moved.is_some() {
                 shared_model::MOVE_EVENT_VERSION
@@ -1063,13 +1078,13 @@ impl Namespace {
         self.committed_intents.insert(intent.id.clone(), id.clone());
         // Generic DAV clients do not report native editor lifetimes. Do not
         // advance a conservative observed baseline merely because another PUT committed.
-        // The projection is cached for the save that follows.
-        self.resolved_shared()?;
         Ok(id)
     }
 }
 
 #[cfg(test)]
 mod bench_tests;
+#[cfg(test)]
+mod directory_move_tests;
 #[cfg(test)]
 mod journal_tests;

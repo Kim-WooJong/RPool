@@ -1,6 +1,10 @@
 # Inspect a local restic repository
 
-**Read-only since 2.29.0.** This is a bridge to a separately installed, trusted **restic 0.20.0** executable. It is not the [RPool folder backup format](PC_FOLDER_BACKUP.md). It neither installs restic nor requires a pool, a mount or rclone. Nothing is shared with native backup receipts, the protection score or a scheduler.
+For local operator workflows, see [recovery evidence and rehearsal](RESTIC_ASSURANCE.md), [retention preview](RESTIC_RETENTION.md) and [scoped local scheduling](RESTIC_SCOPED.md). The macOS and Linux downloads include them; they require an explicit action. Windows and plain Cargo builds remain inspection-only.
+
+**Restic is installed separately.** This is a bridge to a separately installed, trusted **restic 0.20.0** executable. It is not the [RPool folder backup format](PC_FOLDER_BACKUP.md). Inspection neither installs restic nor requires a pool, a mount or rclone. It does not contribute to native backup receipts or the protection score.
+
+The macOS and Linux downloads cover [manual operations](RESTIC_OPERATIONS.md), [dedicated local schedules](RESTIC_SCHEDULE.md), [read-only status](RESTIC_READINESS.md) and local recovery. [Remote recovery on a clean profile](RESTIC_RECOVERY.md) requires a separate development build. The assistant's restic interface remains inspection-only even in those builds; it cannot authorize a save, enroll a job or access a recovery key.
 
 On Windows, listing and checks are available, but preview is not. [restic 0.20.0 rejects device filtering on Windows](https://github.com/restic/restic/blob/v0.20.0/internal/archiver/exclude.go). RPool does not silently omit `--one-file-system`.
 

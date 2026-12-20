@@ -5,7 +5,11 @@ use std::path::PathBuf;
 
 pub(crate) mod assistant;
 mod files;
-/// Local-only checks using a user-selected external restic executable.
+/// Optional, local evidence readers. No background tasks or storage mutations.
+#[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod readiness;
+/// Local checks using a user-selected external restic executable. Writers,
+/// the scheduler and pool transfers exist only in explicit development builds.
 pub(crate) mod restic;
 mod trend;
 
@@ -18,9 +22,30 @@ pub(crate) struct Args {
 }
 
 impl Args {
-    /// Only this subcommand bypasses the pool lease and never uses pool configuration.
+    /// Local inspections need neither a pool lease nor command history. Gated
+    /// restic writers, the scheduler, recovery and plan retirement acquire the
+    /// location lease themselves, in their own lock order, for CLI and GUI alike.
     pub(crate) fn is_local_restic(&self) -> bool {
-        matches!(&self.command, Command::Restic(_))
+        match &self.command {
+            Command::Restic(_) => true,
+            #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+            Command::Assurance(_) => true,
+            #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+            Command::Readiness(_) => true,
+            #[cfg(all(
+                feature = "restic-scheduled",
+                feature = "restic-operations",
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            Command::Schedule(_) => true,
+            #[cfg(all(
+                feature = "restic-operations",
+                feature = "strict-sftp-candidate",
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            Command::Recovery(_) | Command::RetirePlan(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -29,6 +54,33 @@ impl Args {
 enum Command {
     /// Inspect an idle local restic repository or estimate a backup without saving it.
     Restic(restic::Options),
+    /// Review independent recovery evidence, run an explicit drill or preview retention.
+    #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+    Assurance(restic::assurance::Options),
+    /// Inspect a local schedule checkpoint or a separately authenticated recovery record.
+    #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+    Readiness(readiness::Options),
+    /// Enrol or run a dedicated local backup schedule. Never sends to a pool.
+    #[cfg(all(
+        feature = "restic-scheduled",
+        feature = "restic-operations",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    Schedule(restic::schedule::Options),
+    /// Use a separately authenticated recovery record on a new computer.
+    #[cfg(all(
+        feature = "restic-operations",
+        feature = "strict-sftp-candidate",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    Recovery(restic::recovery::Options),
+    /// Retire an exact, never-dispatched plan locally, retaining the journal.
+    #[cfg(all(
+        feature = "restic-operations",
+        feature = "strict-sftp-candidate",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    RetirePlan(restic::retirement::Options),
     /// List files with protection gaps in the committed, published namespace.
     Files {
         /// Saved pool name.
@@ -81,7 +133,29 @@ fn policy(name: &str) -> Result<crate::models::PoolDefinition> {
 /// CLI entry point, invoked by application dispatch.
 pub(crate) fn run(rclone: &str, args: Args) -> Result<()> {
     match args.command {
-        Command::Restic(options) => restic::run(options),
+        Command::Restic(options) => restic::run(options, rclone),
+        #[cfg(all(feature = "restic-assurance", any(target_os = "macos", target_os = "linux")))]
+        Command::Assurance(options) => restic::assurance::run(options, rclone),
+        #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
+        Command::Readiness(options) => readiness::run(options),
+        #[cfg(all(
+            feature = "restic-scheduled",
+            feature = "restic-operations",
+            any(target_os = "macos", target_os = "linux")
+        ))]
+        Command::Schedule(options) => restic::schedule::run(options, rclone),
+        #[cfg(all(
+            feature = "restic-operations",
+            feature = "strict-sftp-candidate",
+            any(target_os = "macos", target_os = "linux")
+        ))]
+        Command::Recovery(options) => restic::recovery::run(options, rclone),
+        #[cfg(all(
+            feature = "restic-operations",
+            feature = "strict-sftp-candidate",
+            any(target_os = "macos", target_os = "linux")
+        ))]
+        Command::RetirePlan(options) => restic::retirement::run(options),
         Command::Files { pool, workspace, path, check } => {
             files::run(rclone, &pool, workspace.as_deref(), path.as_deref(), check)
         }

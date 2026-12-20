@@ -38,7 +38,7 @@ pub(crate) struct SharedTransport {
     root: String,
     /// Pool destinations with `native_crypt`: RPool encrypts metadata itself.
     native_crypt: bool,
-    /// Set only on a per-chunk copy used for file event publication.
+    /// Set only on a per-chunk copy used for file or folder publication.
     record_cipher: Option<Arc<RecordCipher>>,
     /// Object directory below `root` (`events` for every record family).
     dir: &'static str,

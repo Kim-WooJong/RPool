@@ -29,6 +29,7 @@ fn saved(ms: u64, completed: bool) -> State {
         ]),
         completed,
         reused_files: 0,
+        transfer: None,
     }
 }
 

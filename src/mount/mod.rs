@@ -44,6 +44,9 @@ pub(crate) mod metadata_pool;
 #[cfg(test)]
 mod metadata_tests;
 pub(crate) mod move_lineage;
+/// Isolated compatibility experiment. Never compiled into the shipped reader.
+#[cfg(test)]
+mod move_bundle_lab;
 pub(crate) mod namespace;
 mod native_ancestry;
 mod path_projection;

@@ -24,6 +24,7 @@ pub(super) fn version(
 }
 
 /// No inherited backend, password command, proxy, debug log or loader options.
+/// Also used by the opt-in real-tool fixture to initialize its offline repository.
 pub(super) fn command(exe: &Path, work: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env_clear().current_dir(work);
@@ -52,12 +53,17 @@ pub(super) fn command(exe: &Path, work: &Path) -> Command {
     cmd
 }
 
-/// Only this allowlist can issue restic repository commands. The preview uses
-/// restic's own dry backend; never substitute --no-lock for --dry-run.
-fn arguments(repository: &Path, action: &Action) -> Vec<OsString> {
+/// Force a local backend, never inherited credentials or a URL.
+fn base(repository: &Path) -> Vec<OsString> {
     let mut local = OsString::from("local:");
     local.push(repository);
-    let mut args = vec!["--json".into(), "--no-cache".into(), "--repo".into(), local];
+    vec!["--json".into(), "--no-cache".into(), "--repo".into(), local]
+}
+
+/// Only inspection can reach this argv builder. A real backup or restore
+/// requires a separate, explicitly gated path below.
+fn arguments(repository: &Path, action: &Action) -> Result<Vec<OsString>, Problem> {
+    let mut args = base(repository);
     match action {
         Action::Snapshots => args.extend(["--no-lock".into(), "snapshots".into()]),
         Action::Check { read_data } => {
@@ -70,26 +76,110 @@ fn arguments(repository: &Path, action: &Action) -> Vec<OsString> {
             args.extend(["backup", "--dry-run", "--one-file-system", "--"].map(OsString::from));
             args.push(source.as_os_str().to_owned());
         }
+        _ => return Err(Problem::Consent),
     }
-    args
+    Ok(args)
 }
 
 /// Credentials are supplied as non-terminal password stdin (not backup data).
 pub(super) fn observe(
     req: &Request,
+    action: &Action,
     password: File,
     work: &Path,
     cancel: &AtomicBool,
 ) -> Result<SensitiveBytes, Problem> {
     let mut cmd = command(&req.executable, work);
-    cmd.args(arguments(&req.repository, &req.action))
+    cmd.args(arguments(&req.repository, action)?)
         .stdin(Stdio::from(password));
-    let seconds = match req.action {
+    let seconds = match action {
         Action::Snapshots => 180,
         Action::Check { read_data: false } => 900,
         Action::Check { read_data: true } | Action::Preview { .. } => 7200,
+        _ => return Err(Problem::Consent),
     };
     collect(cmd, 16 * 1024 * 1024, Duration::from_secs(seconds), cancel)
+}
+
+/// Only code holding a verified selection issues these internal steps.
+#[derive(Clone, Copy)]
+pub(super) enum Step<'a> {
+    /// Capture a previously approved source with the normal append lock.
+    Save(&'a Path, Option<DispatchWindow>),
+    /// Query the exact saved path and full ID.
+    Details(&'a str),
+    /// Enumerate the entire snapshot before accepting or restoring it.
+    Nodes(&'a str),
+    /// Restore under a newly created private staging directory.
+    Restore(&'a str, &'a Path),
+}
+
+/// A durable scoped intent can only start the backup inside this exact
+/// interval. It is not renewed by reaching the next daily window.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchWindow {
+    pub sampled: u64,
+    pub exclusive_end: u64,
+}
+
+impl DispatchWindow {
+    pub fn allows(self, now: u64) -> bool {
+        (self.sampled..self.exclusive_end).contains(&now)
+    }
+}
+
+/// Save uses the preview arguments minus dry-run. A normal read lock protects
+/// a real restore. No passthrough flags or unlock/repair/overwrite fallback.
+pub(super) fn operation(
+    req: &Request,
+    step: Step<'_>,
+    password: File,
+    work: &Path,
+    cancel: &AtomicBool,
+) -> Result<SensitiveBytes, Problem> {
+    if !super::LOCAL_WRITES {
+        return Err(Problem::Disabled);
+    }
+    let mut cmd = command(&req.executable, work);
+    cmd.args(base(&req.repository)).stdin(Stdio::from(password));
+    match step {
+        Step::Save(source, _) => {
+            cmd.args(["backup", "--one-file-system", "--"]).arg(source);
+        }
+        Step::Details(id) | Step::Nodes(id) | Step::Restore(id, _) => {
+            if !super::report::object_id(id) {
+                return Err(Problem::Consent);
+            }
+            match step {
+                Step::Details(_) => {
+                    cmd.args(["--no-lock", "snapshots", id]);
+                }
+                Step::Nodes(_) => {
+                    cmd.args(["--no-lock", "ls", id]);
+                }
+                Step::Restore(_, to) => {
+                    cmd.args([
+                        "restore",
+                        id,
+                        "--verify",
+                        "--overwrite",
+                        "never",
+                        "--target",
+                    ])
+                    .arg(to);
+                }
+                _ => return Err(Problem::Consent),
+            }
+        }
+    }
+    // Check *after* journal fsync and Session::stable (including re-hashing
+    // the executable). A late refusal after intent stays unresolved.
+    if let Step::Save(_, Some(window)) = step {
+        if !window.allows(crate::utils::now_unix()) {
+            return Err(Problem::Unconfirmed);
+        }
+    }
+    collect(cmd, 32 * 1024 * 1024, Duration::from_secs(7200), cancel)
 }
 
 /// Reap the owned process on cancellation, timeout, output overflow or panic.
@@ -97,17 +187,32 @@ pub(super) fn observe(
 struct Guard(Child);
 impl Drop for Guard {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
         }
+        #[cfg(unix)]
+        if matches!(self.0.try_wait(), Ok(None)) {
+            // SAFETY: this guard alone owns and reaps this live child. A child
+            // that exits here stays unreaped and its PID cannot be reassigned.
+            let sent = unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGINT) } == 0;
+            let grace = Instant::now();
+            while sent && grace.elapsed() < Duration::from_secs(20) {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
 /// One bounded read. A disconnect or read error is not an empty output.
 type Stream = Receiver<Result<SensitiveBytes, Problem>>;
 
-/// Drain both pipes concurrently. Overflow closes the pipe and signals the owner.
+/// Bound retained bytes, but continue draining an oversized stream so an
+/// active writer is not abruptly killed by a pipe closure.
 fn drain(mut input: impl Read + Send + 'static, max: usize) -> Result<Stream, Problem> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -115,7 +220,10 @@ fn drain(mut input: impl Read + Send + 'static, max: usize) -> Result<Stream, Pr
             let mut data = SensitiveBytes(Vec::new());
             let result = match input.by_ref().take(max as u64 + 1).read_to_end(&mut data.0) {
                 Err(_) => Err(Problem::Output),
-                Ok(n) if n > max => Err(Problem::Limit),
+                Ok(n) if n > max => {
+                    let _ = std::io::copy(&mut input, &mut std::io::sink());
+                    Err(Problem::Limit)
+                }
                 Ok(_) => Ok(data),
             };
             let _ = tx.send(result);
@@ -207,7 +315,8 @@ mod tests {
             &Action::Preview {
                 source: "/a b".into(),
             },
-        );
+        )
+        .unwrap();
         assert_eq!(
             args,
             [

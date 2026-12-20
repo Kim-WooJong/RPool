@@ -95,7 +95,7 @@ macro_rules! table {
     };
 }
 /// Translation areas compiled into the binary (see `table!`).
-const TABLES: [(&str, [&str; 3]); 18] = [
+const TABLES: [(&str, [&str; 3]); 22] = [
     table!("assistant"),
     table!("organize"),
     table!("workspace"),
@@ -114,6 +114,10 @@ const TABLES: [(&str, [&str; 3]); 18] = [
     table!("storage"),
     table!("storage_manager"),
     table!("tooling"),
+    table!("readiness"),
+    table!("freeze"),
+    table!("incident"),
+    table!("health"),
 ];
 
 /// Language folders, in `Language::index` order.

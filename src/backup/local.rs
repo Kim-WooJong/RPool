@@ -11,6 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// Bounds memory for one directory listing.
 const MAX_ENTRIES: usize = 1 << 20;
@@ -49,7 +50,7 @@ pub(super) fn capture(mut file: File, dest: &Path) -> Result<(u64, String)> {
     check_regular(&file, &before)?;
     file.seek(SeekFrom::Start(0))?;
     let mut output = create_private(dest)?;
-    let result = copy_hashed(&mut file, &mut output, &before);
+    let result = copy_hashed(&mut file, &mut output, &before, None);
     drop(output);
     if result.is_err() {
         let _ = fs::remove_file(dest);
@@ -58,21 +59,42 @@ pub(super) fn capture(mut file: File, dest: &Path) -> Result<(u64, String)> {
 }
 
 /// Capture into an already protected, exclusively owned spool file.
-pub(super) fn capture_into(mut file: File, output: &mut File) -> Result<(u64, String)> {
-    let before = stamp(&file)?;
-    check_regular(&file, &before)?;
-    file.seek(SeekFrom::Start(0))?;
-    let result = copy_hashed(&mut file, output, &before)?;
+pub(super) fn capture_into(
+    file: File,
+    output: &mut File,
+    cancel: Option<&AtomicBool>,
+) -> Result<(u64, String)> {
+    let result = capture_chunks(file, cancel, |chunk| Ok(output.write_all(chunk)?))?;
     output.sync_all()?;
     Ok(result)
 }
 
-/// Hash a stable source file without creating another plaintext copy.
-pub(super) fn digest(mut file: File) -> Result<(u64, String)> {
+/// Stream a checked capture to a fallible consumer. The caller syncs its output.
+pub(super) fn capture_chunks(
+    mut file: File,
+    cancel: Option<&AtomicBool>,
+    consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<(u64, String)> {
     let before = stamp(&file)?;
     check_regular(&file, &before)?;
     file.seek(SeekFrom::Start(0))?;
-    copy_hashed(&mut file, &mut io::sink(), &before)
+    copy_hashed_chunks(&mut file, &before, cancel, consume)
+}
+
+/// Hash a stable source file without creating another plaintext copy.
+pub(super) fn digest(file: File) -> Result<(u64, String)> {
+    digest_with_cancel(file, None)
+}
+
+/// Allow a long local hash to stop between bounded reads.
+pub(super) fn digest_with_cancel(
+    mut file: File,
+    cancel: Option<&AtomicBool>,
+) -> Result<(u64, String)> {
+    let before = stamp(&file)?;
+    check_regular(&file, &before)?;
+    file.seek(SeekFrom::Start(0))?;
+    copy_hashed(&mut file, &mut io::sink(), &before, cancel)
 }
 
 /// Creates and pins exactly the new folder `path` under an existing,
@@ -149,6 +171,13 @@ fn check_reserved(path: &Path, existing: &Path, reserved: &[Reserved]) -> Result
         );
     }
     Ok(())
+}
+
+/// Apply the profile boundary to a pinned external record or journal, or to a
+/// selected transfer source or an unused child of an existing parent, against the
+/// actual RPool configuration, including alias identities.
+pub(crate) fn outside_config(path: &Path, existing_directory: &Path) -> Result<()> {
+    check_reserved(path, existing_directory, &reserved(false)?)
 }
 
 /// Absolute, without `.` or `..` components.
@@ -332,11 +361,27 @@ struct Stamp {
 }
 
 /// Streams `file` into `output` and its hash; fails if it changed from `before`.
-fn copy_hashed(file: &mut File, output: &mut impl Write, before: &Stamp) -> Result<(u64, String)> {
+fn copy_hashed(
+    file: &mut File,
+    output: &mut impl Write,
+    before: &Stamp,
+    cancel: Option<&AtomicBool>,
+) -> Result<(u64, String)> {
+    copy_hashed_chunks(file, before, cancel, |chunk| Ok(output.write_all(chunk)?))
+}
+
+/// Keep consumer errors typed, including a freeze space probe failure.
+fn copy_hashed_chunks(
+    file: &mut File,
+    before: &Stamp,
+    cancel: Option<&AtomicBool>,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<(u64, String)> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; 1024 * 1024];
     let mut total = 0_u64;
     loop {
+        super::transfer::checkpoint(cancel)?;
         let n = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => n,
@@ -346,7 +391,7 @@ fn copy_hashed(file: &mut File, output: &mut impl Write, before: &Stamp) -> Resu
         total += n as u64;
         ensure!(total <= before.len, CHANGED);
         hasher.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
+        consume(&buffer[..n])?;
     }
     ensure!(total == before.len && stamp(file)? == *before, CHANGED);
     Ok((total, hasher.finalize().to_hex().to_string()))
@@ -935,7 +980,7 @@ mod tests {
             .write_all(b" and after")
             .unwrap();
         let mut output = create_private(&base.join("stage")).unwrap();
-        assert!(copy_hashed(&mut file, &mut output, &before).is_err());
+        assert!(copy_hashed(&mut file, &mut output, &before, None).is_err());
     }
 
     #[test]

@@ -81,6 +81,25 @@ jobs:
           export RPOOL_TEST_RESTIC_SHA256
           cargo test --locked --bin rpool protection::restic::tests::real_tool::two_generations_inspection_only -- --exact --ignored --test-threads=1 | tee target/restic-inspect.log
           grep -F 'test result: ok. 1 passed; 0 failed;' target/restic-inspect.log
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            printf 'RPOOL_TEST_RESTIC=%s\nRPOOL_TEST_RESTIC_SHA256=%s\n' "$RPOOL_TEST_RESTIC" "$RPOOL_TEST_RESTIC_SHA256" >> "$GITHUB_ENV"
+          fi
+      - name: Local assurance release gates and operator cycle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in Linux|macOS) ;; *) exit 1 ;; esac
+          flags=(--locked --features restic-assurance)
+          cargo check "${flags[@]}" --all-targets
+          cargo test "${flags[@]}" --bin rpool protection::restic:: protection::health:: | tee target/assurance-units.log
+          for filter in 'restic::assurance::' 'restic::retention::' 'restic::schedule::scope::' 'protection::health::'; do
+            grep -F "$filter" target/assurance-units.log | grep -F ' ... ok' >/dev/null
+          done
+          cargo test "${flags[@]}" --bin rpool protection::restic::tests::real_tool::two_generations_inspection_only -- --exact --ignored --test-threads=1 | tee target/restic-local-pin.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/restic-local-pin.log
+          RPOOL_ASSURANCE_DISPOSABLE=YES cargo test "${flags[@]}" --test assurance_cycle operator_assurance_cycle -- --exact --ignored --test-threads=1 | tee target/assurance-cycle.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/assurance-cycle.log
       - name: Local rclone DAV revision fence and reopen
         run: cargo test --locked --bin rpool mount::dav::tests::rclone_vfs::rclone_webdav_conflict_requires_a_fresh_drive_for_unconditioned_reads -- --exact --ignored --test-threads=1
       - name: Local crypt compatibility
@@ -128,6 +147,17 @@ jobs:
           overwrite: true
       - name: Native release binaries
         run: cargo build --release --locked --bin rpool --bin rpool-gui
+      - name: Build local assurance packages without remote writes
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features restic-assurance --bin rpool --bin rpool-gui
+          target/release/rpool protection assurance --help > target/assurance-help.txt
+          grep -F 'rehearse' target/assurance-help.txt
+          grep -F 'retention' target/assurance-help.txt
+          if grep -Fq 'verify-remote' target/assurance-help.txt; then exit 1; fi
+          target/release/rpool protection schedule --help | grep -F 'enrol-scoped'
       - name: Local encrypted PC folder backup
         shell: bash
         run: |

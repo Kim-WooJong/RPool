@@ -15,6 +15,7 @@ pub(crate) mod files;
 pub(crate) mod format;
 pub(crate) mod history;
 pub(crate) mod model;
+pub(crate) mod observation;
 pub(crate) mod performance;
 #[cfg(any(windows, test))]
 mod process_identity;
@@ -23,6 +24,7 @@ pub(crate) mod phase;
 pub(crate) mod registry;
 pub(crate) mod runtime;
 pub(crate) mod sampler;
+pub(crate) mod truth;
 mod upload_limit;
 
 use model::{HistoryPoint, MountEntry, NetStatus};

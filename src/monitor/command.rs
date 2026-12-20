@@ -1,5 +1,7 @@
 //! `rpool mount monitor`: prints the live status of running mounts.
 use super::model::{HistoryPoint, MountEntry, NetStatus};
+use super::observation::{self, NamespaceBusy};
+use super::truth::DeliveryTruth;
 use crate::cli::MonitorArgs;
 use crate::presentation::format_bytes;
 use anyhow::{bail, Result};
@@ -18,6 +20,11 @@ struct Item<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Traffic history with `--history-minutes`.
     history: Option<Vec<HistoryPoint>>,
+    /// Additive: file data, unpublished events and peer receipt kept apart.
+    delivery: DeliveryTruth,
+    /// Additive: present only while the mount cannot read its namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace_busy: Option<NamespaceBusy>,
 }
 
 /// True when both paths resolve to the same directory (canonical, else
@@ -62,13 +69,26 @@ pub(crate) type Row = (MountEntry, Option<NetStatus>, Option<Vec<HistoryPoint>>)
 
 /// Human text for the selected mounts, with per-remote history totals when
 /// `minutes` is set.
+#[cfg(test)]
 pub(crate) fn render_text(items: &[Row], minutes: Option<u64>, now: u64) -> String {
+    render_text_observed(items, &[], minutes, now)
+}
+
+/// [`render_text`] with each mount's live busy note (`busy[i]` belongs to
+/// `items[i]`; a missing or `None` slot means no note).
+pub(crate) fn render_text_observed(
+    items: &[Row],
+    busy: &[Option<NamespaceBusy>],
+    minutes: Option<u64>,
+    now: u64,
+) -> String {
     if items.is_empty() {
         return "No mounted pools are running.\n".into();
     }
     let mut out = String::new();
-    for (entry, status, history) in items {
-        out.push_str(&super::format::mount(entry, status.as_ref(), now));
+    for (at, (entry, status, history)) in items.iter().enumerate() {
+        let note = busy.get(at).and_then(Option::as_ref);
+        out.push_str(&super::format::mount_observed(entry, status.as_ref(), note, now));
         if let (Some(points), Some(minutes)) = (history, minutes) {
             out.push_str(&format!("  last {minutes} min:"));
             let totals = history_totals(points);
@@ -113,14 +133,21 @@ pub(crate) fn run(args: &MonitorArgs) -> Result<()> {
                 (entry, status, history)
             })
             .collect();
+        let busy: Vec<Option<NamespaceBusy>> = items
+            .iter()
+            .map(|(entry, _, _)| observation::read_busy(entry, now))
+            .collect();
         let mut stdout = std::io::stdout().lock();
         if args.json {
             let json: Vec<Item<'_>> = items
                 .iter()
-                .map(|(entry, status, history)| Item {
+                .zip(&busy)
+                .map(|((entry, status, history), note)| Item {
                     entry,
                     status: status.clone(),
                     history: history.clone(),
+                    delivery: DeliveryTruth::new(status.as_ref(), note.as_ref(), now),
+                    namespace_busy: note.clone(),
                 })
                 .collect();
             if args.watch {
@@ -132,7 +159,7 @@ pub(crate) fn run(args: &MonitorArgs) -> Result<()> {
             if args.watch && terminal {
                 write!(stdout, "\x1b[2J\x1b[H")?;
             }
-            write!(stdout, "{}", render_text(&items, args.history_minutes, now))?;
+            write!(stdout, "{}", render_text_observed(&items, &busy, args.history_minutes, now))?;
         }
         stdout.flush()?;
         drop(stdout);

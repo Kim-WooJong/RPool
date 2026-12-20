@@ -72,7 +72,18 @@ fn alert_line(alert: &Alert, now: u64) -> String {
 }
 
 /// One mount: header, queue, alerts and the per-remote table.
+#[cfg(test)]
 pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) -> String {
+    mount_observed(entry, status, None, now)
+}
+
+/// [`mount`] plus the run's live namespace-busy note, if it has one.
+pub(crate) fn mount_observed(
+    entry: &MountEntry,
+    status: Option<&NetStatus>,
+    busy: Option<&super::observation::NamespaceBusy>,
+    now: u64,
+) -> String {
     let mut out = format!(
         "Pool {}  at {}  ({}, pid {})\n",
         entry.pool, entry.mountpoint, entry.frontend, entry.pid
@@ -82,6 +93,7 @@ pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) ->
             "  started {}; no live status (starting, stale, unreadable or mismatched sample)\n",
             ago(Some(entry.started_unix), now)
         ));
+        out.push_str(&super::truth::DeliveryTruth::new(None, busy, now).cli_lines());
         return out;
     };
     let queue = &status.queue;
@@ -103,6 +115,7 @@ pub(crate) fn mount(entry: &MountEntry, status: Option<&NetStatus>, now: u64) ->
         )),
         None => out.push_str("  remote publication status unavailable; other PCs not checked\n"),
     }
+    out.push_str(&super::truth::DeliveryTruth::new(Some(status), busy, now).cli_lines());
     match &status.reception {
         None => out.push_str("  incoming metadata: unavailable\n"),
         Some(pull) => {

@@ -169,7 +169,9 @@ pub(crate) fn get_plain(
     for domain in order {
         queues.get_mut(&domain).expect("queued domain").refill(workers, &mut jobs);
     }
-    eprintln!("[get] {remaining} remaining data shards, {workers} workers");
+    if !crate::backup::transfer::quiet() {
+        eprintln!("[get] {remaining} remaining data shards, {workers} workers");
+    }
     check_read_context(context)?;
     scheduler::run(
         jobs,
@@ -212,7 +214,9 @@ pub(crate) fn get_plain(
         bail!("restore finished without all data shards being marked complete");
     }
     fs::remove_file(&state_path).ok();
-    println!("restored={}", output.display());
+    if !crate::backup::transfer::quiet() {
+        println!("restored={}", output.display());
+    }
     Ok(())
 }
 
@@ -302,16 +306,18 @@ fn prepare_restore(manifest: &Manifest, output: &Path) -> Result<(PathBuf, Resum
     };
     let state = if let Some(mut state) = resume {
         let invalid = validate_restore_state(manifest, output, &mut state, &state_path)?;
-        eprintln!(
-            "[resume] {} verified completed data shards from {}{}",
-            state.completed.len(),
-            state_path.display(),
-            if invalid > 0 {
-                format!("; invalidated {invalid}")
-            } else {
-                String::new()
-            }
-        );
+        if !crate::backup::transfer::quiet() {
+            eprintln!(
+                "[resume] {} verified completed data shards from {}{}",
+                state.completed.len(),
+                state_path.display(),
+                if invalid > 0 {
+                    format!("; invalidated {invalid}")
+                } else {
+                    String::new()
+                }
+            );
+        }
         state
     } else {
         let file = OpenOptions::new()
