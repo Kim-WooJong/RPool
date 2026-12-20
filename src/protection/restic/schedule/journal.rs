@@ -1,6 +1,7 @@
 //! Private, bounded checkpoint journal. The policy inode is the long-lived
 //! owner lock, never the state inode which changes at every atomic commit.
 use super::policy::{parent, Policy};
+pub(super) use super::state::checksum;
 use super::state::Timeline;
 use super::write_error;
 use crate::backup::transfer::space;
@@ -47,14 +48,6 @@ fn binding(dir: &LocalRoot, lock: &File, policy: &[u8]) -> Result<blake3::Hash> 
         h.update(&node.to_le_bytes());
     }
     Ok(h.update(policy).finalize())
-}
-
-/// Canonical serialization prevents ambiguous field boundaries.
-pub(super) fn checksum(key: blake3::Hash, time: &Timeline, generation: &str) -> Result<String> {
-    let mut h = blake3::Hasher::new();
-    h.update(key.as_bytes());
-    h.update(&serde_json::to_vec(&(time, generation))?);
-    Ok(h.finalize().to_hex().to_string())
 }
 
 /// Return the verified handle alongside its bounded contents.

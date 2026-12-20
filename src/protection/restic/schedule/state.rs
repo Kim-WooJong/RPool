@@ -4,6 +4,14 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Canonical serialization prevents ambiguous field boundaries.
+pub(super) fn checksum(key: blake3::Hash, time: &Timeline, generation: &str) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update(key.as_bytes());
+    h.update(&serde_json::to_vec(&(time, generation))?);
+    Ok(h.finalize().to_hex().to_string())
+}
+
 /// Only `Ready` may claim a slot; the remaining phases are active or held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

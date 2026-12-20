@@ -92,7 +92,7 @@ jobs:
           case "$RUNNER_OS" in Linux|macOS) ;; *) exit 1 ;; esac
           flags=(--locked --features restic-assurance)
           cargo check "${flags[@]}" --all-targets
-          cargo test "${flags[@]}" --bin rpool protection::restic:: protection::health:: | tee target/assurance-units.log
+          cargo test "${flags[@]}" --bin rpool -- protection::restic:: protection::health:: | tee target/assurance-units.log
           for filter in 'restic::assurance::' 'restic::retention::' 'restic::schedule::scope::' 'protection::health::'; do
             grep -F "$filter" target/assurance-units.log | grep -F ' ... ok' >/dev/null
           done

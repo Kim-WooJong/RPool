@@ -17,6 +17,11 @@ pub(super) mod freeze;
 /// Private durable checkpoints and cross-process owner exclusion.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod journal;
+/// Exercise the same checkpoint format without compiling the Unix journal I/O.
+#[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]
+mod journal {
+    pub(super) use super::state::checksum;
+}
 /// Immutable physical binding and boot identity.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod policy;
