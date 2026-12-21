@@ -118,6 +118,7 @@ jobs:
           for test in \
             mount::native_sync_tests::publication::packed_small_file_publication_benchmark \
             mount::native_sync_tests::publication::native_publication_batch_refuses_corrupt_replica_before_children \
+            collections::tests::file_links::two_profiles_follow_moves_and_edits_but_not_recreation \
             collections::tests::two_classifications_share_one_original_across_independent_pcs \
             collections::tests::organizer_review_and_scoped_apply_across_profiles \
             collections::tests::a_record_on_one_replica_blocks_changes_until_repaired

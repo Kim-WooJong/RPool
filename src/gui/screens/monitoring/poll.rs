@@ -2,6 +2,7 @@
 //! dispatch time, not collection time (the next frame may be a second later).
 use super::{MonitorSource, MonitoringState, MountEntry, NetStatus, MOUNTS_EVERY, STATUS_EVERY};
 use crate::monitor::files::STATUS_STALE_SECONDS;
+use crate::monitor::observation::NamespaceBusy;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ const MAX_AGE: Duration = Duration::from_secs(STATUS_STALE_SECONDS);
 
 struct Snapshot {
     entries: Option<Vec<MountEntry>>,
-    statuses: Vec<(MountEntry, Option<NetStatus>)>,
+    statuses: Vec<(MountEntry, Option<NetStatus>, Option<NamespaceBusy>)>,
 }
 
 pub(super) struct Pending {
@@ -34,6 +35,9 @@ impl MonitoringState {
             // sleep. Expire cached data even when no new reply is available.
             let unix = crate::utils::now_unix();
             for mount in &mut self.mounts {
+                if mount.busy_seconds(unix).is_none() {
+                    mount.namespace_busy = None;
+                }
                 if mount
                     .status
                     .as_ref()
@@ -52,6 +56,7 @@ impl MonitoringState {
                 // Only a new registry observation may remove a session.
                 for mount in &mut self.mounts {
                     mount.status = None;
+                    mount.namespace_busy = None;
                 }
                 job.invalidated = true;
             }
@@ -66,9 +71,9 @@ impl MonitoringState {
                         self.reconcile(entries);
                     }
                     let unix = crate::utils::now_unix();
-                    for (entry, status) in snapshot.statuses {
+                    for (entry, status, note) in snapshot.statuses {
                         if let Some(mount) = self.mounts.iter_mut().find(|m| m.entry == entry) {
-                            mount.record(status.filter(|s| s.matches_mount(&entry, unix)));
+                            mount.record_observation(status, note, unix);
                         }
                     }
                 }
@@ -118,7 +123,7 @@ impl MonitoringState {
                     .unwrap_or(&known)
                     .iter()
                     .filter(|entry| statuses || !known.contains(entry))
-                    .map(|entry| (entry.clone(), source.read_status(entry)))
+                    .map(|entry| (entry.clone(), source.read_status(entry), source.read_busy(entry)))
                     .collect();
                 let _ = send.send(Snapshot { entries, statuses });
             });

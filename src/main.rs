@@ -84,6 +84,8 @@ mod migration;
 /// Serializable data model (manifests, pools, reports, records).
 mod models;
 mod monitor;
+/// Explicit, paired and signed observations of stopped workspace metadata.
+mod peer;
 /// Mounted virtual drive (pool-sync, cache, spool, OS frontends).
 mod mount;
 /// Assignment of shards to remotes (placement strategies).

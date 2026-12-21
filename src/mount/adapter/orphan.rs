@@ -3,7 +3,8 @@
 //!
 //! Only a process proven to be this workspace's orphan is touched: its
 //! command line is an rclone mount naming this workspace's VFS cache
-//! (`--cache-dir`) and its parent is no longer a live `rpool`. It gets
+//! (`--cache-dir`) and the recorded target, and its parent is now PID 1.
+//! A renamed owner, an unknown parent or a subreaper is not proof. It gets
 //! SIGTERM, on which rclone flushes what it can, unmounts and exits; its
 //! unsent saves stay in the VFS cache for the cache recovery of the next
 //! start. The orphan counts as stopped only once it has exited and (macOS)
@@ -22,8 +23,12 @@ fn ps(pid: u32) -> Option<(u32, String)> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() { return None; }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
     let (ppid, command) = text.split_once(char::is_whitespace)?;
+    if command.trim().is_empty() || command.trim().chars().any(char::is_control) {
+        return None;
+    }
     Some((ppid.trim().parse().ok()?, command.trim().to_owned()))
 }
 
@@ -38,12 +43,28 @@ pub(super) fn is_workspace_mount(command: &str, cache: &Path) -> bool {
     mount && (command.contains(&format!("{option} ")) || command.ends_with(&option))
 }
 
-/// True when `pid` runs an rclone mount of the workspace whose VFS cache is
-/// `cache`. A recorded PID that runs anything else was reused after the
-/// recorded rclone ended (rclone cannot change its command line).
+/// Only a successful observation of an unrelated command can establish PID
+/// reuse. If process evidence is missing, keep the lease and require proof.
 #[cfg(unix)]
 pub(super) fn runs_workspace_mount(pid: u32, cache: &Path) -> bool {
-    ps(pid).is_some_and(|(_, command)| is_workspace_mount(&command, cache))
+    ps(pid).is_none_or(|(_, command)| is_workspace_mount(&command, cache))
+}
+
+/// The actual adapter starts rclone directly with the mount and its target
+/// first. Never identify a live parent by searching its display name.
+#[cfg(unix)]
+fn orphan_candidate(parent: u32, command: &str, cache: &Path, target: &Path) -> bool {
+    if parent != 1 || !is_workspace_mount(command, cache) {
+        return false;
+    }
+    let (Some(target), Some(cache)) = (target.to_str(), cache.to_str()) else {
+        return false;
+    };
+    let verb = if cfg!(target_os = "macos") { "nfsmount" } else { "mount" };
+    let prefix = format!(" {verb} :webdav: {target} --vfs-cache-mode ");
+    let Some((exe, options)) = command.split_once(&prefix) else { return false };
+    Path::new(exe).file_name().is_some_and(|name| name == "rclone")
+        && options.contains(&format!(" --cache-dir {cache} --rc --rc-addr "))
 }
 
 /// Stops `pid` if it is this workspace's orphaned rclone mount (see the
@@ -51,17 +72,14 @@ pub(super) fn runs_workspace_mount(pid: u32, cache: &Path) -> bool {
 /// `Ok(false)`: not provably ours or still running, leave the lease as is.
 #[cfg(unix)]
 pub(super) fn stop_orphan(pid: u32, cache: &Path, target: &Path) -> Result<bool> {
+    if pid <= 1 || pid == std::process::id() { return Ok(false); }
     let Some((parent, command)) = ps(pid) else {
         return Ok(false);
     };
-    if !is_workspace_mount(&command, cache) {
+    if !orphan_candidate(parent, &command, cache, target) {
         return Ok(false);
     }
-    let owner_alive = parent > 1
-        && ps(parent).is_some_and(|(_, parent_command)| parent_command.contains("rpool"));
-    if owner_alive {
-        return Ok(false);
-    }
+    let still_ours = || ps(pid).is_some_and(|(ppid, current)| ppid == 1 && current == command);
     eprintln!(
         "Stopping rclone PID {pid} left running by a previous mount of this workspace that ended abruptly; its unsent saves stay in the VFS cache"
     );
@@ -70,6 +88,7 @@ pub(super) fn stop_orphan(pid: u32, cache: &Path, target: &Path) -> Result<bool>
     // exits by itself. SIGTERM makes rclone force-unmount, which drops them.
     #[cfg(target_os = "macos")]
     if lease::macos_mount_attached(target)? {
+        if !still_ours() { return Ok(false); }
         let _ = super::release::run_bounded("/sbin/umount", &[], target);
         let deadline = Instant::now() + Duration::from_secs(5);
         while process_alive(pid)? && Instant::now() < deadline {
@@ -77,6 +96,7 @@ pub(super) fn stop_orphan(pid: u32, cache: &Path, target: &Path) -> Result<bool>
         }
     }
     if process_alive(pid)? {
+        if !still_ours() { return Ok(false); }
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .stdin(Stdio::null())
@@ -100,6 +120,9 @@ pub(super) fn stop_orphan(pid: u32, cache: &Path, target: &Path) -> Result<bool>
     let _ = target;
     Ok(true)
 }
+
+#[cfg(all(unix, test))]
+mod owner_tests;
 
 #[cfg(test)]
 mod tests {

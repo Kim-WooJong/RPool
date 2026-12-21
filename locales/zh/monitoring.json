@@ -1,4 +1,8 @@
 {
+  "Publication is unknown. Do not infer delivery from the transfer queue.": "发布状态未知。请勿仅凭传输队列判断接收情况。",
+  "Path changes are still being published. Other PCs may show both locations. Do not repeat the move.": "路径更改仍在发布。其他电脑可能同时显示两个位置。请勿重复移动。",
+  "Receipt on other PCs is unknown. Check the destination and refresh status on the receiving PC.": "其他电脑是否已接收尚不明确。请在接收端检查目标位置和列表刷新状态。",
+  "Workspace busy for {time}. Current counts are unknown. Wait for a new sample before retrying or disconnecting.": "工作区已忙碌 {time}。当前数量未知。请等待新的状态数据再重试或断开连接。",
   "Read performance is not supported by this mount.": "此挂载不支持读取性能测量。",
   "Network transfers": "网络传输",
   "1 s average": "1 秒平均",

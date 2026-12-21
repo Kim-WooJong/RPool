@@ -242,5 +242,7 @@
   "{diff} vs the previous plan": "前の計画との差 {diff}",
   "{n} skipped file(s) must be acknowledged before it starts": "スキップされるファイル {n} 件を、開始前に確認する必要があります",
   "Accounts receiving and giving data": "データを受け取る／渡すアカウント",
-  "Next step": "次のステップ"
+  "Next step": "次のステップ",
+  "some accounts": "一部のアカウント",
+  "Rebalance left the balance moves of {n} file(s) for later: their copies would not fit on {names} while the originals are kept. Every shard that has to leave is still in this plan. Run it and finish clean-up, then plan the spread again to continue.": "ファイル {n} 件分の均等化の移動は後回しにしました：元のデータが残っている間は、コピーが {names} に収まりません。移動が必要なシャードはすべてこの計画に含まれています。この計画を実行してクリーンアップを終えてから、分散の計画をもう一度作成して続けてください。"
 }

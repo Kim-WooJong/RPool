@@ -1,8 +1,9 @@
 use super::{job::RowState, Mode, Panel, Review, Rules};
-use crate::collections::organize::{Problem, Row, LAB};
+use crate::collections::organize::{Insights, Problem, Row, LAB};
 use crate::gui::i18n::{tr, trf};
 use crate::gui::{theme, widgets::section_header};
 use crate::presentation::format_bytes;
+use std::fmt::Write as _;
 use eframe::egui;
 
 pub(super) enum Intent {
@@ -279,6 +280,183 @@ impl Panel {
 }
 
 impl Review {
+    /// Compact overview of visible-row matches. Informational only: no actions.
+    fn duplicate_overview(&self, ui: &mut egui::Ui) {
+        let ins = &self.insights;
+        if ins.groups.is_empty() {
+            return;
+        }
+        ui.group(|ui| {
+            ui.strong(trf(
+                "Possible duplicate groups: {n}",
+                &[("n", &ins.groups.len())],
+            ));
+            for g in &ins.groups {
+                let mut rows = String::new();
+                for (i, n) in g.rows.iter().enumerate() {
+                    let _ = write!(rows, "{}#{n}", if i == 0 { "" } else { ", " });
+                }
+                let mut line = trf(
+                    "Rows {rows} · {size} each",
+                    &[("rows", &rows), ("size", &format_bytes(g.size))],
+                );
+                if g.more_matches {
+                    line.push_str(" · ");
+                    line.push_str(tr("More matches exist beyond the displayed rows."));
+                }
+                ui.label(line);
+            }
+            theme::hint(
+                ui,
+                tr("Same stored hash and size among displayed rows. Not guaranteed reclaimable. Nothing is deleted."),
+            );
+        });
+    }
+
+    /// Candidates only: no selection, action or advice beyond "check it yourself".
+    fn version_overview(&self, ui: &mut egui::Ui) {
+        let ins = &self.insights;
+        if self.plan.rows.is_empty() {
+            theme::hint(
+                ui,
+                tr("No displayed rows to compare for version candidates."),
+            );
+            return;
+        }
+        let limited = self
+            .plan
+            .held
+            .saturating_add(self.plan.already)
+            .saturating_add(self.plan.more)
+            > 0;
+        if ins.versions.is_empty() {
+            theme::hint(ui, tr("No version candidates among the displayed rows."));
+            if limited {
+                theme::hint(
+                    ui,
+                    tr("Held, already organized and beyond-page items were not compared."),
+                );
+            }
+            return;
+        }
+        ui.group(|ui| {
+            ui.strong(trf(
+                "Possible version candidates: {n}",
+                &[("n", &ins.versions.len())],
+            ));
+            for g in &ins.versions {
+                let mut rows = String::new();
+                let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
+                for (i, m) in g.rows.iter().enumerate() {
+                    let _ = write!(rows, "{}#{}", if i == 0 { "" } else { ", " }, m.row);
+                    match sets.iter_mut().find(|(c, _)| *c == m.content) {
+                        Some((_, members)) => members.push(m.row),
+                        None => sets.push((m.content, vec![m.row])),
+                    }
+                }
+                let sets = sets
+                    .iter()
+                    .map(|(_, members)| {
+                        members
+                            .iter()
+                            .map(|n| format!("#{n}"))
+                            .collect::<Vec<_>>()
+                            .join(" = ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ≠ ");
+                let reasons = g
+                    .reasons
+                    .iter()
+                    .map(|r| match r.as_str() {
+                        "same-folder" => tr("same folder"),
+                        "same-extension" => tr("same extension"),
+                        "same-base-name" => {
+                            tr("same name apart from letter case or one trailing marker")
+                        }
+                        "copy-marker" => tr("copy marker"),
+                        "version-marker" => tr("version marker"),
+                        _ => tr("revision marker"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(trf(
+                    "Rows {rows} · {n} different stored contents",
+                    &[("rows", &rows), ("n", &g.contents.to_string())],
+                ));
+                ui.small(trf(
+                    "Comparison ('=' same size and hash, '≠' different): {sets}",
+                    &[("sets", &sets)],
+                ));
+                ui.small(trf("Why listed: {reasons}", &[("reasons", &reasons)]));
+            }
+            theme::hint(
+                ui,
+                tr("Similar names with different stored contents. This is only a candidate: it does not show a shared origin or which file is newer. Nothing is deleted or merged."),
+            );
+            theme::hint(
+                ui,
+                tr("Not available for this review: stored version history, modification times and file contents."),
+            );
+            if limited {
+                theme::hint(
+                    ui,
+                    tr("Held, already organized and beyond-page items were not compared."),
+                );
+            }
+        });
+    }
+
+    fn row_hints(ui: &mut egui::Ui, insights: &Insights, row: &Row, moving: bool, armed: bool) {
+        // preview() checked the one-based row and the complete parallel page.
+        let note = &insights.notes[row.number - 1];
+        ui.small(trf(
+            "File-name hints (not the proposed label) — type: {type} · project: {project} · year: {year}",
+            &[
+                ("type", &note.file_type.as_deref().unwrap_or("—")),
+                ("project", &note.project.as_deref().unwrap_or("—")),
+                ("year", &note.year.as_deref().unwrap_or("—")),
+            ],
+        ));
+        if moving || row.label.is_none() {
+            ui.small(trf(
+                "Existing labels: {now} (no label will be added)",
+                &[("now", &note.current_labels)],
+            ));
+        } else {
+            ui.small(trf(
+                "Existing labels: {now} → {after} after adding this one",
+                &[
+                    ("now", &note.current_labels),
+                    ("after", &note.current_labels.saturating_add(1)),
+                ],
+            ));
+        }
+        if !armed {
+            match (note.group, row.duplicate) {
+                (Some(g), _) => {
+                    ui.small(trf("Duplicate group: #{n}", &[("n", &g)]));
+                }
+                (None, true) => {
+                    ui.small(tr("Another match exists outside the displayed rows."));
+                }
+                _ => {}
+            };
+            if let Some((g, member)) = insights.version_of(row.number) {
+                let kind = match member.name.as_str() {
+                    "copy" => tr("copy marker"),
+                    "version" => tr("version marker"),
+                    "revision" => tr("revision marker"),
+                    _ => tr("plain name"),
+                };
+                ui.small(trf(
+                    "Version candidate group: #{n} (unconfirmed) · name: {kind}",
+                    &[("n", &g.number.to_string()), ("kind", &kind.to_string())],
+                ));
+            }
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) -> Intent {
         let moving = self.query.move_to.is_some();
         ui.separator();
@@ -304,6 +482,10 @@ impl Review {
                 ),
             );
         }
+        if !self.armed {
+            self.duplicate_overview(ui);
+            self.version_overview(ui);
+        }
         for row in &self.plan.rows {
             let mut checked = self.selected.contains(&row.number);
             if self.armed && !checked {
@@ -327,6 +509,7 @@ impl Review {
                     }
                 }
                 row_identity(ui, row);
+                Self::row_hints(ui, &self.insights, row, moving, self.armed);
                 if row.duplicate {
                     ui.label(tr("Possible duplicate. Nothing will be deleted."));
                 }

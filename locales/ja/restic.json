@@ -1,4 +1,6 @@
 {
+  "This record does not authenticate this PC or the storage server. Compare the pool, archive and snapshot with an independent copy.": "この記録は、この PC やストレージサーバーの身元を証明しません。別途保管した情報とプール、アーカイブ、スナップショットを照合してください。",
+  "I independently checked this computer, the destination and the selected server trust settings for this recovery.": "今回の復旧に使用する PC、復旧先、サーバーの信頼設定を別途確認しました。",
   "At the time of the check: {required} required, {available} available. Short by {missing} bytes.": "確認時の必要容量は {required}、空き容量は {available} でした。あと {missing} バイト必要です。",
   "List restic snapshots": "restic スナップショット一覧",
   "Check restic repository": "restic リポジトリを検査",

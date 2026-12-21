@@ -15,6 +15,10 @@ pub(crate) mod capacity_balance;
 pub(crate) mod crash;
 mod dav;
 pub(crate) mod file_times;
+/// Logical file identity is a separate projection, not an archive hash.
+pub(crate) mod file_identity;
+/// Additional immutable move evidence for legacy-compatible file events.
+pub(crate) mod file_moves;
 pub(crate) mod drive_generation_read;
 pub(crate) mod drive_generation_write;
 pub(crate) mod drive_references;

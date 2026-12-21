@@ -242,5 +242,7 @@
   "{diff} vs the previous plan": "与上一个计划相比 {diff}",
   "{n} skipped file(s) must be acknowledged before it starts": "开始前必须确认 {n} 个被跳过的文件",
   "Accounts receiving and giving data": "接收和移出数据的账户",
-  "Next step": "下一步"
+  "Next step": "下一步",
+  "some accounts": "部分账户",
+  "Rebalance left the balance moves of {n} file(s) for later: their copies would not fit on {names} while the originals are kept. Every shard that has to leave is still in this plan. Run it and finish clean-up, then plan the spread again to continue.": "已将 {n} 个文件的均衡移动留到以后：在原始数据保留期间，副本放不进 {names}。所有必须迁出的分片仍包含在此计划中。请运行此计划并完成清理，然后重新创建分散计划以继续。"
 }

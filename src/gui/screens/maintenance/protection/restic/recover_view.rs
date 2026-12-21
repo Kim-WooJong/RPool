@@ -153,6 +153,7 @@ impl Flow {
             return;
         };
         ui.strong(tr("Verified recovery record"));
+        theme::hint(ui, tr("This record does not authenticate this PC or the storage server. Compare the pool, archive and snapshot with an independent copy."));
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Recorded pool"));
             ui.strong(selection.pool.as_str());
@@ -213,7 +214,22 @@ impl Flow {
             path_label(ui, &path);
         }
         let plan = recover_request(selection, &self.inputs, pool);
-        let approved = plan
+        let mut reviewed = plan
+            .as_ref()
+            .is_ok_and(|request| self.target_review.as_ref() == Some(request));
+        if !reviewed {
+            self.target_review = None;
+        }
+        if ui.add_enabled(
+            idle && plan.is_ok(),
+            egui::Checkbox::new(
+                &mut reviewed,
+                tr("I independently checked this computer, the destination and the selected server trust settings for this recovery."),
+            ),
+        ).changed() {
+            self.target_review = plan.as_ref().ok().filter(|_| reviewed).cloned();
+        }
+        let approved = reviewed && plan
             .as_ref()
             .is_ok_and(|request| self.recover_consent.as_ref() == Some(request));
         if !approved {
@@ -225,7 +241,7 @@ impl Flow {
         let mut armed = approved;
         if ui
             .add_enabled(
-                idle && plan.is_ok(),
+                idle && reviewed && plan.is_ok(),
                 egui::Checkbox::new(
                     &mut armed,
                     tr("I approve recovering a separate repository at the new path shown above."),

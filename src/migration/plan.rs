@@ -81,6 +81,7 @@ pub(crate) fn plan_with_drive(
             .context("rebalance needs the quota of every pool account")?;
         let rebalancer =
             super::rebalance::Rebalancer::new(&target, &quotas, &|r| cloud.failure_domain(r))
+                .map(super::rebalance::Rebalancer::with_peak_gate)
                 .context("rebalance needs the quota of every pool account")?;
         options.rebalancer = Some(Arc::new(rebalancer));
         phases.lap("account quotas");
@@ -417,6 +418,9 @@ fn apply_rebalance(
     reasons: Vec<String>,
 ) -> BTreeMap<u32, String> {
     if planned.is_empty() {
+        // A deferred optional-only unit stays in place, but the reason still
+        // belongs in the preview. It is not a failed copy or a planned move.
+        prepared.notes.extend(reasons.into_iter().filter(|s| s.starts_with("rebalance deferred:")));
         return BTreeMap::new();
     }
     prepared.moving.extend(planned.keys().copied());

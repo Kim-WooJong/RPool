@@ -290,6 +290,7 @@ pub(crate) struct DriveForm {
     pub(crate) query: String,
     /// Current folder, history, sort, view and selection of the explorer.
     pub(crate) explorer: ExplorerState,
+    pub(crate) matched: super::matched::Panel,
     pub(crate) organize: super::organize::Panel,
     pub(crate) workspace: super::workspace::Panel,
     pub(crate) opening: super::open_file::Panel,
@@ -305,6 +306,8 @@ pub(crate) struct DriveForm {
     pub(crate) offline: super::offline::Panel,
     /// Shared collection registrations of the selected pool.
     pub(crate) shared_collections: super::shared_collections::SharedCollections,
+    /// Named aliases use their own overlay, never ordinary drive nodes.
+    pub(crate) links: super::links::Panel,
     /// Latest listing per pool.
     results: BTreeMap<String, DriveLoad>,
     /// Listing runs off the UI thread: reading cloud metadata takes seconds.
@@ -339,6 +342,7 @@ impl DriveForm {
     /// Switch to `pool`, resetting search and explorer state when it changes.
     pub(crate) fn select(&mut self, pool: String) {
         if pool != self.pool {
+            self.matched.leave();
             self.organize.leave();
             self.workspace.cancel_review();
             self.opening.leave();
@@ -358,6 +362,7 @@ impl DriveForm {
             self.explorer_delete.cancel();
             self.folder_checkpoints.close();
             self.shared_collections.close();
+            self.links.leave();
             self.local_probe = None;
         }
     }
@@ -724,6 +729,7 @@ impl DriveForm {
 
     pub(crate) fn poll_workspace(&mut self, mount: &mut crate::gui::screens::storage::mount::MountForm, settings: &mut crate::gui::settings::GuiSettings) {
         self.opening.poll();
+        self.links.poll();
         let moved = self.organize.poll();
         let deleted = self.explorer_delete.poll();
         for pool in moved.into_iter().chain(deleted) {
@@ -747,6 +753,7 @@ impl DriveForm {
 
     /// Drop only the old view and unsubmitted confirmations, not running jobs.
     pub(crate) fn suspend_ambiguous_mount_view(&mut self) {
+        self.matched.leave();
         self.organize.leave();
         self.opening.leave();
         // An identical display path in a different workspace is not the
@@ -767,6 +774,7 @@ impl DriveForm {
         self.archive_drop.reset();
         self.folder_checkpoints.close();
         self.shared_collections.suspend();
+        self.links.leave();
         self.offline.leave();
     }
 

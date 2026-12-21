@@ -11,10 +11,26 @@
 //! previewed moved bytes per copied byte. Order is the only change: every move
 //! still passes the same `transition` (identity, logical capacity, limits) and
 //! the same gap/no-overshoot rules, and frozen plans are never re-planned.
+//!
+//! Physical peak gate (`with_peak_gate`, opt-in per rebalancer): copies are
+//! written while every original is kept, and a full copy rewrites the kept
+//! shards of a touched unit on their own (often nearly full) disk. A unit's
+//! mandatory work is always charged to a per-domain peak ledger; its optional
+//! moves are kept only when no domain they add bytes to goes below zero.
+//! Otherwise the unit keeps exactly its departures. The gate only removes
+//! optional moves that `storage_preview` would reject anyway; it never admits
+//! a write (execution admission is unchanged) and ignores outputs it does not
+//! plan (re-encodes, later batches).
 use crate::prelude::*;
 use crate::storage::admin::budget::TargetBudget;
 
 pub(crate) const MIN_GAP: f64 = 0.05;
+
+/// Stable start of the plan note that lists optional moves left out by the
+/// physical peak gate (read by the GUI; wording after it may change).
+pub(crate) const PEAK_DEFERRED_NOTE: &str = "physical peak: optional balance deferred";
+/// Marker before the comma-separated capacity domains short at the peak.
+pub(crate) const PEAK_DEFERRED_DOMAINS: &str = "Short at the peak: ";
 
 #[derive(Debug)]
 struct Account {
@@ -48,6 +64,21 @@ pub(crate) struct Rebalancer {
     tally: Mutex<BTreeMap<String, Tally>>,
     /// What staged batches did, for the plan notes only.
     order: Mutex<OrderTally>,
+    /// Physical peak ledger; None keeps the logical-only behaviour.
+    peak: Option<Mutex<PeakLedger>>,
+}
+
+/// Free bytes per capacity domain while every original is retained, minus
+/// the bytes this rebalancer's units write (signed: mandatory work may
+/// already exceed it), plus what the gate left out (plan notes only).
+#[derive(Debug, Default)]
+struct PeakLedger {
+    free: BTreeMap<String, i128>,
+    /// Domains whose shortfall made the gate refuse at least once.
+    short: BTreeSet<String>,
+    units: usize,
+    moves: usize,
+    full_copy: bool,
 }
 
 /// One unit (archive or drive file) of a staged rebalance batch.
@@ -77,6 +108,9 @@ struct Settled {
     spread: usize,
     balanced: usize,
     remaining_limits: usize,
+    /// Optional moves left out by the physical peak gate, and where.
+    peak_deferred: usize,
+    peak_short: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +175,15 @@ impl Rebalancer {
         if accounts.is_empty() { bail!("the pool has no remotes"); }
         Ok(Self { placement: target.placement, accounts, initial: budgets.clone(),
             budgets: Mutex::new(budgets), tally: Mutex::new(BTreeMap::new()),
-            order: Mutex::new(OrderTally::default()) })
+            order: Mutex::new(OrderTally::default()), peak: None })
+    }
+
+    /// Enables the physical peak gate, seeded with the same per-domain free
+    /// bytes (originals retained) the logical budget started from.
+    pub(crate) fn with_peak_gate(mut self) -> Self {
+        let free = self.initial.iter().map(|(k, v)| (k.clone(), i128::from(*v))).collect();
+        self.peak = Some(Mutex::new(PeakLedger { free, ..PeakLedger::default() }));
+        self
     }
 
     /// Independent bounds. Retain the existing rebalance policy's bounds:
@@ -366,6 +408,98 @@ impl Rebalancer {
         out
     }
 
+    /// Group/domain limits still above their cap with `moves` applied.
+    fn remaining_limits(&self, manifest: &Manifest, moves: &Moves) -> usize {
+        let parity = Self::parity(manifest);
+        Self::groups(manifest).values().map(|members| {
+            let limits = self.limits(members.len(), parity);
+            let counts = self.counts(&self.locate(manifest, members, moves));
+            limits.iter().filter(|(k, cap)| counts.get(*k).copied().unwrap_or(0) > **cap).count()
+        }).sum()
+    }
+
+    /// Physical bytes a written unit creates per capacity domain, mirroring
+    /// `exact::freeze_loaded` and `storage_preview::specs`: every shard in a
+    /// full copy (kept shards are rewritten on their own account), only moved
+    /// shards in minimal transfer, each at its crypto bound, plus one metadata
+    /// object per pool account. Shards without a pool account (unresolved
+    /// departures) are skipped: such an entry is blocked anyway.
+    fn written_bytes(&self, manifest: &Manifest, moves: &Moves, full_copy: bool) -> BTreeMap<String, u128> {
+        let mut out = BTreeMap::<String, u128>::new();
+        let mut add = |domain: &str, bytes: u128| {
+            let n = out.entry(domain.to_owned()).or_default();
+            *n = n.saturating_add(bytes);
+        };
+        for shard in &manifest.shards {
+            let moved = moves.get(&shard.index);
+            if moved.is_none() && !full_copy { continue; }
+            let remote = moved.unwrap_or(&shard.remote);
+            if let Some(a) = self.accounts.iter().find(|a| &a.remote == remote) {
+                add(&a.capacity_domain, super::exact::stored_bound(shard.size).map_or(u128::MAX, u128::from));
+            }
+        }
+        let json = serde_json::to_vec(manifest).map_or(0, |v| v.len() as u128);
+        let meta = json.saturating_mul(8)
+            .saturating_add((manifest.shards.len() as u128).saturating_mul(4096))
+            .saturating_add(1024 * 1024);
+        for a in &self.accounts { add(&a.capacity_domain, meta); }
+        out
+    }
+
+    /// `settle_on` behind the physical peak gate (module docs). `written`:
+    /// the unit is written even without optional moves (its departures or
+    /// its own relocation). Without the gate this is exactly `settle_on`.
+    fn settle_gated(
+        &self, manifest: &Manifest, departed: &Moves, written: bool, full_copy: bool,
+        budgets: &mut BTreeMap<String, u64>,
+        mandatory_left: &mut BTreeMap<String, u128>,
+    ) -> Settled {
+        let Some(peak) = &self.peak else { return self.settle_on(manifest, departed, budgets) };
+        let mut scratch = budgets.clone();
+        let settled = self.settle_on(manifest, departed, &mut scratch);
+        let optional = settled.moves.len().saturating_sub(departed.len());
+        let base = if written { self.written_bytes(manifest, departed, full_copy) } else { BTreeMap::new() };
+        // Reserve the rest of the batch's mandatory copies before evaluating
+        // even the first optional move. Never turn a saturated estimate into
+        // apparently available space by subtracting from it.
+        for (domain, bytes) in &base {
+            if let Some(remaining) = mandatory_left.get_mut(domain) {
+                if *remaining != u128::MAX {
+                    *remaining = remaining.saturating_sub(*bytes);
+                }
+            }
+        }
+        let cost = if optional == 0 { base.clone() } else { self.written_bytes(manifest, &settled.moves, full_copy) };
+        let mut ledger = peak.lock().unwrap_or_else(|e| e.into_inner());
+        // Only domains the optional moves add bytes to must still fit; a
+        // domain already short from mandatory work never takes more.
+        let short: BTreeMap<String, u128> = cost.iter().filter_map(|(d, &bytes)| {
+            if bytes <= base.get(d).copied().unwrap_or(0) { return None; }
+            let free = ledger.free.get(d).copied().unwrap_or(0);
+            let needed = bytes.saturating_add(mandatory_left.get(d).copied().unwrap_or_default());
+            let after = free.saturating_sub(i128::try_from(needed).unwrap_or(i128::MAX));
+            (after < 0).then(|| (d.clone(), after.unsigned_abs()))
+        }).collect();
+        if short.is_empty() {
+            charge(&mut ledger.free, &cost);
+            *budgets = scratch;
+            return settled;
+        }
+        charge(&mut ledger.free, &base);
+        ledger.units += 1;
+        ledger.moves += optional;
+        ledger.full_copy |= full_copy;
+        ledger.short.extend(short.keys().cloned());
+        Settled {
+            moves: departed.clone(),
+            remaining_limits: self.remaining_limits(manifest, departed),
+            peak_deferred: optional,
+            peak_short: short.into_iter().map(|(d, n)| format!("{d} (short by {})",
+                crate::presentation::format_bytes(u64::try_from(n).unwrap_or(u64::MAX)))).collect(),
+            ..Settled::default()
+        }
+    }
+
     fn reasons(&self, manifest: &Manifest, forced: &BTreeSet<u32>, placed: usize, s: &Settled) -> Vec<String> {
         let mut reasons = Vec::new();
         for (n, text) in [(placed, "moving shard(s) placed by free ratio"),
@@ -380,6 +514,9 @@ impl Rebalancer {
         }).count();
         if unresolved > 0 { reasons.push(format!("rebalance blocked: {unresolved} mandatory shard move(s) have no destination satisfying identity, logical capacity and shard limits")); }
         if s.remaining_limits > 0 { reasons.push(format!("rebalance blocked: {} group/domain limit(s) remain above their cap; no non-worsening whole-shard repair found", s.remaining_limits)); }
+        if s.peak_deferred > 0 {
+            reasons.push(format!("rebalance deferred: {} optional shard move(s) left out; writing this unit while the originals are kept would exceed the free space of {}", s.peak_deferred, s.peak_short.join(", ")));
+        }
         reasons
     }
 
@@ -388,7 +525,11 @@ impl Rebalancer {
     pub(crate) fn plan(&self, manifest: &Manifest, forced: &BTreeSet<u32>) -> (Moves, Vec<String>) {
         let mut budgets = self.lock_budgets();
         let departed = self.depart_on(manifest, forced, &mut budgets);
-        let settled = self.settle_on(manifest, &departed, &mut budgets);
+        // No relocation flag or transfer mode here: with the peak gate on, a
+        // unit with forced shards counts as written and the cost as a full
+        // copy (the conservative choice).
+        let written = !forced.is_empty() || !departed.is_empty();
+        let settled = self.settle_gated(manifest, &departed, written, true, &mut budgets, &mut BTreeMap::new());
         drop(budgets);
         let reasons = self.reasons(manifest, forced, departed.len(), &settled);
         self.record(manifest, &settled.moves);
@@ -409,9 +550,18 @@ impl Rebalancer {
             .map(|u| self.depart_on(u.manifest, u.forced, &mut budgets)).collect();
         let (first, mut rest): (Vec<usize>, Vec<usize>) = (0..units.len())
             .partition(|&k| units[k].relocating || !departed[k].is_empty());
+        let mut mandatory_left = BTreeMap::<String, u128>::new();
+        if self.peak.is_some() {
+            for &k in &first {
+                for (domain, bytes) in self.written_bytes(units[k].manifest, &departed[k], full_copy) {
+                    let reserved = mandatory_left.entry(domain).or_default();
+                    *reserved = reserved.saturating_add(bytes);
+                }
+            }
+        }
         let mut settled: Vec<Option<Settled>> = units.iter().map(|_| None).collect();
         for &k in &first {
-            settled[k] = Some(self.settle_on(units[k].manifest, &departed[k], &mut budgets));
+            settled[k] = Some(self.settle_gated(units[k].manifest, &departed[k], true, full_copy, &mut budgets, &mut mandatory_left));
         }
         if full_copy && rest.len() > 1 {
             let snapshot: BTreeMap<String, u64> = (*budgets).clone();
@@ -428,7 +578,7 @@ impl Rebalancer {
             rest = keyed.into_iter().map(|(_, _, _, k)| k).collect();
         }
         for &k in &rest {
-            settled[k] = Some(self.settle_on(units[k].manifest, &departed[k], &mut budgets));
+            settled[k] = Some(self.settle_gated(units[k].manifest, &departed[k], false, full_copy, &mut budgets, &mut mandatory_left));
         }
         drop(budgets);
         let moved_more = |k: usize| settled[k].as_ref().is_some_and(|s| s.moves.len() > departed[k].len());
@@ -548,11 +698,28 @@ impl Rebalancer {
                 order.departures, order.rides, order.optional));
         }
         drop(order);
+        if let Some(peak) = &self.peak {
+            let ledger = peak.lock().unwrap_or_else(|e| e.into_inner());
+            if ledger.units > 0 {
+                let minimal = if ledger.full_copy { " (--minimal-transfer writes only the moved shards, but needs every PC upgraded and stopped)" } else { "" };
+                let names = ledger.short.iter().cloned().collect::<Vec<_>>().join(", ");
+                lines.push(format!("  {PEAK_DEFERRED_NOTE} for {} unit(s) ({} shard move(s)); every mandatory move is still planned. Copies are written while the originals are kept, so these moves do not fit yet: run this plan, finish clean-up, then plan --rebalance again to continue{minimal}. {PEAK_DEFERRED_DOMAINS}{names}",
+                    ledger.units, ledger.moves));
+            }
+        }
         lines.push(format!("  residual logical free-ratio gap: {:.1} percentage points (whole-shard threshold {:.1})", max - min, MIN_GAP * 100.0));
         if max - min > MIN_GAP * 100.0 {
             lines.push("  remaining gap: whole-shard size/no-overshoot, shard limits, read spread or policy order can block further moves; physical admission is checked separately".into());
         }
         lines
+    }
+}
+
+/// Subtracts a unit's physical cost from the peak ledger (saturating).
+fn charge(free: &mut BTreeMap<String, i128>, cost: &BTreeMap<String, u128>) {
+    for (domain, bytes) in cost {
+        let n = free.entry(domain.clone()).or_default();
+        *n = n.saturating_sub(i128::try_from(*bytes).unwrap_or(i128::MAX));
     }
 }
 
@@ -564,3 +731,6 @@ fn shard_bytes(manifest: &Manifest, pick: impl Fn(&Shard) -> bool) -> u64 {
 #[cfg(test)]
 #[path = "rebalance_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod qualification;

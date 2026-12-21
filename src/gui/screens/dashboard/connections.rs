@@ -1,7 +1,7 @@
 //! Live workspace summaries. Never use an account quota or an empty queue
 //! as proof of remote durability, peer delivery, or a clean unmount.
 use crate::gui::i18n::{relative_age_at, tr, trf};
-use crate::gui::screens::monitoring::CardTab;
+use crate::gui::screens::monitoring::{delivery, CardTab};
 use crate::gui::state::{GuiState, Page, StorageSection};
 use crate::gui::theme;
 use crate::gui::widgets::{status_badge, StatusTone};
@@ -160,6 +160,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
         stats(ui,state,now);
         ui.add_space(4.);
         for mount in &mut state.monitoring.mounts {
+            let busy_seconds = mount.busy_seconds(now);
             ui.push_id(("home-run", &mount.entry.id), |ui| {
                 let current = live(&mount.entry, mount.status.as_ref(), now);
                 let (label,tone) = level(current, now);
@@ -181,6 +182,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
                 });
                 line(ui, &mount.entry.mountpoint, true);
                 line(ui, &mount.entry.workspace, false);
+                if let Some(seconds) = busy_seconds {
+                    let color = theme::warning_colors(ui.visuals().dark_mode).1;
+                    ui.colored_label(color, delivery::busy_message(seconds));
+                    return;
+                }
                 let Some(s) = current else {
                     theme::hint(ui,tr("Waiting for a recent sample from this exact session."));
                     return;
@@ -194,6 +200,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GuiState) {
                         .map(|at|relative_age_at(now,at)).unwrap_or_else(||tr("Unknown").into());
                     ui.label(trf("List checked: {age}", &[("age",&incoming)]));
                 });
+                theme::hint(ui, delivery::guidance(s));
                 if let Some(pull) = &s.reception {
                     if pull.stale(now) {
                         let color=theme::warning_colors(ui.visuals().dark_mode).1;

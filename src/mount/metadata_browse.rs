@@ -18,6 +18,14 @@ use super::shared_model::Event;
 use super::shared_transport::SharedTransport;
 use crate::prelude::*;
 
+/// A single library refresh lists folder metadata before the corresponding
+/// file events, in the same order as the mounted receiver. This narrows the
+/// publication race without assuming that providers list atomically.
+pub(crate) struct Listing {
+    folders: Unseen,
+    events: Unseen,
+}
+
 /// Records fetched at the same time.
 const READ_PARALLEL: usize = 8;
 /// Records fetched per page (raw bytes of one page at most are held).
@@ -136,32 +144,35 @@ impl Source {
     }
 
     /// Every record id of every replica (listing only, all replicas at once).
-    pub(crate) fn list(&self) -> Result<Unseen> {
+    pub(crate) fn list(&self) -> Result<Listing> {
+        let folders: Vec<&(dyn EventStore + Sync)> = self.folders.iter().map(|s| s as _).collect();
+        let folders = list_unseen_parallel(&folders, &BTreeSet::new())?;
         let stores: Vec<&(dyn EventStore + Sync)> = self.stores.iter().map(|s| s as _).collect();
-        list_unseen_parallel(&stores, &BTreeSet::new())
+        let events = list_unseen_parallel(&stores, &BTreeSet::new())?;
+        Ok(Listing { folders, events })
     }
 
     /// Brings `prior` up to date with `listed` (from [`Source::list`]).
-    pub(crate) fn refresh(&self, listed: &Unseen, prior: Snapshot) -> Result<Outcome> {
+    pub(crate) fn refresh(&self, listed: Listing, prior: Snapshot) -> Result<Outcome> {
         self.refresh_inner(listed, prior, false)
     }
 
     /// Generation migration cannot accept the browse-only best-effort folder
     /// view. List once and verify every listed folder strictly in this read,
     /// then return those records together with the validated file snapshot.
-    pub(crate) fn refresh_strict(&self, listed: &Unseen, prior: Snapshot) -> Result<Outcome> {
+    pub(crate) fn refresh_strict(&self, listed: Listing, prior: Snapshot) -> Result<Outcome> {
         self.refresh_inner(listed, prior, true)
     }
 
-    fn refresh_inner(&self, listed: &Unseen, prior: Snapshot, strict: bool) -> Result<Outcome> {
+    fn refresh_inner(&self, listed: Listing, prior: Snapshot, strict: bool) -> Result<Outcome> {
         let before = prior.folders.clone();
         let replicas: Vec<_> = self.dirs.iter().map(ReplicaDirs::replica).collect();
         let read = |unseen: &Unseen, skip: &dyn Fn(&str) -> bool| {
             read_parallel(&self.stores, unseen, skip)
         };
-        let mut outcome = refresh_with(listed, &replicas, prior, &read)?;
+        let mut outcome = refresh_with(&listed.events, &replicas, prior, &read)?;
         let stores: Vec<&(dyn EventStore + Sync)> = self.folders.iter().map(|s| s as _).collect();
-        let listed_folders = list_unseen_parallel(&stores, &BTreeSet::new())?;
+        let listed_folders = listed.folders;
         let complete = before
             .keys()
             .all(|id| listed_folders.entries.contains_key(id));

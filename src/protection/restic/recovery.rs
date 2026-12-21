@@ -136,9 +136,7 @@ fn enabled() -> Result<(), Problem> {
 /// record MAC and independently checking all ticket bindings.
 pub(crate) fn open_record(record: &Path, key_file: &Path) -> Result<Verified, Problem> {
     enabled()?;
-    let key = files::key(key_file)?;
-    let bytes = files::read_record(record)?;
-    record::decode(&bytes, &key)
+    files::verify_pair(record, key_file)
 }
 
 /// A selection summary is not evidence of delivery or of recovered data.

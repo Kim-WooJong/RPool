@@ -9,6 +9,8 @@ pub(crate) mod inspection {
     pub(crate) use super::private::owner_only;
 }
 mod source;
+/// Read-only peer receipt evidence from a stopped v6 workspace.
+pub(crate) use source::receipt;
 mod transfer;
 
 use anyhow::{ensure, Context, Result};

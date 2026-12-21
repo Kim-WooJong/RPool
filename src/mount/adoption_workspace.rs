@@ -107,6 +107,8 @@ fn inspect_and_export(rclone: &str, workspace: &Path) -> Result<(Vec<String>, Ve
     )
     .context("stop this drive's mount before switching it")?;
     let state = drive.state.lock().unwrap();
+    anyhow::ensure!(state.move_outbox.is_empty(),
+        "file move evidence is still unpublished; finish sync before adopting another generation");
     let mut out = Vec::new();
     for intent in &state.pending {
         out.push(match intent.spool {

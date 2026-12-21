@@ -268,6 +268,22 @@ pub(super) enum Coverage {
     NoRecord,
 }
 
+/// How the latest record of one kind relates to the newest local snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// The latest record covers the newest snapshot.
+    Covers,
+    /// The latest record is older than the newest snapshot: no record of this
+    /// kind can cover it.
+    Older,
+    /// The latest record is not older than the newest snapshot, yet is not
+    /// recorded as covering it. An earlier record is not visible, so nothing
+    /// more is known.
+    Other,
+    /// No record of this kind at all.
+    NoRecord,
+}
+
 /// The overall statement. Never "healthy": it only says what the records cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Headline {
@@ -287,12 +303,42 @@ impl Reading {
         self.checked_at <= now.saturating_add(SKEW) && now.saturating_sub(self.checked_at) <= FRESH
     }
 
+    /// A record made before the newest snapshot existed cannot cover it, so a
+    /// "covers" flag next to such a time is never taken at its word.
     fn coverage(&self, checked: Option<u64>, matches: bool) -> Coverage {
         match (checked, matches) {
             (None, _) => Coverage::NoRecord,
-            (Some(_), true) => Coverage::Covers,
-            (Some(_), false) => Coverage::Behind,
+            (Some(at), true) if self.newest_local.is_some_and(|newest| at >= newest) => {
+                Coverage::Covers
+            }
+            (Some(_), _) => Coverage::Behind,
         }
+    }
+
+    /// Finer than [`Coverage`]: why a recorded check does not cover the newest
+    /// snapshot. The status names only the latest record of each kind, and a
+    /// record is never made before its snapshot exists. So a latest record dated
+    /// before the newest snapshot proves that no record of that kind covers it
+    /// (`Older`). A later one that is flagged "not covering" only shows that the
+    /// latest record is for another snapshot, or that the newest one cannot be
+    /// told apart from another; an earlier record is invisible (`Other`).
+    fn standing(&self, checked: Option<u64>, matches: bool) -> Standing {
+        match (self.coverage(checked, matches), checked, self.newest_local) {
+            (Coverage::Covers, _, _) => Standing::Covers,
+            (Coverage::NoRecord, _, _) => Standing::NoRecord,
+            (Coverage::Behind, Some(at), Some(newest)) if at < newest => Standing::Older,
+            (Coverage::Behind, _, _) => Standing::Other,
+        }
+    }
+
+    /// Remote verification, in detail.
+    pub(super) fn remote_standing(&self) -> Standing {
+        self.standing(self.remote_verified, self.remote_matches)
+    }
+
+    /// Restore drill, in detail.
+    pub(super) fn drill_standing(&self) -> Standing {
+        self.standing(self.rehearsed, self.rehearsal_matches)
     }
 
     /// Remote verification versus the newest local snapshot.

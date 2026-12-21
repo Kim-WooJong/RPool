@@ -121,12 +121,13 @@ status output is unchanged.
 - Unscoped policies keep format 1 and byte-identical JSON, so their binding
   key and checkpoint checksum are unchanged, and current readers default an
   absent scope to none.
-- A scoped policy is format 2 with an extra `scope` field. Older binaries
-  and the v1 readiness reader reject it (unknown field and format), so it can
-  never be read as an unrestricted grant.
-- The readiness projection (`protection readiness`, incident evidence and the
-  GUI panel) was deliberately not changed: it reports a scoped job as an
-  unreadable journal (fail closed), never as a ready or unbounded one.
+- A scoped policy is format 2 with a mandatory `scope`. Older readiness
+  readers (including 2.31.0) reject this format rather than treating the
+  grant as unrestricted. The updated [readiness reader](RESTIC_READINESS.md)
+  checks the policy and checkpoint together, and distinguishes an expired
+  job, a closed window, and a hold for review. It does not approve a run or
+  reveal the selected paths or numeric bounds. The operator's `status`
+  command is still the place to check the exact bounds.
 
 ## Limitations
 

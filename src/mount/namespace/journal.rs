@@ -25,6 +25,7 @@
 //! removes the journal, so a journal that names another checkpoint is stale
 //! and ignored: it can only be left over from an interrupted compaction.
 use super::{Intent, Namespace};
+use crate::mount::file_moves::Batch;
 use crate::mount::folders::FolderRecord;
 use crate::mount::shared_model::Event;
 use crate::prelude::*;
@@ -307,6 +308,12 @@ pub(super) struct Delta {
     folders_published_del: Vec<String>,
     #[serde(default)]
     folders_version: u32,
+    /// Move-outbox batches added or changed, by batch id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    move_outbox_put: BTreeMap<String, Batch>,
+    /// Move-outbox batch ids removed (published or dropped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    move_outbox_del: Vec<String>,
     /// Pending-list change; `None` when the list is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingDelta>,
@@ -433,6 +440,10 @@ impl Delta {
             (delta.folders_published_add, delta.folders_published_del) =
                 diff_set(&old.folders_published, &new.folders_published);
         }
+        if !Shared::ptr_eq(&old.move_outbox, &new.move_outbox) {
+            (delta.move_outbox_put, delta.move_outbox_del) =
+                diff_map(&old.move_outbox, &new.move_outbox, |a, b| a == b);
+        }
         delta.pending = diff_pending(&old.pending, &new.pending);
         delta
     }
@@ -457,6 +468,8 @@ impl Delta {
             && self.folder_records_del.is_empty()
             && self.folders_published_add.is_empty()
             && self.folders_published_del.is_empty()
+            && self.move_outbox_put.is_empty()
+            && self.move_outbox_del.is_empty()
             && self.pending.is_none()
     }
 
@@ -525,6 +538,11 @@ impl Delta {
                 self.folders_published_add,
                 self.folders_published_del,
             )?;
+        }
+        if !self.move_outbox_del.is_empty() || !self.move_outbox_put.is_empty() {
+            let outbox = &mut *state.move_outbox;
+            remove_all(outbox, self.move_outbox_del)?;
+            outbox.extend(self.move_outbox_put);
         }
         match self.pending {
             None => {}

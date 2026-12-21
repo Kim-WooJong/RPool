@@ -1,0 +1,20 @@
+{
+  "Match a folder…": "フォルダーを照合…",
+  "Choose one pool, stop its mounts and workspace, and finish other actions first.": "プールを1つ選択し、そのマウントとワークスペースを停止して、他の操作を終了してください。",
+  "Matched folder · read only": "照合したフォルダー · 読み取り専用",
+  "This compares cloud metadata only. It does not mean this PC received or verified the files. Nothing is installed or saved.": "クラウドのメタデータだけを照合します。このPCでファイルを受信または検証したことを意味しません。ワークスペースへの反映や保存は行いません。",
+  "Enter exact paths such as Photos/Trip, even if the new folder is not visible here yet.": "新しいフォルダーがまだここに表示されていなくても、Photos/Trip のように正確なパスを入力してください。",
+  "The former folder must be absent and separate: not the same folder, its parent or its child.": "以前のフォルダーはすでに存在せず、新しいフォルダーと同じでも、その上位や下位でもない必要があります。",
+  "Select this PC’s private device key file. Never paste or share its contents.": "このPCのデバイス秘密鍵ファイルを選択してください。内容は絶対に貼り付けたり共有したりしないでください。",
+  "Choose key file…": "鍵ファイルを選択…",
+  "Paste the signed offer unchanged, on one line (maximum 4096 characters).": "署名付きのリクエストを変更せずに1行で貼り付けてください（最大4096文字）。",
+  "Allow one online read of metadata only for pool {pool}, for this comparison. Do not download files.": "今回の照合に限り、プール「{pool}」のメタデータだけをオンラインで1回読み取ることを許可します。ファイルはダウンロードしません。",
+  "Check cloud metadata once": "クラウドのメタデータを1回照合",
+  "Checking the signed offer against cloud metadata… Closing discards the result, not the running check.": "署名付きのリクエストをクラウドのメタデータと照合中です… 閉じても照合は続きますが、結果は破棄されます。",
+  "Finishing the metadata check. Its result will be discarded.": "メタデータの照合を終了しています。結果は破棄されます。",
+  "No match to show. Check the paths, keys, offer, publication and mount status. Close to start a new review.": "表示できる一致結果はありません。パス、鍵、リクエスト、公開とマウントの状態を確認してください。新しく照合するにはこの画面を閉じてください。",
+  "The offer expired or the clock changed. The view was discarded.": "リクエストが期限切れになったか、時計が変更されたため、結果を破棄しました。",
+  "Metadata matched · {files} files · {folders} folders": "メタデータが一致 · ファイル {files} 件 · フォルダー {folders} 件",
+  "Show the entire matched folder in memory": "一致したフォルダー全体をメモリ上だけで表示",
+  "{n} bytes": "{n} バイト"
+}

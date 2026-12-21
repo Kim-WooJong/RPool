@@ -1,5 +1,5 @@
 use super::{Panel, Review};
-use crate::collections::organize::{self, Outcome, Plan, Problem, Query, Row};
+use crate::collections::organize::{self, undo, Insights, Outcome, Plan, Problem, Query, Row};
 use crate::drive_history::app_session;
 use crate::pool::browse_local::MountedStamp;
 use eframe::egui;
@@ -11,8 +11,11 @@ use std::sync::{
 use std::time::Instant;
 
 enum Reply {
-    Preview(Plan),
+    Preview(Plan, Insights),
     Applied(Outcome),
+    /// A label batch plus its private local undo reference, returned only
+    /// for confirmed owned additions. Kept in memory, never logged.
+    Recorded(Outcome, Option<String>),
 }
 
 pub(super) struct Job {
@@ -36,6 +39,10 @@ pub(super) struct Receipt {
     pub(super) selected: Vec<Row>,
     // A disconnected worker cannot establish whether it wrote anything.
     pub(super) result: Option<Result<Outcome, Problem>>,
+    // Private, opaque and local to this profile. Only for confirmed additions;
+    // shown on an explicit click, dropped when the receipt is acknowledged.
+    pub(super) reference: Option<String>,
+    pub(super) reveal: bool,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -73,7 +80,7 @@ impl Receipt {
 }
 
 // Wake the GUI even if the worker unwinds before sending a reply.
-struct Wake(egui::Context);
+pub(super) struct Wake(pub(super) egui::Context);
 
 impl Drop for Wake {
     fn drop(&mut self) {
@@ -83,7 +90,7 @@ impl Drop for Wake {
 
 // Recheck the live owner on the worker, not just the GUI's last listing.
 // The service still has to validate the exact plan/revisions at commit.
-fn check_owner(pool: &str, stamp: Option<&MountedStamp>) -> Result<(), Problem> {
+pub(super) fn check_owner(pool: &str, stamp: Option<&MountedStamp>) -> Result<(), Problem> {
     let owners = app_session::owners(pool).map_err(|_| Problem::Workspace)?;
     match (owners.as_slice(), stamp) {
         ([], None) => Ok(()),
@@ -156,8 +163,13 @@ impl Panel {
                         return Err(Problem::Stale);
                     }
                     match confirm {
-                        None => organize::plan(&rclone, &q).map(Reply::Preview),
-                        Some(id) => organize::apply(&rclone, &q, &id, &numbers).map(Reply::Applied),
+                        None => organize::preview(&rclone, &q).map(|(p, i)| Reply::Preview(p, i)),
+                        // Moves (LAB only) are not label additions and have no undo record.
+                        Some(id) if q.move_to.is_some() => {
+                            organize::apply(&rclone, &q, &id, &numbers).map(Reply::Applied)
+                        }
+                        Some(id) => undo::apply(&rclone, &q, &id, &numbers)
+                            .map(|(out, reference)| Reply::Recorded(out, reference)),
                     }
                 });
                 let _ = tx.send(result);
@@ -177,6 +189,8 @@ impl Panel {
 
     /// Polled even off-page. Invalidate the local listing after any attempted move.
     pub(crate) fn poll(&mut self) -> Option<String> {
+        // Inspection and undo never change paths; no listing refresh.
+        self.poll_side();
         let result = match self.job.as_ref()?.rx.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => None,
@@ -186,15 +200,24 @@ impl Panel {
         if !job.selected.is_empty() {
             let moving = job.query.move_to.is_some();
             let pool = job.query.pool;
+            let (result, reference) = match result {
+                Some(Ok(Reply::Applied(outcome))) => (Some(Ok(outcome)), None),
+                Some(Ok(Reply::Recorded(outcome, reference))) => {
+                    // Never offer an undo for a batch without a confirmed addition.
+                    let reference = reference
+                        .filter(|r| !moving && !r.is_empty() && !outcome.confirmed.is_empty());
+                    (Some(Ok(outcome)), reference)
+                }
+                Some(Err(e)) => (Some(Err(e)), None),
+                _ => (None, None),
+            };
             let mut receipt = Receipt {
                 folder: job.query.folder,
                 moving,
                 selected: job.selected,
-                result: match result {
-                    Some(Ok(Reply::Applied(outcome))) => Some(Ok(outcome)),
-                    Some(Err(e)) => Some(Err(e)),
-                    _ => None,
-                },
+                result,
+                reference,
+                reveal: false,
             };
             receipt.forget_verified_batch();
             self.receipts.insert(pool.clone(), receipt);
@@ -216,10 +239,12 @@ impl Panel {
             return None;
         }
         match result {
-            Some(Ok(Reply::Preview(plan))) if plan.rows.len() <= 64 => {
+            Some(Ok(Reply::Preview(plan, insights))) if plan.rows.len() <= 64 => {
+                // The same worker-side check protects CLI and Explorer previews.
                 self.review = Some(Review {
                     query: job.query,
                     plan,
+                    insights,
                     requested: job.requested,
                     selected: Default::default(),
                     armed: false,

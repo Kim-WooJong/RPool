@@ -83,5 +83,20 @@
   "{n} new missed slot(s) since the previous check": "前回の確認以降に見逃したスロット: {n} 件増加",
   "Unreadable for {n} checks in a row": "{n} 回連続で読み取れませんでした",
   "Mark as seen": "確認済みにする",
-  "Last check: {time}": "最後の確認: {time}"
+  "Last check: {time}": "最後の確認: {time}",
+  "Scope held for review": "範囲が保留中(要確認)",
+  "Inside the allowed UTC time window": "許可されたUTC時間帯の内側",
+  "Outside the allowed UTC time window": "許可されたUTC時間帯の外側",
+  "Scope expired": "範囲の有効期限切れ",
+  "Outside allowed UTC window": "許可UTC時間帯の外",
+  "Next slot (not runnable now): {time}": "次のスロット(現在は実行不可): {time}",
+  "Scope and time-window information here is secondary. Settle the unconfirmed run first; do not retry because of it.": "ここの範囲・時間帯の情報は二次的なものです。まず未確認の実行を整理し、この情報を理由に再試行しないでください。",
+  "A scope limit was exceeded, so the schedule is held for human review. The hold can come before a run started or after a save was already recorded, so do not assume that nothing was saved, or that a save is complete or within limits. This view does not retry, resume or widen anything.": "範囲の上限を超えたため、スケジュールは人による確認待ちで保留されています。保留は実行の開始前にも、保存が記録された後にも起こりえます。何も保存されていない、あるいは保存が完全で上限内だと決めつけないでください。この画面は再試行・再開・範囲の拡大を行いません。",
+  "This schedule's scope has expired, so no new run will start. Expiry only limits new starts: a save begun earlier may still be running or unconfirmed. The schedule is not protecting new data now. Settle anything unconfirmed, held or missed first. A scope review or renew-after-boot cannot renew it, and the authorization is immutable. Nothing here renews or widens it.": "このスケジュールの範囲は期限切れのため、新しい実行は開始されません。期限切れが制限するのは新規の開始だけで、それ以前に始まった保存はまだ実行中、または未確認のままかもしれません。現在、新しいデータは保護されていません。まず未確認・保留・スキップされた項目を整理してください。範囲の確認や起動後の更新では期限を更新できず、承認内容も変更できません。ここでは何も更新・拡大しません。",
+  "The time is outside the allowed UTC window of this schedule's scope, so no new run will start. The window only limits new starts: a save begun earlier may still be running or unconfirmed. This is expected, not a failure, but it is not an all-clear, and earlier records are not cleared.": "現在時刻はこのスケジュールの範囲で許可されたUTC時間帯の外のため、新しい実行は開始されません。時間帯が制限するのは新規の開始だけで、それ以前に始まった保存はまだ実行中、または未確認のままかもしれません。想定どおりの状態で失敗ではありませんが、問題がないという意味ではなく、以前の記録が解消されるわけでもありません。",
+  "To assess a scope hold: do not start or retry a backup. Compare the last saved slot with what you expect and, if unsure, check the original output first. Then decide yourself why the limit was exceeded. A review never widens the scope and nothing resumes automatically. This panel cannot review, release or resume it.": "範囲の保留を評価するときは、バックアップを開始も再試行もしないでください。最後に保存されたスロットを想定と比べ、確信が持てなければ先に元の出力を確認してください。そのうえで上限を超えた理由を自分で判断してください。確認しても範囲は広がらず、自動で再開されることもありません。この画面では確認・解除・再開はできません。",
+  "Releasing a hold needs your own explicit assessment: compare the last saved slot and the repository with what you expect, and decide why the limit was exceeded and whether the scope should stay as it is. Do not raise a limit just to clear the hold. A review never widens the scope and nothing resumes automatically. This guide cannot review, release or resume it.": "保留を解除するには、自分で明示的に評価する必要があります。最後に保存されたスロットとリポジトリを想定と比べ、上限を超えた理由と、範囲をそのままにすべきかを判断してください。保留を解消するためだけに上限を上げないでください。確認しても範囲は広がらず、自動で再開されることもありません。このガイドでは確認・解除・再開はできません。",
+  "I do not assume that nothing was saved: a save may already be recorded.": "何も保存されていないとは決めつけません。保存がすでに記録されている可能性があります。",
+  "I will assess the scope hold myself and will not widen a limit just to clear it.": "範囲の保留は自分で評価し、保留を解消するためだけに上限を広げません。",
+  "I do not assume this schedule is protecting new data while its scope is expired.": "範囲が期限切れの間は、このスケジュールが新しいデータを保護していると決めつけません。"
 }

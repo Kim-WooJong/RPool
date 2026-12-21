@@ -22,6 +22,8 @@ Smart read can incur different provider fees and delay the start of playback or 
 
 ## Explorer and offline copies
 
+Select a published file and choose **File links…** for [shared virtual folders](FILE_LINKS.md). New links follow a single verified file history by default. Choose a fixed revision if a later edit must not replace the target. The file ID is independent of the link's own identity. Multiple PCs may need to refresh their listings. Review any competing paths; never repeat an unconfirmed change automatically.
+
 Choose **File Explorer → Open workspace…** to manage a pool without an OS
 mount. Use the same persistent local workspace and cache limits as Drive.
 Close the drive first; opening the workspace resumes sync. A successful

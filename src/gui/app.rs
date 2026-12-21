@@ -171,7 +171,9 @@ impl RpoolGui {
 
     /// These workers outlive the page that originated the request.
     fn input_job(&self) -> bool {
-        self.state.inventory.drive.opening.handing_off()
+        self.state.inventory.drive.matched.busy()
+            || self.state.inventory.drive.links.busy()
+            || self.state.inventory.drive.opening.handing_off()
             || self.state.inventory.drive.opening.preparing()
             || self.state.inventory.drive.organize.busy()
             || self.state.inventory.drive.explorer_delete.running()
@@ -549,6 +551,8 @@ impl eframe::App for RpoolGui {
             self.state.protection.leave();
         }
         if self.state.page != Page::Explorer {
+            self.state.inventory.drive.matched.leave();
+            self.state.inventory.drive.links.leave();
             self.state.inventory.drive.organize.leave();
             self.state.inventory.drive.workspace.cancel_review();
             self.state.inventory.drive.explorer_delete.cancel();
@@ -561,7 +565,12 @@ impl eframe::App for RpoolGui {
             self.state.inventory.drive.history.windows_drag.clear();
         }
         let pinning = self.state.inventory.drive.offline.busy();
+        let matching = self.state.inventory.drive.matched.busy();
         egui::CentralPanel::default().show(ui, |ui| match self.state.page {
+            page if page != Page::Explorer && matching => {
+                ui.spinner();
+                ui.label(tr("Finishing the metadata check. Its result will be discarded."));
+            }
             Page::Drive | Page::Storage | Page::Settings | Page::Files | Page::Maintenance if pinning => {
                 theme::card(ui).show(ui, |ui| {
                     ui.label(tr("Finish the offline operation or close its viewer before changing storage settings."));
@@ -580,7 +589,8 @@ impl eframe::App for RpoolGui {
         });
         self.refresh_pending |= std::mem::take(&mut self.state.providers.refresh_requested);
         self.refresh_pending |= std::mem::take(&mut self.state.pools.refresh_requested);
-        if self.refresh_pending && !self.usage.is_running() && !self.state.inventory.drive.offline.busy() {
+        if self.refresh_pending && !self.usage.is_running() && !self.state.inventory.drive.offline.busy()
+            && !self.state.inventory.drive.matched.busy() {
             self.refresh_pending = false;
             self.discovery_rclone = self.state.settings.rclone.clone();
             self.usage.start(

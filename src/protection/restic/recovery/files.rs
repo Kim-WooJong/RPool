@@ -81,6 +81,35 @@ pub(super) fn key(path: &Path) -> Result<Zeroizing<[u8; 32]>, Problem> {
     Ok(key)
 }
 
+/// Use the same stable, distinct pair on inspection and on the final wizard
+/// recheck. Never allow a key alias to enter the ordinary record buffer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn verify_pair(record: &Path, key_file: &Path) -> Result<super::Verified, Problem> {
+    use crate::protection::recovery_input::Input;
+    let mut secret = Input::open(key_file).map_err(|_| Problem::Path)?;
+    let mut source = Input::open(record).map_err(|_| Problem::Path)?;
+    if secret.same_file(&source) {
+        return Err(Problem::Path);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    let length = secret.read(&mut key[..]).map_err(|_| Problem::Path)?;
+    if !raw_key(&key[..length]) {
+        return Err(Problem::Consent);
+    }
+    let mut bytes = vec![0; MAX_BYTES];
+    let length = source.read(&mut bytes).map_err(|_| Problem::Path)?;
+    let verified = super::record::decode(&bytes[..length], &key)?;
+    drop(key);
+    secret.recheck().map_err(|_| Problem::Changed)?;
+    source.recheck().map_err(|_| Problem::Changed)?;
+    Ok(verified)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn verify_pair(_: &Path, _: &Path) -> Result<super::Verified, Problem> {
+    Err(Problem::Disabled)
+}
+
 /// Cap the input before parsing; never print untrusted contents or paths.
 pub(super) fn read_record(path: &Path) -> Result<Vec<u8>, Problem> {
     let mut buf = vec![0; MAX_BYTES];

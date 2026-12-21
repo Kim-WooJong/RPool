@@ -2,6 +2,7 @@
 //! verified disk cache. Keep them separate even for two different remote
 //! objects claiming the same content. A full flight invalidates late loads.
 use super::flight::Flight;
+use super::prefetch::Ticket;
 use crate::prelude::*;
 use crate::storage::reader::{check_read_context, StorageReader};
 use std::collections::{HashMap, VecDeque};
@@ -22,11 +23,39 @@ pub(super) fn ahead_width(size: u64, end: u64, requested: usize) -> usize {
 
 type Key = (String, blake3::Hash, u64);
 
+/// The disk name only identifies verified content. A v1 root in particular
+/// does not bind the object address. Frame variable-length fields separately.
+pub(super) fn source_id(m: &Manifest, s: &Shard) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for field in [&m.archive_id, &m.content_root_blake3, &s.object] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize()
+}
+
+/// Distinguish a prefix handoff from a range failure requiring verification.
+pub(super) enum RangeRead<T = ()> {
+    /// Complete chunk or fully populated caller slice.
+    Ready(T),
+    /// No range failure: the full stream is close enough to serve a prefix.
+    Near,
+    /// Invalidated or failed: never serve a partial slice.
+    Fallback,
+}
+
+/// Snapshot the attempted width with the hit to avoid relocking the window
+/// for every small read. Admission rechecks both identity and width.
+struct Hit {
+    bytes: Arc<Vec<u8>>,
+    attempted: usize,
+}
+
 enum Slot {
     /// Invalidating a loading entry must not release its byte/thread slot
     /// until the owner actually stops. Its result will not be published.
-    Loading { discard: bool },
-    Ready(Arc<Vec<u8>>),
+    Loading { discard: bool, joined: bool },
+    Ready { bytes: Arc<Vec<u8>>, attempted: usize },
 }
 
 #[derive(Default)]
@@ -49,13 +78,20 @@ struct Load {
     windows: Arc<Windows>,
     key: Key,
     speculative: bool,
+    /// Suppress obsolete speculative results unless demand has joined.
+    ticket: Option<Ticket>,
     armed: bool,
 }
 
 impl Load {
     fn finish(&mut self, bytes: Option<Arc<Vec<u8>>>) -> Option<Arc<Vec<u8>>> {
         let mut st = self.windows.state();
-        let valid = matches!(st.slots.remove(&self.key), Some(Slot::Loading { discard: false }));
+        let valid = match st.slots.remove(&self.key) {
+            Some(Slot::Loading { discard: false, joined }) => {
+                joined || self.ticket.as_ref().is_none_or(Ticket::current)
+            }
+            _ => false,
+        };
         st.loading -= 1;
         if self.speculative {
             st.speculative -= 1;
@@ -63,7 +99,7 @@ impl Load {
         self.armed = false;
         let bytes = bytes.filter(|_| valid);
         if let Some(data) = &bytes {
-            st.slots.insert(self.key.clone(), Slot::Ready(Arc::clone(data)));
+            st.slots.insert(self.key.clone(), Slot::Ready { bytes: Arc::clone(data), attempted: 0 });
             st.order.push_back(self.key.clone());
             while st.order.len() > CHUNKS_KEPT {
                 if let Some(old) = st.order.pop_front() {
@@ -99,58 +135,68 @@ impl Windows {
     }
 
     fn register(self: &Arc<Self>, st: &mut State, key: Key, speculative: bool) -> Load {
-        st.slots.insert(key.clone(), Slot::Loading { discard: false });
+        st.slots.insert(key.clone(), Slot::Loading { discard: false, joined: false });
         st.loading += 1;
         st.speculative += usize::from(speculative);
-        Load { windows: Arc::clone(self), key, speculative, armed: true }
+        Load { windows: Arc::clone(self), key, speculative, ticket: None, armed: true }
     }
 
     /// Fill one caller-owned slice, releasing each Arc before obtaining the
-    /// next chunk. On `false` the entire slice must be overwritten by the
-    /// fallback, never appended or returned in its partial state.
+    /// next chunk. Unless Ready, the entire slice must be overwritten by
+    /// the caller, never appended or returned in its partial state.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         self: &Arc<Self>,
         reader: &Arc<StorageReader>,
         name: &str,
+        source: blake3::Hash,
         s: &Shard,
         within: u64,
         out: &mut [u8],
         retries: u32,
-        ahead: usize,
+        ahead: (usize, &Ticket),
         flight: Option<&Flight>,
-    ) -> Result<bool> {
+    ) -> Result<RangeRead> {
+        let (ahead, ticket) = ahead;
         let context = reader.operation_context();
         let end = within.checked_add(out.len() as u64)
             .filter(|end| *end <= s.size).context("range outside shard")?;
-        let object = blake3::hash(s.object.as_bytes());
         let mut start = within / CHUNK * CHUNK;
         while start < end {
-            let key = (name.to_owned(), object, start);
-            let Some(bytes) = self.chunk(reader, s, key, retries, flight)? else {
-                check_read_context(context)?;
-                return Ok(false);
+            let key = (name.to_owned(), source, start);
+            let Hit { bytes, attempted } = match self.chunk(reader, s, &key, retries, flight, within)? {
+                RangeRead::Ready(hit) => hit,
+                RangeRead::Near => return Ok(RangeRead::Near),
+                RangeRead::Fallback => {
+                    check_read_context(context)?;
+                    return Ok(RangeRead::Fallback);
+                }
             };
             let from = within.max(start);
             let next = start + bytes.len() as u64;
             let to = end.min(next);
             if to <= from {
-                return Ok(false);
+                return Ok(RangeRead::Fallback);
             }
             out[(from - within) as usize..(to - within) as usize]
                 .copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
+            if next >= end {
+                check_read_context(context)?;
+                if flight.is_some_and(|f| !f.try_mark_served()) {
+                    return Ok(RangeRead::Fallback);
+                }
+                // An already warm chunk may bridge a near gap, but must not
+                // start more network work when the full stream has caught up.
+                let width = ahead_width(s.size, end, ahead);
+                if width > attempted && !near(flight, within) {
+                    for distance in attempted + 1..=width {
+                        self.spawn(reader, s, &key, &bytes, (distance, ticket), flight);
+                    }
+                }
+            }
             start = next;
         }
-        check_read_context(context)?;
-        for _ in 0..ahead_width(s.size, end, ahead) {
-            if start >= s.size || flight.is_some_and(Flight::closed) {
-                break;
-            }
-            let key = (name.to_owned(), object, start);
-            self.spawn(reader, s, key, flight);
-            start = start.saturating_add(CHUNK);
-        }
-        Ok(!flight.is_some_and(Flight::closed))
+        Ok(RangeRead::Ready(()))
     }
 
     /// On publication or rejection, drop ready chunks and revoke late ones.
@@ -160,7 +206,7 @@ impl Windows {
             if n != name {
                 return true;
             }
-            if let Slot::Loading { discard } = slot {
+            if let Slot::Loading { discard, .. } = slot {
                 *discard = true;
                 return true;
             }
@@ -175,34 +221,42 @@ impl Windows {
         self: &Arc<Self>,
         reader: &StorageReader,
         s: &Shard,
-        key: Key,
+        key: &Key,
         retries: u32,
         flight: Option<&Flight>,
-    ) -> Result<Option<Arc<Vec<u8>>>> {
+        within: u64,
+    ) -> Result<RangeRead<Hit>> {
         let mut st = self.state();
         loop {
             check_read_context(reader.operation_context())?;
             if flight.is_some_and(Flight::closed) {
-                return Ok(None);
+                return Ok(RangeRead::Fallback);
             }
-            match st.slots.get(&key) {
-                Some(Slot::Ready(bytes)) => {
-                    let bytes = Arc::clone(bytes);
-                    st.order.retain(|k| k != &key);
-                    st.order.push_back(key);
-                    return Ok(Some(bytes));
+            let room = st.loading < MAX_LOADING;
+            match st.slots.get_mut(key) {
+                Some(Slot::Ready { bytes, attempted }) => {
+                    let hit = Hit { bytes: Arc::clone(bytes), attempted: *attempted };
+                    if st.order.back() != Some(key) {
+                        st.order.retain(|k| k != key);
+                        st.order.push_back(key.clone());
+                    }
+                    return Ok(RangeRead::Ready(hit));
                 }
-                Some(Slot::Loading { discard: true }) => return Ok(None),
-                None if st.loading < MAX_LOADING => break,
-                _ => {
-                    st = self.loaded.wait_timeout(st, Duration::from_millis(100))
-                        .unwrap_or_else(|e| e.into_inner()).0;
-                }
+                Some(Slot::Loading { discard: true, .. }) => return Ok(RangeRead::Fallback),
+                // Re-evaluate after every slot wait, not only at dispatch.
+                _ if near(flight, within) => return Ok(RangeRead::Near),
+                Some(Slot::Loading { joined, .. }) => *joined = true,
+                None if room => break,
+                None => {}
             }
+            st = self.loaded.wait_timeout(st, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner()).0;
         }
-        let load = self.register(&mut st, key, false);
+        let load = self.register(&mut st, key.clone(), false);
         drop(st);
-        Ok(load.run(reader, s, retries))
+        Ok(load.run(reader, s, retries).map_or(RangeRead::Fallback, |bytes| {
+            RangeRead::Ready(Hit { bytes, attempted: 0 })
+        }))
     }
 
     /// Do not queue speculative work or retry speculative network errors.
@@ -211,18 +265,35 @@ impl Windows {
         self: &Arc<Self>,
         reader: &Arc<StorageReader>,
         s: &Shard,
-        key: Key,
+        anchor: &Key,
+        data: &Arc<Vec<u8>>,
+        ahead: (usize, &Ticket),
         flight: Option<&Flight>,
     ) {
+        let (distance, ticket) = ahead;
         let load = {
             let mut st = self.state();
-            if st.speculative >= MAX_AHEAD || st.loading >= MAX_LOADING / 2
-                || st.slots.contains_key(&key) || flight.is_some_and(Flight::closed)
+            if !ticket.current() || st.speculative >= MAX_AHEAD || st.loading >= MAX_LOADING / 2
+                || flight.is_some_and(Flight::closed)
                 || check_read_context(reader.operation_context()).is_err()
             {
                 return;
             }
-            self.register(&mut st, key, true)
+            // One attempt per distance while this exact demand chunk lives.
+            // A rejected admission spends no credit. A failed network read
+            // cannot spin up another thread on every tiny foreground hit.
+            let Some(Slot::Ready { bytes, attempted }) = st.slots.get_mut(anchor) else { return };
+            if !Arc::ptr_eq(bytes, data) || *attempted + 1 != distance {
+                return;
+            }
+            *attempted = distance;
+            let key = (anchor.0.clone(), anchor.1, anchor.2 + distance as u64 * CHUNK);
+            if st.slots.contains_key(&key) {
+                return;
+            }
+            let mut load = self.register(&mut st, key, true);
+            load.ticket = Some(ticket.clone());
+            load
         };
         let (reader, shard) = (Arc::clone(reader), s.clone());
         let _ = std::thread::Builder::new().name("rpool-range-ahead".into()).spawn(move || {
@@ -239,6 +310,11 @@ impl Windows {
     pub(super) fn ready_chunks(&self) -> usize {
         self.state().order.len()
     }
+}
+
+/// A ranged-only read without a full flight cannot hand off to a prefix.
+fn near(flight: Option<&Flight>, within: u64) -> bool {
+    flight.is_some_and(|f| within < f.written().saturating_add(NEAR))
 }
 
 #[cfg(test)]

@@ -2,11 +2,13 @@
 //! their live status (every 1 s), the live samples of the last minutes per
 //! account, and per card the selected tab and history range.
 use super::history::{HistoryState, Range};
+use super::peer::PeerState;
 use super::ring::{Ring, Sample};
 #[cfg(not(test))]
 use super::source::LiveSource;
 use super::source::MonitorSource;
 use crate::monitor::model::{MountEntry, NetStatus};
+use crate::monitor::observation::NamespaceBusy;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +45,8 @@ pub(crate) struct MountLive {
     pub entry: MountEntry,
     /// Last status read (`None` until one could be read).
     pub status: Option<NetStatus>,
+    /// An exact-run observation, not a queue sample. Held data is not live.
+    namespace_busy: Option<NamespaceBusy>,
     /// Live samples per remote address.
     pub rings: BTreeMap<String, Ring>,
     /// Aggregate of distinct transfer counter aliases for this run only.
@@ -63,6 +67,7 @@ impl MountLive {
         Self {
             entry,
             status: None,
+            namespace_busy: None,
             rings: BTreeMap::new(),
             transfer_trend: Ring::default(),
             tab: CardTab::default(),
@@ -74,6 +79,7 @@ impl MountLive {
 
     /// Stores a newly read status and appends its rates to the rings.
     pub(crate) fn record(&mut self, status: Option<NetStatus>) {
+        self.namespace_busy = None;
         let status = status.filter(|s| {
             s.matches_mount(&self.entry, s.updated_unix)
                 && self.last_sample.is_none_or(|last| s.updated_unix >= last)
@@ -99,6 +105,34 @@ impl MountLive {
         }
         self.status = status;
     }
+
+    /// A side note may race a new sample or arrive late after sleep. Never
+    /// replace a newer sample with an older busy tick or chart a held queue.
+    fn record_observation(&mut self, status: Option<NetStatus>, note: Option<NamespaceBusy>, now: u64) {
+        let status = status.filter(|s| s.matches_mount(&self.entry, now));
+        let current = |note: &NamespaceBusy| {
+            note.matches_mount(&self.entry, now)
+                && note.busy_since_unix >= self.entry.started_unix
+                && note.held_status_unix.is_none_or(|held| held <= note.updated_unix)
+                && self.last_sample.is_none_or(|last| last <= note.updated_unix)
+                && status.as_ref().is_none_or(|s| {
+                    s.updated_unix <= note.held_status_unix.unwrap_or(note.updated_unix)
+                })
+        };
+        let busy = note.filter(&current)
+            .or_else(|| self.namespace_busy.as_ref().filter(|old| current(old)).cloned());
+        if let Some(busy) = busy {
+            self.status = None;
+            self.namespace_busy = Some(busy);
+        } else {
+            self.record(status);
+        }
+    }
+
+    pub(crate) fn busy_seconds(&self, now: u64) -> Option<u64> {
+        let note = self.namespace_busy.as_ref()?;
+        note.matches_mount(&self.entry, now).then(|| now.saturating_sub(note.busy_since_unix))
+    }
 }
 
 /// State of the Monitoring page, in `GuiState::monitoring`; polled by
@@ -113,6 +147,8 @@ pub(crate) struct MonitoringState {
     /// When the statuses were last read.
     status_read: Option<Instant>,
     pending: Option<poll::Pending>,
+    /// Manual device metadata receipt card (session-only, wiped on leaving).
+    pub(super) peer: PeerState,
 }
 
 impl Default for MonitoringState {
@@ -135,11 +171,13 @@ impl MonitoringState {
             mounts_read: None,
             status_read: None,
             pending: None,
+            peer: PeerState::default(),
         }
     }
 
     /// Never wait for a live read, including while draining history results.
     pub(crate) fn poll(&mut self, now: Instant) {
+        self.peer.tick();
         self.poll_current(now);
         for mount in &mut self.mounts {
             mount.history.poll(now);

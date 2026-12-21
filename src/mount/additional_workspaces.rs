@@ -130,6 +130,7 @@ fn require_quiescent(workspace: &Path) -> Result<()> {
     let state = Namespace::load_existing(workspace)?;
     ensure!(
         state.pending.is_empty()
+            && state.move_outbox.is_empty()
             && state
                 .committed_intents
                 .values()

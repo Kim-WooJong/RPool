@@ -15,6 +15,15 @@ After an interruption, first follow the [read-only incident guide](RESTIC_READIN
 
 Enable the restic card in the Protection center. Choose the independent record and key, verify the selection, check that the exact configured pool matches, and supply the trusted local inputs and protected routes. Confirm recovery to a new encrypted repository. Only its matching verified receipt unlocks a separate confirmation for the new plaintext destination. Both operations reauthenticate the record and check credential separation before dispatch. Leaving disarms pending approvals. Context changes invalidate the receipt; inspect prior outcomes before starting over. An ambiguous dispatch is not automatically repeated. This is not a tool to provision a missing storage account or recover a lost password.
 
+The development wizard asks you to check the receiving computer, destination
+and server trust settings separately from approving the recovery. This is
+an operator confirmation scoped to the displayed request, not a device
+certificate or a stored trust list. Editing inputs or leaving disarms it.
+The record and its key are opened as a distinct pinned pair and rechecked
+after authentication. A change invalidates the check, not the original backup.
+The CLI keeps its independent selection and confirmation requirements. The
+remote feature remains outside public packages.
+
 ## Four explicit operations
 
 The placeholders below represent operator-selected values, not literal defaults. No operation automatically advances to the next one.

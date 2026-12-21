@@ -128,8 +128,20 @@ impl VirtualDrive {
                 } else {
                     None
                 };
+                // A v4-tagged move is never also recorded as an ordinary one.
+                let plain = tag.is_none()
+                    && PlainMoves::index(&s)?
+                        .is_some_and(|index| index.clean(from, &destination, &deletion));
                 let id = next.commit_tagged(&destination, Some(content.clone()), tag.clone())?;
-                next.commit_tagged(&deletion, None, tag)?;
+                let departure = next.commit_tagged(&deletion, None, tag)?;
+                if plain {
+                    let edge = crate::mount::file_moves::Edge {
+                        source: deletion.parents[0].clone(),
+                        departure,
+                        arrival: id.clone(),
+                    };
+                    crate::mount::file_moves::record(&mut next, vec![edge])?;
+                }
                 super::preserve_parent_directories(&mut next, from)?;
                 crate::mount::crash::point("rename.before_namespace_save")?;
                 next.save(&self.root)?;
@@ -365,6 +377,18 @@ impl VirtualDrive {
         } else {
             None
         };
+        // Untagged clean full-content members, judged once against the
+        // pre-move snapshot: no per-member projection or full scan.
+        let plain: Vec<bool> = match PlainMoves::index(&next)? {
+            Some(index) if grouping.is_none() => changes
+                .iter()
+                .map(|(name, destination, deletion, content)| {
+                    content.is_some() && index.clean(name, destination, deletion)
+                })
+                .collect(),
+            _ => vec![false; changes.len()],
+        };
+        let mut edges = Vec::new();
         // The projected directory list can hide a live record behind a file
         // or another spelling. Move those known heads too, or moving the
         // file away can reveal the old tree again. Match whole components:
@@ -395,7 +419,7 @@ impl VirtualDrive {
             "directory move source missing"
         );
         let mut new_pins = vec![];
-        for (name, destination, deletion, content) in changes {
+        for ((name, destination, deletion, content), plain) in changes.into_iter().zip(plain) {
             let ready = next.stage_move_deletions(&destination)?;
             let revision = if let Some(content) = content {
                 anyhow::ensure!(ready, "prepared move destination is no longer ready");
@@ -407,7 +431,14 @@ impl VirtualDrive {
                 if deletion.depends_on.is_some() {
                     next.pending.push(deletion);
                 } else {
-                    next.stage_move_event(&deletion, None, tag)?;
+                    let departure = next.stage_move_event(&deletion, None, tag)?;
+                    if plain {
+                        edges.push(crate::mount::file_moves::Edge {
+                            source: deletion.parents[0].clone(),
+                            departure,
+                            arrival: id.clone(),
+                        });
+                    }
                 }
                 Revision::Cloud { id, content }
             } else {
@@ -424,6 +455,10 @@ impl VirtualDrive {
         }
         next.relocate_folders(&directories)?;
         super::preserve_parent_directories(&mut next, from)?;
+        // One record per operation, inside the same private candidate.
+        if !edges.is_empty() {
+            crate::mount::file_moves::record(&mut next, edges)?;
+        }
         next.full_projection()?;
         let mut state = self
             .state
@@ -494,6 +529,110 @@ fn move_member(
         && !view
             .keys()
             .any(|p| p != from && overlaps(p, &destination.path)))
+}
+
+/// One pre-move v6 snapshot indexed once per operation, to recognise
+/// ordinary (untagged) moves that may be recorded. Names are lower-cased as
+/// in `overlaps`; each map counts spellings.
+struct PlainMoves<'a> {
+    state: &'a Namespace,
+    view: crate::mount::namespace::Projected,
+    /// Visible files.
+    visible: BTreeMap<String, usize>,
+    /// Pending intent paths, displayed pending names and conflict names.
+    blocked: BTreeMap<String, usize>,
+}
+
+impl<'a> PlainMoves<'a> {
+    /// `None` for anything but a v6 namespace (no local-only v3 records).
+    fn index(state: &'a Namespace) -> Result<Option<Self>> {
+        if state.version != 6 {
+            return Ok(None);
+        }
+        let projection = state.full_projection()?;
+        let mut visible = BTreeMap::<String, usize>::new();
+        for path in projection.files.keys() {
+            *visible.entry(path.to_lowercase()).or_default() += 1;
+        }
+        let mut blocked = BTreeMap::<String, usize>::new();
+        let mut block = |path: &str| *blocked.entry(path.to_lowercase()).or_default() += 1;
+        for intent in &state.pending {
+            block(intent.path.as_str());
+            block(intent.event_path.as_str());
+        }
+        if !state.pending.is_empty() {
+            for path in state.display_pending(&projection.files)?.keys() {
+                block(path.as_str());
+            }
+        }
+        for conflict in &projection.conflicts {
+            block(conflict.path.as_str());
+            for path in &conflict.originals {
+                block(path.as_str());
+            }
+            for path in conflict.branches.iter().filter_map(|b| b.file.as_deref()) {
+                block(path);
+            }
+        }
+        Ok(Some(Self {
+            state,
+            view: projection.files.clone(),
+            visible,
+            blocked,
+        }))
+    }
+
+    /// The exact displayed source revision with full content moves to a
+    /// destination with no live, pending, conflicting or other-spelling
+    /// occupant. Anything else (inferred identity, dependency chains, a
+    /// copy over a live head) is not an ordinary move edge.
+    fn clean(&self, from: &str, destination: &Intent, deletion: &Intent) -> bool {
+        let [prior] = deletion.parents.as_slice() else {
+            return false;
+        };
+        if deletion.depends_on.is_some()
+            || destination.depends_on.is_some()
+            || deletion.spool.is_some()
+            || deletion.path != from
+            || deletion.event_path != from
+            || destination.event_path != destination.path
+            || destination.parents.iter().any(|id| {
+                self.state
+                    .events
+                    .get(id)
+                    .is_none_or(|e| e.content.is_some())
+            })
+        {
+            return false;
+        }
+        let exact = self.view.get(from).is_some_and(|rev| {
+            &rev.event_id == prior && rev.event.path == from && rev.event.content.is_some()
+        });
+        // A case-only rename overlaps only its own source.
+        let own = usize::from(overlaps(from, &destination.path));
+        let to = destination.path.to_lowercase();
+        exact
+            && overlapping(&self.visible, &to, own) == own
+            && overlapping(&self.blocked, &from.to_lowercase(), 0) == 0
+            && overlapping(&self.blocked, &to, 0) == 0
+    }
+}
+
+/// Spellings in `names` equal to, below or above the lower-cased `folded`;
+/// counting stops once it exceeds `limit`.
+fn overlapping(names: &BTreeMap<String, usize>, folded: &str, limit: usize) -> usize {
+    let mut found = names.get(folded).copied().unwrap_or(0);
+    for (at, _) in folded.match_indices('/') {
+        found += names.get(&folded[..at]).copied().unwrap_or(0);
+    }
+    let below = format!("{folded}/");
+    for (name, count) in names.range(below.clone()..) {
+        if found > limit || !name.starts_with(&below) {
+            break;
+        }
+        found += count;
+    }
+    found
 }
 
 #[cfg(test)]

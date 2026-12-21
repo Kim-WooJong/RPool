@@ -1,0 +1,20 @@
+{
+  "Match a folder…": "폴더 대조…",
+  "Choose one pool, stop its mounts and workspace, and finish other actions first.": "풀 하나를 선택하고 해당 풀의 마운트와 작업공간을 중지한 뒤 다른 작업을 마쳐 주세요.",
+  "Matched folder · read only": "일치한 폴더 · 읽기 전용",
+  "This compares cloud metadata only. It does not mean this PC received or verified the files. Nothing is installed or saved.": "클라우드 메타데이터만 대조해요. 이 PC가 파일을 받거나 검증했다는 뜻은 아니에요. 작업공간에 적용하거나 저장하지 않아요.",
+  "Enter exact paths such as Photos/Trip, even if the new folder is not visible here yet.": "새 폴더가 여기에 아직 보이지 않아도 Photos/Trip처럼 정확한 경로를 입력하세요.",
+  "The former folder must be absent and separate: not the same folder, its parent or its child.": "이전 폴더는 더 이상 존재하지 않아야 하며, 새 폴더와 같거나 상위·하위 경로여서는 안 돼요.",
+  "Select this PC’s private device key file. Never paste or share its contents.": "이 PC의 기기 개인 키 파일을 선택하세요. 파일 내용은 절대 붙여넣거나 공유하지 마세요.",
+  "Choose key file…": "키 파일 선택…",
+  "Paste the signed offer unchanged, on one line (maximum 4096 characters).": "서명된 수신 요청을 한 줄로 그대로 붙여넣으세요(최대 4096자).",
+  "Allow one online read of metadata only for pool {pool}, for this comparison. Do not download files.": "이번 대조에 한해 ‘{pool}’ 풀의 메타데이터만 온라인으로 한 번 읽도록 허용해요. 파일은 다운로드하지 않아요.",
+  "Check cloud metadata once": "클라우드 메타데이터 한 번 대조",
+  "Checking the signed offer against cloud metadata… Closing discards the result, not the running check.": "서명된 수신 요청을 클라우드 메타데이터와 대조하고 있어요… 닫으면 대조는 계속되지만 결과는 버려요.",
+  "Finishing the metadata check. Its result will be discarded.": "메타데이터 대조를 마무리하고 있어요. 결과는 버려요.",
+  "No match to show. Check the paths, keys, offer, publication and mount status. Close to start a new review.": "표시할 일치 결과가 없어요. 경로, 키, 수신 요청, 게시 및 마운트 상태를 확인하세요. 새로 대조하려면 이 화면을 닫으세요.",
+  "The offer expired or the clock changed. The view was discarded.": "수신 요청이 만료되었거나 시계가 바뀌어 결과를 버렸어요.",
+  "Metadata matched · {files} files · {folders} folders": "메타데이터 일치 · 파일 {files}개 · 폴더 {folders}개",
+  "Show the entire matched folder in memory": "일치한 폴더 전체를 메모리에서만 보기",
+  "{n} bytes": "{n}바이트"
+}

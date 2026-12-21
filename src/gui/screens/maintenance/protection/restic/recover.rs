@@ -332,6 +332,8 @@ pub(super) struct Flow {
     pub verify_problem: Option<Problem>,
     /// Local trusted inputs.
     pub inputs: Inputs,
+    /// Operator confirmation for this computer and this route, not a device certificate.
+    pub target_review: Option<Request>,
     /// One-shot approval for exactly one recovery request.
     pub recover_consent: Option<Request>,
     /// One-shot approval for exactly one restore request.
@@ -375,6 +377,7 @@ impl Flow {
 
     /// Drops every unconsumed approval.
     pub(super) fn revoke(&mut self) {
+        self.target_review = None;
         self.recover_consent = None;
         self.restore_consent = None;
     }
@@ -449,8 +452,13 @@ impl Flow {
 
     /// Dispatches one already approved request on a worker.
     pub(super) fn start(&mut self, request: Request, rclone: &str) {
+        let target_reviewed = self.target_review.as_ref() == Some(&request);
         self.revoke();
         let recovering = matches!(request.action, Action::PoolRecover { .. });
+        if recovering && !target_reviewed {
+            self.verify_problem = Some(Problem::Consent);
+            return;
+        }
         let (Some(record), Some(key), Some(selection)) = (
             self.record.clone(),
             self.key.clone(),

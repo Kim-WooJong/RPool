@@ -45,7 +45,7 @@ pub(crate) fn run() -> Result<()> {
 
     // The organizer acquires its own location lease for CLI and GUI alike.
     // File names, custom classifications and plan IDs do not enter task history.
-    if matches!(command, Commands::Organize(_)) { return dispatch(cli); }
+    if matches!(command, Commands::Organize(_) | Commands::Peer(_)) { return dispatch(cli); }
 
     // Local restic inspection never needs a pool lease. Operations that use a
     // pool acquire their own location lease; private selections bypass history.
@@ -96,6 +96,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Gui => gui::launch(&cli.rclone, cli.login_auto_mount),
         Commands::Backup(args) => crate::backup::run(&cli.rclone, args),
         Commands::Organize(args) => crate::collections::organize::run(&cli.rclone, args),
+        Commands::Peer(args) => crate::peer::command(&cli.rclone, args),
         Commands::Offline(args) => crate::mount::offline::run(&cli.rclone, args),
         Commands::Protection(args) => crate::protection::run(&cli.rclone, args),
         Commands::CostPlan(args) => crate::placement::cost::run(&cli.rclone, args),

@@ -1,0 +1,37 @@
+# File links in RPool Explorer
+
+A file link gives one published file a second name or location in an **app-only shared folder tree**. Make as many independent references as the link-history budget allows; none creates an additional permanent file body. A link has its own identity, independent of the file it names. Links are not OS shortcuts.
+
+Example: keep the original at `Sources/Calibration.pdf`. Create two separate links `Experiment/References/Calibration.pdf` and `Meeting/Background.pdf`. Move the second link to `Reports/Methods.pdf`. The original path, its contents and the first link are unaffected. Removing `Reports/Methods.pdf` removes that one link, not the source.
+
+## Choose the meaning of the link
+
+- **Follow file** (default for new links). A logical file ID is derived from its uninterrupted history in this pool generation, not its current path, timestamp or content digest. Refreshing the panel resolves every link to the same unique, current published revision. Ordinary edits with a content parent retain the ID. Clean metadata moves by compatible RPool clients also retain it, including a move of a containing folder.
+- **Fixed revision.** Only the exact path and published revision chosen at creation qualify. When that version stops being the current original the link is held, not redirected or opened from history. Existing fixed registrations stay fixed. Neither mode protects old versions from cleanup.
+
+For example, create two following links and one fixed link to `Sources/Calibration.pdf`. Rename the source to `Results/Final.pdf`, let publication finish, then edit and publish that file. After refresh, the following links keep their independent names, show the same file ID and find the updated file. The fixed one cannot silently open the new revision. If the file is deleted and recreated with identical bytes, the old links do not attach to the replacement.
+
+## Use
+
+1. Choose one pool in **File Explorer** and refresh its listing. Select a single, published file, not a folder, conflicted entry or pending local change. Open **File links…**.
+2. Enter a relative link path including the name. Use `/` between virtual folders. Check the original and new location before confirming. Repeat for another location. Link paths are separate from real folders and labels and do not create drive directories.
+3. Search or browse the links. Reveal the original or request an open review. RPool rechecks the link, the current published path and revision, and the local listing. The normal file safety and confirmation flow follows. A link name cannot determine which application or file type to launch. A supported viewer may require a verified local copy; that is not another permanent published source. There is no automatic write-back through aliases.
+4. Move or rename a link by supplying its new path. A move changes link metadata only. If multiple computers chose different paths, inspect every choice and confirm one new location to resolve the link. Removing it instead retires that identity and takes precedence over concurrent moves of the same identity. Other links with different identities remain.
+5. On another compatible client, choose the same pool, generation and storage layout and refresh **File links…**. This is an explicit online view, not live notification or a peer receipt. Older clients continue to use the ordinary files and labels; they do not render the link tree. Finder and the Windows shell do not expose these aliases.
+
+## What can prevent an operation
+
+- A link is a weak reference, not an offline pin, backup, lease, retention guarantee or permission grant. There is no fuzzy matching. Deletion, a missing witness, a conflicting or mixed history, partial replication, a different generation, or an unpublished local change can block resolution. A change between display and open requires a refresh and new review. Select a replacement explicitly and make a new link only after checking the original.
+- Upgrade **every PC that moves files** before relying on following links. Older moves without evidence, pending local images that must be copied or re-uploaded, and replacement-by-delete workflows cannot establish a move. A save that replaces the content at a live destination using its existing revision as a parent is an edit of that destination, not a move of the other file's identity. Some editors instead move the old file aside and delete it; that may end continuity. Do not downgrade or migrate with unpublished changes.
+- Storage writes require the normal encrypted destinations and a unique generation. A registered but unreadable, ambiguous or changing workspace cannot silently fall back to a cloud-only decision. An active workspace must have writable authority for link changes. The selection and layout are rechecked, but this is not a transaction spanning every PC or a guarantee that no later changes can occur.
+- Only valid relative names are accepted (up to 32 components and 1,024 UTF-8 bytes, each component at most 255 bytes). Avoid reserved device names, invisible or decomposed characters, trailing dots and case-only distinctions. A file path cannot also be a containing link folder. Links to links and directory targets are not supported.
+- Each change appends one immutable link event per required encrypted metadata replica under `.rpool-sync/links-v1/<pool>/<epoch>/<layout>/records`, separate from drive events and `collections-v1`. There is no file upload, deletion or metadata rewrite of the source. Latency still depends on the number and responsiveness of required replicas and metadata history. An uncertain result must be refreshed, not automatically repeated. Incomplete replication suspends ordinary actions; explicit repair can only fill missing copies with identical verified record bytes.
+- Events are checked as a complete causal graph. The read limit is 4,096 records and 16 MiB per merged history, with smaller write limits to preserve space for removal. There is no automatic migration or garbage collection. Stale approvals and conflicting paths block resolution; no computer is selected as a last-writer winner.
+
+## How continuity is established
+
+The ordinary v6 writer records a clean move in the same local namespace transaction as its two ordinary events. It publishes a bounded immutable witness under `file-moves-v1` inside the encrypted drive generation after the events are acknowledged. Each edge identifies the source, its departure and the arrival. All required replicas must agree. The source path and sole departure parent, destination, actor, exact content descriptor and absence of a live overwritten destination are checked. This is evidence within the existing pool writer trust boundary, not authentication of the human or an independent device receipt. Existing complete explicitly tagged moves are recognized without enabling experimental v4 events. Older readers keep their file-event format and do not render this link tree.
+
+The ID projection uses same-path content parents and verified moves. It never traverses a deletion into a newly created file. The first version is intentionally conservative with ambiguous branches; an unresolved link is safer than selecting one by guesswork. The live link tree and move witnesses are metadata, not a file restore catalog. Refresh and allow synchronization to finish before deciding that an item is absent.
+
+For flat tags and favorites instead of independently named paths, see [Shared collections](SHARED_COLLECTIONS.md). Both views are separate from file ownership.

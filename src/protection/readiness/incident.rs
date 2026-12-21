@@ -6,6 +6,8 @@
 //! snapshot objects exist. It never takes or clears a lock, writes, retries,
 //! launches restic or reads lock, snapshot, source, tool or password contents.
 //! No owner is inferred and nothing here claims remote or restore evidence.
+//! A scoped job uses the same checked projection as the normal reader; its
+//! window, expiry and caps are never part of this reply.
 use super::{Phase, ScheduleReport};
 use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,8 @@ impl IncidentReport {
                 (Some(_), None) => false,
             }
             && (c.phase != Phase::Ready || c.last_saved_slot == self.last_attempt_slot)
+            // A scope hold follows a claim (before intent) or a reconciled save.
+            && (c.phase != Phase::ScopeHeld || self.last_attempt_slot.is_some())
             && self.snapshot_objects.is_none_or(|n| {
                 self.count_requested
                     && self.locks == LockState::NoneObserved

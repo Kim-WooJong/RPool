@@ -34,13 +34,15 @@ pub(crate) fn summary(ui: &mut egui::Ui, file: &FileVersion) {
 #[derive(Default)]
 pub(super) struct Actions {
     pub(super) copy: Option<String>,
-    pub(super) resolve: Option<(String, String)>,
+    pub(super) resolve: Option<String>,
+    pub(super) save_edits: bool,
 }
 
 pub(super) fn panel(
     ui: &mut egui::Ui,
     file: Option<&FileVersion>,
     can_save: bool,
+    listing_ready: bool,
     resolve_ready: bool,
 ) -> Actions {
     let Some(file) = file else {
@@ -63,20 +65,29 @@ pub(super) fn panel(
             });
         return Actions {
             copy,
-            resolve: None,
+            ..Actions::default()
         };
     };
     let mut actions = Actions::default();
+    let edits = group.branches.iter().filter(|b| b.file.is_some()).count();
+    let deletion = edits < group.branches.len();
     let eligible = resolve_ready
         && file.pending.is_none()
         && !group.path_collision
         && !group.original_unavailable
+        && !group.ambiguous_original
         && group.branches.len() >= 2
-        && group.branches.iter().all(|branch| branch.file.is_some());
+        && !deletion;
     egui::CollapsingHeader::new(tr("Concurrent changes"))
         .id_salt((&group.path, "live-conflict"))
         .default_open(true)
         .show(ui, |ui| {
+            if deletion {
+                ui.strong(tr("Edit and deletion — neither is applied automatically."));
+            }
+            if group.path_collision || group.original_unavailable || group.ambiguous_original {
+                ui.weak(tr("No single safe original. Save the edits and review the paths manually."));
+            }
             for path in &group.originals {
                 ui.label(trf("Common original: {path}", &[("path", path)]));
             }
@@ -100,7 +111,8 @@ pub(super) fn panel(
                     {
                         actions.copy = Some(branch.revision.clone());
                     }
-                    if !group.path_collision
+                    if !deletion
+                        && !group.path_collision
                         && branch.file.is_some()
                         && group.branches.len() >= 2
                         && ui
@@ -113,9 +125,22 @@ pub(super) fn panel(
                             ))
                             .clicked()
                     {
-                        actions.resolve = Some((group.path.clone(), branch.revision.clone()));
+                        actions.resolve = Some(branch.revision.clone());
                     }
                 });
+            }
+            if edits > 0 {
+                ui.weak(tr("Only the listed edits are copied. Deletion requests and the drive conflict stay unchanged."));
+                actions.save_edits = ui
+                    .add_enabled(
+                        listing_ready && can_save && file.pending.is_none(),
+                        egui::Button::new(trf(
+                            "Save all {n} edit copies locally…",
+                            &[("n", &edits)],
+                        )),
+                    )
+                    .on_disabled_hover_text(tr("Wait for pending changes and check the drive listing before saving copies."))
+                    .clicked();
             }
         });
     actions

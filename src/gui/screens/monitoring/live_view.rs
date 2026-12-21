@@ -115,6 +115,7 @@ pub(super) fn overview(ui: &mut egui::Ui, live: &LiveView, status: &NetStatus, n
     );
     wrapped(ui, &live.delivery.queue);
     wrapped(ui, &live.delivery.publication);
+    caption(ui, live.delivery.guidance);
     if let Some(age) = &live.queue_oldest {
         caption(ui, age);
     }

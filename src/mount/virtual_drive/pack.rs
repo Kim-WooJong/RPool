@@ -48,23 +48,32 @@ impl VirtualDrive {
     /// transfers on this PC, or the pool's legacy `--small-file-packing`)
     /// and it is a write of 1..=[`PACK_MEMBER_MAX`] bytes.
     pub(super) fn packable(&self, intent: &Intent) -> bool {
-        // A previously staged historical upload must keep its archive identity.
-        if self.spool_path(intent).with_file_name(crate::mount::version_reuse::ROUTE_FILE)
-            .try_exists().unwrap_or(true) {
+        // The same conjunction as before, cheapest first: deletions, large
+        // writes and a disabled setting no longer cost two spool probes
+        // each time an upload round scans the queue.
+        if intent.spool.is_none() || intent.size == 0 || intent.size > PACK_MEMBER_MAX {
             return false;
         }
-        (self.policy.small_file_packing
+        if !(self.policy.small_file_packing
             || crate::storage::account::runtime::settings()
                 .store
                 .small_file_packing)
-            && intent.spool.is_some()
-            && intent.size > 0
-            && intent.size <= PACK_MEMBER_MAX
-            && self
-                .spool_path(intent)
-                .with_file_name("full-upload.json")
-                .try_exists()
-                .is_ok_and(|exists| !exists)
+        {
+            return false;
+        }
+        let spool = self.spool_path(intent);
+        // A previously staged historical upload must keep its archive identity.
+        if spool
+            .with_file_name(crate::mount::version_reuse::ROUTE_FILE)
+            .try_exists()
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        spool
+            .with_file_name("full-upload.json")
+            .try_exists()
+            .is_ok_and(|exists| !exists)
     }
 
     /// The drive's pack uploader: the eligible-target upload every file uses.

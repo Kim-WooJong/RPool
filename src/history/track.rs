@@ -26,7 +26,7 @@ pub(crate) struct PendingTaskRecord {
 /// recorded (GUI, history, config).
 pub(crate) fn describe_command(command: &Commands) -> Option<PendingTaskRecord> {
     let (operation, target) = match command {
-        Commands::Gui | Commands::History(_) | Commands::Backup(_) | Commands::Organize(_)
+        Commands::Gui | Commands::History(_) | Commands::Backup(_) | Commands::Organize(_) | Commands::Peer(_)
         | Commands::Offline(_) | Commands::Protection(_) | Commands::CostPlan(_)
         | Commands::ReuseScan(_) => return None,
         Commands::Mount(args) if args.app_workspace.is_some() => ("explorer-workspace".into(), Some(args.pool.clone())),

@@ -216,7 +216,7 @@ pub(crate) fn browse_observed(
             }
         };
         // Includes checkpointed events (deleted from the event folder).
-        let outcome = source.refresh(&listed, snapshot)?;
+        let outcome = source.refresh(listed, snapshot)?;
         let projected = project_events(&outcome.snapshot.events)?;
         if projected.is_some() || !outcome.snapshot.folders.is_empty() {
             let (files, conflicts, versions) = projected.unwrap_or_default();

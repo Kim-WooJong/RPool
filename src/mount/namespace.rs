@@ -79,6 +79,12 @@ pub(crate) struct Namespace {
     pub folders_version: u32,
     /// Conservative edit ancestry: listing never advances a writer's baseline.
     pub bases: Shared<BTreeMap<String, Vec<String>>>,
+    /// Ordinary local moves recorded with their exact source and produced
+    /// event ids, awaiting publication (batch id -> batch). Written only in the
+    /// same private transaction as the move; omitted while empty so earlier
+    /// states and their checkpoint hashes are unchanged.
+    #[serde(default, skip_serializing_if = "no_moves")]
+    pub(crate) move_outbox: Shared<BTreeMap<String, super::file_moves::Batch>>,
     /// What is on disk for this namespace, if it was loaded or saved.
     #[serde(skip)]
     durable: Option<Arc<Durable>>,
@@ -114,6 +120,12 @@ impl std::fmt::Debug for Durable {
             .field("tail", &self.tail)
             .finish_non_exhaustive()
     }
+}
+
+/// Serialization guard for [`Namespace::move_outbox`]: an empty outbox is
+/// not written, keeping pre-outbox checkpoints byte-identical.
+fn no_moves(outbox: &Shared<BTreeMap<String, super::file_moves::Batch>>) -> bool {
+    outbox.is_empty()
 }
 
 /// Shared resolved view: visible path -> resolved revision.
@@ -396,6 +408,7 @@ impl Namespace {
             folders_published: Shared::default(),
             folders_version: 0,
             bases: Shared::default(),
+            move_outbox: Shared::default(),
             durable: None,
             projection: ProjectionCache::default(),
             checks: Default::default(),
@@ -1088,3 +1101,5 @@ mod bench_tests;
 mod directory_move_tests;
 #[cfg(test)]
 mod journal_tests;
+#[cfg(test)]
+mod move_outbox_tests;

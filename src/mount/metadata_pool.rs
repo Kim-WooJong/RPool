@@ -268,9 +268,9 @@ pub(crate) fn read_v6_snapshot(
         None => (Snapshot::default(), true),
     };
     let outcome = if strict_folders {
-        source.refresh_strict(&listed, prior)?
+        source.refresh_strict(listed, prior)?
     } else {
-        source.refresh(&listed, prior)?
+        source.refresh(listed, prior)?
     };
     if save && outcome.changed {
         if let Err(error) = crate::pool::browse_cache::save(pool, policy, epoch, &outcome.snapshot)
@@ -292,7 +292,7 @@ pub(crate) fn read_v6_at(
     let source = Source::at(rclone, roots, false)?;
     let listed = source.list()?;
     Ok(source
-        .refresh(&listed, Snapshot::default())?
+        .refresh(listed, Snapshot::default())?
         .snapshot
         .events)
 }

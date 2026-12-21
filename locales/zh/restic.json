@@ -1,4 +1,6 @@
 {
+  "This record does not authenticate this PC or the storage server. Compare the pool, archive and snapshot with an independent copy.": "此记录不能验证本机或存储服务器的身份。请与单独保管的资料核对存储池、归档和快照。",
+  "I independently checked this computer, the destination and the selected server trust settings for this recovery.": "我已独立核实本次恢复使用的电脑、目标位置和服务器信任设置。",
   "At the time of the check: {required} required, {available} available. Short by {missing} bytes.": "检查时需要 {required}，可用 {available}，还差 {missing} 字节。",
   "List restic snapshots": "列出 restic 快照",
   "Check restic repository": "检查 restic 仓库",

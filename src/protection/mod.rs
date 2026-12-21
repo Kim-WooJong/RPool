@@ -8,6 +8,9 @@ mod files;
 /// Optional, local evidence readers. No background tasks or storage mutations.
 #[cfg(all(feature = "restic-readiness", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod readiness;
+/// Shared private input pins, never a grant to contact a remote or restore.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod recovery_input;
 /// Local checks using a user-selected external restic executable. Writers,
 /// the scheduler and pool transfers exist only in explicit development builds.
 pub(crate) mod restic;

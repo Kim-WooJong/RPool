@@ -73,6 +73,11 @@ impl Facts {
             if entry.at < *created || entry.at > now {
                 return Err(Problem::Changed);
             }
+            // Invariant the human-facing status relies on: a record is never dated
+            // before its snapshot (checked above), so a latest record older than the
+            // newest snapshot proves that no earlier record of its kind covers it.
+            // The flags describe only the latest record of each kind: an earlier
+            // record of the newest snapshot is not reported.
             let exact = latest_id == Some(entry.snapshot.as_str());
             match &entry.kind {
                 Kind::Rehearsed => {

@@ -144,6 +144,43 @@ fn leaving_accounts(detail: &str) -> Vec<String> {
     out
 }
 
+/// Optional rebalance moves the planner left out because their copies would
+/// not fit while the originals are kept (`rebalance::PEAK_DEFERRED_NOTE`).
+/// Read from the plan notes for display only; nothing depends on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredBalance {
+    /// Archives or drive files whose balance moves were left out.
+    pub units: usize,
+    /// Capacity domains that were short at the peak (may be empty).
+    pub short: Vec<String>,
+}
+
+fn deferred_balance(notes: &[String]) -> Option<DeferredBalance> {
+    use crate::migration::rebalance::{PEAK_DEFERRED_DOMAINS, PEAK_DEFERRED_NOTE};
+    let note = notes
+        .iter()
+        .map(|n| n.trim())
+        .find(|n| n.starts_with(PEAK_DEFERRED_NOTE))?;
+    let units = note[PEAK_DEFERRED_NOTE.len()..]
+        .trim_start()
+        .strip_prefix("for ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let short = note
+        .rfind(PEAK_DEFERRED_DOMAINS)
+        .map(|at| {
+            note[at + PEAK_DEFERRED_DOMAINS.len()..]
+                .split(", ")
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DeferredBalance { units, short })
+}
+
 fn sum_disks(
     preview: Option<&StoragePreview>,
     get: impl Fn(&DiskStoragePreview) -> Option<u64>,
@@ -197,6 +234,9 @@ pub(crate) struct PlanFacts {
     pub scratch_peak_bytes: Option<u64>,
     /// The plan's own quota verdict.
     pub quota_ok: Option<bool>,
+    /// Rebalance moves left for a later plan because they did not fit at
+    /// the peak (mandatory moves are never left out).
+    pub deferred_balance: Option<DeferredBalance>,
 }
 
 impl PlanFacts {
@@ -273,6 +313,7 @@ impl PlanFacts {
             giving,
             scratch_peak_bytes: preview.and_then(|p| p.local_scratch_peak_bytes),
             quota_ok: plan.quota_ok,
+            deferred_balance: deferred_balance(&plan.notes),
         }
     }
 
@@ -470,6 +511,21 @@ pub(crate) fn recommendations(intent: ChangeIntent, facts: &PlanFacts) -> Vec<Re
                 &[("names", &facts.unreachable.join(", "))],
             ),
             replan: Some((tr("Plan again"), intent)),
+        });
+    }
+    if let Some(deferred) = &facts.deferred_balance {
+        let names = if deferred.short.is_empty() {
+            tr("some accounts").to_owned()
+        } else {
+            deferred.short.join(", ")
+        };
+        out.push(Recommendation {
+            tone: StatusTone::Info,
+            text: trf(
+                "Rebalance left the balance moves of {n} file(s) for later: their copies would not fit on {names} while the originals are kept. Every shard that has to leave is still in this plan. Run it and finish clean-up, then plan the spread again to continue.",
+                &[("n", &deferred.units), ("names", &names)],
+            ),
+            replan: None,
         });
     }
     let spread_like = matches!(intent, ChangeIntent::AddSpread | ChangeIntent::Unspecified)

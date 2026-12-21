@@ -1,0 +1,20 @@
+{
+  "Match a folder…": "比对文件夹…",
+  "Choose one pool, stop its mounts and workspace, and finish other actions first.": "请先选择一个存储池，停止该池的挂载和工作区，并完成其他操作。",
+  "Matched folder · read only": "匹配的文件夹 · 只读",
+  "This compares cloud metadata only. It does not mean this PC received or verified the files. Nothing is installed or saved.": "这里只比对云端元数据，并不表示这台电脑已接收或验证文件。不会将结果应用到工作区或保存。",
+  "Enter exact paths such as Photos/Trip, even if the new folder is not visible here yet.": "即使这里还看不到新文件夹，也可以输入 Photos/Trip 这样的准确路径。",
+  "The former folder must be absent and separate: not the same folder, its parent or its child.": "旧文件夹必须已不存在，且不能与新文件夹相同，也不能是其上级或下级文件夹。",
+  "Select this PC’s private device key file. Never paste or share its contents.": "请选择这台电脑的设备私钥文件。切勿粘贴或分享文件内容。",
+  "Choose key file…": "选择密钥文件…",
+  "Paste the signed offer unchanged, on one line (maximum 4096 characters).": "请原样粘贴已签名的请求，限一行（最多 4096 个字符）。",
+  "Allow one online read of metadata only for pool {pool}, for this comparison. Do not download files.": "仅允许为本次比对在线读取一次存储池“{pool}”的元数据。不下载文件。",
+  "Check cloud metadata once": "比对一次云端元数据",
+  "Checking the signed offer against cloud metadata… Closing discards the result, not the running check.": "正在将已签名的请求与云端元数据比对… 关闭后比对仍会继续，但结果将被丢弃。",
+  "Finishing the metadata check. Its result will be discarded.": "正在完成元数据比对。结果将被丢弃。",
+  "No match to show. Check the paths, keys, offer, publication and mount status. Close to start a new review.": "没有可显示的匹配结果。请检查路径、密钥、请求、发布及挂载状态。如需重新比对，请先关闭此页面。",
+  "The offer expired or the clock changed. The view was discarded.": "请求已过期或系统时间发生变化，已丢弃结果。",
+  "Metadata matched · {files} files · {folders} folders": "元数据匹配 · {files} 个文件 · {folders} 个文件夹",
+  "Show the entire matched folder in memory": "仅在内存中显示整个匹配的文件夹",
+  "{n} bytes": "{n} 字节"
+}

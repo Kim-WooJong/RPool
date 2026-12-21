@@ -39,7 +39,8 @@ pub(super) enum Seen {
 
 impl Seen {
     /// Failures and an unknown state call for the user; due and preparing are
-    /// ordinary activity, clear is quiet.
+    /// ordinary activity, clear is quiet. An outside-window notice is not a
+    /// failure either, but it is never an all-clear (see `ends_episode`).
     pub(super) fn needs_attention(self) -> bool {
         match self {
             Self::Unreadable => true,
@@ -48,8 +49,9 @@ impl Seen {
     }
 }
 
-/// One bit per failure kind; 0 for activity and for clear. Exhaustive on
-/// purpose: a new kind must be classified here.
+/// One bit per failure kind; 0 for activity, notices and clear. Exhaustive on
+/// purpose: a new kind must be classified here. A held scope and an expired
+/// scope are attention states: the schedule is not running new work.
 fn failure_bit(kind: AlertKind) -> u8 {
     match kind {
         AlertKind::PreviewFailed => 1,
@@ -57,7 +59,28 @@ fn failure_bit(kind: AlertKind) -> u8 {
         AlertKind::PolicyChanged => 4,
         AlertKind::Clock => 8,
         AlertKind::Missed => 16,
-        AlertKind::Due | AlertKind::Preparing | AlertKind::Clear => 0,
+        AlertKind::ScopeHeld => 32,
+        AlertKind::Expired => 64,
+        AlertKind::Due | AlertKind::Preparing | AlertKind::OutsideWindow | AlertKind::Clear => 0,
+    }
+}
+
+/// Whether a reading that is not a failure closes the current episode. Due,
+/// preparing and clear do. Being outside the allowed window is only a notice
+/// about the present time: it clears nothing, so an earlier failure (for
+/// example missed slots) stays in the same episode and a pending unseen
+/// warning is kept. Failure kinds never close an episode.
+fn ends_episode(kind: AlertKind) -> bool {
+    match kind {
+        AlertKind::Due | AlertKind::Preparing | AlertKind::Clear => true,
+        AlertKind::OutsideWindow
+        | AlertKind::PreviewFailed
+        | AlertKind::Unconfirmed
+        | AlertKind::PolicyChanged
+        | AlertKind::Clock
+        | AlertKind::Missed
+        | AlertKind::ScopeHeld
+        | AlertKind::Expired => false,
     }
 }
 
@@ -126,10 +149,10 @@ impl Tracker {
                 };
                 let bit = failure_bit(read.alert);
                 let fresh = bit != 0 && (self.announced & bit == 0 || new_missed > 0);
-                if bit == 0 {
-                    self.announced = 0;
-                } else {
+                if bit != 0 {
                     self.announced |= bit;
+                } else if ends_episode(read.alert) {
+                    self.announced = 0;
                 }
                 self.last = Some(read.alert);
                 self.missed = read.missed;
@@ -142,9 +165,10 @@ impl Tracker {
                 }
             }
         };
+        let closes = matches!(status.seen, Seen::Alert(kind) if ends_episode(kind));
         if status.fresh {
             self.unseen = true;
-        } else if !status.seen.needs_attention() {
+        } else if closes {
             self.unseen = false;
         }
         self.status = Some(status);

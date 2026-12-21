@@ -16,9 +16,14 @@ pub(crate) enum Phase {
     BootChanged,
     ClockUnavailable,
     Uncertain,
+    /// Scoped (R9) cap hold awaiting human review. Entered only before intent
+    /// or together with a reconciled save; neither a failure nor "no save".
+    ScopeHeld,
 }
 
 /// Current observation, distinct from a phase recorded by an earlier process.
+/// The last three only replace `Current` for a scoped job: each still means a
+/// trusted sample, never permission to dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Clock {
@@ -26,6 +31,24 @@ pub(crate) enum Clock {
     Backwards,
     BootChanged,
     Unavailable,
+    /// Scoped job, trusted sample inside its daily UTC window, before expiry.
+    WindowOpen,
+    /// Scoped job, trusted sample outside its daily UTC window, before expiry.
+    OutsideWindow,
+    /// Scoped job, trusted sample at or after its grant expiry.
+    Expired,
+}
+
+impl Clock {
+    /// Same boot and not behind the journal, scoped or not.
+    pub(super) fn trusted(self) -> bool {
+        !matches!(self, Self::Backwards | Self::BootChanged | Self::Unavailable)
+    }
+
+    /// Only these observations can accompany a due slot.
+    pub(super) fn admits_due(self) -> bool {
+        matches!(self, Self::Current | Self::WindowOpen)
+    }
 }
 
 /// Only slot metadata; no policy, root identities, boot ID or credentials.
@@ -50,7 +73,10 @@ impl ScheduleReport {
             && self.last_saved_slot.is_none_or(|s| {
                 s > 0 && s < self.next_due && (self.next_due - s) % self.interval_seconds == 0
             })
-            && (!self.due || (self.phase == Phase::Ready && self.clock == Clock::Current))
+            && (!self.due || (self.phase == Phase::Ready && self.clock.admits_due()))
+            // A scope hold exists only for a scoped job, whose trusted clock is
+            // always reported as a scoped observation, never plain `current`.
+            && (self.phase != Phase::ScopeHeld || self.clock != Clock::Current)
             && (self.due || self.unrecorded_missed_slots == 0)
             && self
                 .missed_slots

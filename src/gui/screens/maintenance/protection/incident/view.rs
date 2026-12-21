@@ -28,6 +28,10 @@ pub(super) fn note_text(note: Note) -> &'static str {
         Note::Preparing => tr("A run was recorded as preparing. Treat it as unfinished and not saved until you confirm."),
         Note::PreviewHeld => tr("A preview failed and is held. Find out why before anything runs."),
         Note::PolicyChanged => tr("The schedule policy changed after the record was made. Review it yourself."),
+        Note::ScopeHeld => tr("A scope limit was exceeded, so the schedule is held for human review. The hold can come before a run started or after a save was already recorded, so do not assume that nothing was saved, or that a save is complete or within limits. This view does not retry, resume or widen anything."),
+        Note::ScopeReview => tr("Releasing a hold needs your own explicit assessment: compare the last saved slot and the repository with what you expect, and decide why the limit was exceeded and whether the scope should stay as it is. Do not raise a limit just to clear the hold. A review never widens the scope and nothing resumes automatically. This guide cannot review, release or resume it."),
+        Note::ScopeExpired => tr("This schedule's scope has expired, so no new run will start. Expiry only limits new starts: a save begun earlier may still be running or unconfirmed. The schedule is not protecting new data now. Settle anything unconfirmed, held or missed first. A scope review or renew-after-boot cannot renew it, and the authorization is immutable. Nothing here renews or widens it."),
+        Note::OutsideWindow => tr("The time is outside the allowed UTC window of this schedule's scope, so no new run will start. The window only limits new starts: a save begun earlier may still be running or unconfirmed. This is expected, not a failure, but it is not an all-clear, and earlier records are not cleared."),
         Note::ClockTrouble => tr("The record shows a clock or restart problem, so its timing cannot be trusted."),
         Note::LockPresent => tr("A lock is present. That does not show it is stale or idle: a backup may still be using the repository, maybe from another computer. Do not remove it."),
         Note::LockNone => tr("No lock was seen just now. That does not show that nothing ran or that the data is complete."),
@@ -57,6 +61,9 @@ pub(super) fn check_text(check: Check) -> &'static str {
         Check::Snapshot => tr("I have the full snapshot ID, not shortened and not 'latest'."),
         Check::RecordAndKey => tr("I know where the recovery record and its separate key file are."),
         Check::NewDestination => tr("Any new destination will get its own approval later."),
+        Check::ScopeNotNothing => tr("I do not assume that nothing was saved: a save may already be recorded."),
+        Check::ScopeAssess => tr("I will assess the scope hold myself and will not widen a limit just to clear it."),
+        Check::ScopeInactive => tr("I do not assume this schedule is protecting new data while its scope is expired."),
     }
 }
 
@@ -72,6 +79,7 @@ fn phase_text(phase: Phase) -> &'static str {
         Phase::BootChanged => tr("Boot changed"),
         Phase::ClockUnavailable => tr("Clock unavailable"),
         Phase::Uncertain => tr("Uncertain"),
+        Phase::ScopeHeld => tr("Scope held for review"),
     }
 }
 
@@ -92,6 +100,9 @@ fn clock_text(clock: Clock) -> &'static str {
         Clock::Backwards => tr("Went backwards"),
         Clock::BootChanged => tr("Boot changed"),
         Clock::Unavailable => tr("Unavailable"),
+        Clock::WindowOpen => tr("Inside the allowed UTC time window"),
+        Clock::OutsideWindow => tr("Outside the allowed UTC time window"),
+        Clock::Expired => tr("Scope expired"),
     }
 }
 

@@ -83,5 +83,20 @@
   "{n} new missed slot(s) since the previous check": "自上次检查以来新增错过时段 {n} 个",
   "Unreadable for {n} checks in a row": "已连续 {n} 次检查无法读取",
   "Mark as seen": "标记为已查看",
-  "Last check: {time}": "上次检查：{time}"
+  "Last check: {time}": "上次检查：{time}",
+  "Scope held for review": "范围已暂停,待审查",
+  "Inside the allowed UTC time window": "处于允许的 UTC 时间窗口内",
+  "Outside the allowed UTC time window": "处于允许的 UTC 时间窗口外",
+  "Scope expired": "范围已过期",
+  "Outside allowed UTC window": "在允许的 UTC 窗口外",
+  "Next slot (not runnable now): {time}": "下一个时段(当前不可运行):{time}",
+  "Scope and time-window information here is secondary. Settle the unconfirmed run first; do not retry because of it.": "此处的范围和时间窗口信息是次要的。请先处理未确认的运行,不要因此重试。",
+  "A scope limit was exceeded, so the schedule is held for human review. The hold can come before a run started or after a save was already recorded, so do not assume that nothing was saved, or that a save is complete or within limits. This view does not retry, resume or widen anything.": "范围限制被超出,计划已暂停,等待人工审查。暂停可能发生在运行开始之前,也可能发生在已记录一次保存之后。请不要认定什么都没保存,也不要认定保存已完整或未超出限制。此界面不会重试、恢复或扩大范围。",
+  "This schedule's scope has expired, so no new run will start. Expiry only limits new starts: a save begun earlier may still be running or unconfirmed. The schedule is not protecting new data now. Settle anything unconfirmed, held or missed first. A scope review or renew-after-boot cannot renew it, and the authorization is immutable. Nothing here renews or widens it.": "此计划的范围已过期,不会再启动新的运行。过期只限制新的启动:更早开始的保存可能仍在进行,或尚未确认。目前它不会保护新数据。请先处理未确认、已暂停或已错过的项目。范围审查或启动后续期都无法为它续期,授权内容也不可更改。此处不会续期或扩大任何内容。",
+  "The time is outside the allowed UTC window of this schedule's scope, so no new run will start. The window only limits new starts: a save begun earlier may still be running or unconfirmed. This is expected, not a failure, but it is not an all-clear, and earlier records are not cleared.": "当前时间在此计划范围允许的 UTC 时间窗口之外,因此不会启动新的运行。时间窗口只限制新的启动:更早开始的保存可能仍在进行,或尚未确认。这是预期状态,不是故障,但并不代表一切正常,此前的记录也不会因此清除。",
+  "To assess a scope hold: do not start or retry a backup. Compare the last saved slot with what you expect and, if unsure, check the original output first. Then decide yourself why the limit was exceeded. A review never widens the scope and nothing resumes automatically. This panel cannot review, release or resume it.": "评估范围暂停时,请不要启动或重试备份。把最后保存的时段与你的预期比对;若不确定,先查看原始输出。然后自行判断超出限制的原因。审查不会扩大范围,也不会自动恢复。此面板无法审查、解除或恢复。",
+  "Releasing a hold needs your own explicit assessment: compare the last saved slot and the repository with what you expect, and decide why the limit was exceeded and whether the scope should stay as it is. Do not raise a limit just to clear the hold. A review never widens the scope and nothing resumes automatically. This guide cannot review, release or resume it.": "解除暂停需要你自己明确评估:把最后保存的时段和仓库与预期比对,判断超出限制的原因,以及范围是否应保持不变。不要只为解除暂停而调高限制。审查不会扩大范围,也不会自动恢复。本指南无法审查、解除或恢复。",
+  "I do not assume that nothing was saved: a save may already be recorded.": "我不会认定什么都没保存:可能已经记录了一次保存。",
+  "I will assess the scope hold myself and will not widen a limit just to clear it.": "我会亲自评估范围暂停,不会只为解除暂停而放宽限制。",
+  "I do not assume this schedule is protecting new data while its scope is expired.": "范围过期期间,我不会认定此计划在保护新数据。"
 }

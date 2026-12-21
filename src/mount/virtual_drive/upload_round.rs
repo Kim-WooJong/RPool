@@ -12,7 +12,7 @@
 //!
 //! The caller holds `sync_gate` and publishes afterwards.
 
-use super::upload_queue::next_ready;
+use super::upload_queue::{for_each_ready, next_ready};
 use super::upload_retry::RetryBook;
 use super::*;
 use crate::monitor::phase::{self, Kind, Outcome};
@@ -136,6 +136,12 @@ impl VirtualDrive {
     /// them running) up to the pack limits, waiting up to `pack::BATCH_WAIT`
     /// for more while the pack is small. Every pick is legal next to the
     /// running ones (`next_ready`), so the batch commits like parallel uploads.
+    ///
+    /// Each pass is ONE scan of `pending` under one state lock
+    /// (`for_each_ready`): a pick counts as an earlier intent for the rest of
+    /// the scan exactly as a running one would on a fresh scan, so the pass
+    /// admits what repeated `next_ready` calls would on that snapshot, without
+    /// re-folding the whole queue once per member.
     fn gather_pack(
         &self,
         first: Intent,
@@ -148,26 +154,35 @@ impl VirtualDrive {
         let mut total = first.size;
         let mut batch = vec![first];
         loop {
-            while batch.len() < PACK_MAX_MEMBERS && total < PACK_TARGET_BYTES {
+            if batch.len() < PACK_MAX_MEMBERS && total < PACK_TARGET_BYTES {
                 let now = Instant::now();
                 let picked = {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let sh = &*guard;
-                    next_ready(&state.pending, |i| {
-                        sh.running.contains(&i.id)
+                    let mut picked = Vec::new();
+                    for_each_ready(&state.pending, |index| {
+                        let i = &state.pending[index];
+                        // In-memory conditions before `packable`'s spool probes.
+                        if sh.running.contains(&i.id)
                             || sh.tried.contains(&i.id)
                             || !sh.book.due(&i.id, now)
+                            || i.size > PACK_TARGET_BYTES.saturating_sub(total)
                             || !self.packable(i)
-                            || total + i.size > PACK_TARGET_BYTES
-                    })
-                    .map(|index| state.pending[index].clone())
+                        {
+                            return true;
+                        }
+                        total += i.size;
+                        picked.push(i.clone());
+                        batch.len() + picked.len() < PACK_MAX_MEMBERS && total < PACK_TARGET_BYTES
+                    });
+                    picked
                 };
-                let Some(intent) = picked else {
-                    break;
-                };
-                guard.running.insert(intent.id.clone());
-                total += intent.size;
-                batch.push(intent);
+                // The shared guard was held throughout: no other worker
+                // claimed any of these meanwhile.
+                for intent in picked {
+                    guard.running.insert(intent.id.clone());
+                    batch.push(intent);
+                }
             }
             let full = batch.len() >= PACK_MAX_MEMBERS || total >= PACK_TARGET_BYTES;
             if full || started.elapsed() >= BATCH_WAIT || cancelled.load(Ordering::Acquire) {

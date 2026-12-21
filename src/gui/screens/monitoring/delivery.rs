@@ -5,12 +5,32 @@ use crate::gui::theme;
 use crate::monitor::model::{Backlog, MountEntry, NetStatus};
 use eframe::egui;
 
+/// Publication is not an acknowledgement, even when both local counters are zero.
+pub(crate) fn guidance(status: &NetStatus) -> &'static str {
+    let Some(publication) = status.publication.as_ref() else {
+        return tr("Publication is unknown. Do not infer delivery from the transfer queue.");
+    };
+    if publication.unpublished != Backlog::default() {
+        tr("Path changes are still being published. Other PCs may show both locations. Do not repeat the move.")
+    } else {
+        tr("Receipt on other PCs is unknown. Check the destination and refresh status on the receiving PC.")
+    }
+}
+
+pub(crate) fn busy_message(seconds: u64) -> String {
+    trf(
+        "Workspace busy for {time}. Current counts are unknown. Wait for a new sample before retrying or disconnecting.",
+        &[("time", &format::duration(seconds))],
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeliveryView {
     /// The frontend in use, which can differ from the startup prediction.
     pub frontend: String,
     pub queue: String,
     pub publication: String,
+    pub guidance: &'static str,
     pub reception: super::reception::View,
     pub sampled: String,
     /// None = an older monitor; a queue alone cannot establish zero backlog.
@@ -26,6 +46,7 @@ impl DeliveryView {
         let backlog = status.publication.as_ref().map(|p| p.unpublished);
         Some(Self {
             frontend: super::view_model::frontend_label(&entry.frontend),
+            guidance: guidance(status),
             reception: super::reception::View::from_status(status, now),
             queue: trf(
                 "Transfer queue: {changes} ({bytes})",
@@ -67,6 +88,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: Option<&DeliveryView>) {
             };
             ui.colored_label(color, &view.queue);
             ui.colored_label(color, &view.publication);
+            theme::hint(ui, view.guidance);
             theme::hint(ui, &view.sampled);
         } else {
             ui.colored_label(warning, tr("Transfer and publication status unavailable"));

@@ -48,21 +48,26 @@ impl Reception {
 struct State {
     next: u64,
     applied: u64,
+    /// Changes even on a failure immediately followed by success within the
+    /// same wall-clock second. Not serialized or shared between mount runs.
+    conflict_epoch: u64,
     pending: BTreeMap<u64, u64>,
     last_success: Option<u64>,
     failure: Option<Failure>,
     cooldown: cooldown::Book,
 }
 
+/// The second lock serializes only pull registration and the final local
+/// conflict commit. A pull never holds it while doing network or namespace I/O.
 #[derive(Default)]
-pub(crate) struct Tracker(Mutex<State>);
+pub(crate) struct Tracker(Mutex<State>, Mutex<()>);
 
 impl Tracker {
     pub(crate) fn with_catalog(catalog: &crate::storage::admin::RemoteCatalog, roots: &[String]) -> Self {
         Self(Mutex::new(State {
             cooldown: cooldown::Book::bound(catalog, roots),
             ..State::default()
-        }))
+        }), Mutex::new(()))
     }
 
     /// Only Maintenance calls this. Never gate begin(): startup, deliberate
@@ -78,6 +83,7 @@ impl Tracker {
     }
 
     pub(crate) fn begin(&self) -> Attempt<'_> {
+        let _admission = self.1.lock().unwrap_or_else(|p| p.into_inner());
         let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
         s.next += 1;
         let id = s.next;
@@ -87,6 +93,23 @@ impl Tracker {
             id,
             closed: false,
         }
+    }
+
+    /// A successful no-change poll is not a different review. A partial,
+    /// cancelled or failed pull always invalidates outstanding decisions.
+    pub(crate) fn conflict_epoch(&self) -> Option<u64> {
+        let s = self.0.lock().ok()?;
+        let last = s.last_success?;
+        (last > 0 && last <= crate::utils::now_unix() && s.pending.is_empty()
+            && s.failure.is_none() && s.conflict_epoch != u64::MAX)
+            .then_some(s.conflict_epoch)
+    }
+
+    /// Pending pulls fail the check. New pulls register only after this guard
+    /// is dropped. The status mutex is never held over a durable namespace save.
+    pub(crate) fn hold_conflict(&self, expected: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.1.lock().ok()?;
+        (self.conflict_epoch() == Some(expected)).then_some(guard)
     }
 
     pub(crate) fn snapshot(&self, interval_seconds: u64) -> Option<Reception> {
@@ -123,6 +146,11 @@ impl Attempt<'_> {
         self.closed = true;
         let mut s = self.tracker.0.lock().unwrap_or_else(|p| p.into_inner());
         s.pending.remove(&self.id);
+        // A delayed failure may not clear a newer success, but its overlap
+        // still makes a previously reviewed decision unsafe to reuse.
+        if partial || !issues.is_empty() {
+            s.conflict_epoch = s.conflict_epoch.saturating_add(1);
+        }
         if self.id <= s.applied {
             return;
         }
@@ -157,3 +185,8 @@ impl Drop for Attempt<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod qualification;
+#[cfg(test)]
+mod commit_gate_tests;

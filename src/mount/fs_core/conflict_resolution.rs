@@ -2,11 +2,11 @@
 use super::{core::lock, explorer_move::visible_files, FsCore};
 use crate::drive_history::{
     checkpoint,
-    conflict_resolution::{Candidate, Plan, Receipt},
+    conflict_resolution::{Candidate, Evidence, Plan, Receipt},
 };
 use crate::mount::{
     namespace::{valid_path, Namespace},
-    shared_model::{overlaps, Content},
+    shared_model::overlaps,
     virtual_drive::VirtualDrive,
 };
 use crate::prelude::*;
@@ -17,7 +17,7 @@ fn inspect(
     path: &str,
     take: &str,
     open: &BTreeSet<String>,
-) -> Result<(Plan, Content, BTreeSet<String>)> {
+) -> Result<(Plan, Evidence, BTreeSet<String>)> {
     valid_path(path)?;
     anyhow::ensure!(
         state.version == 6,
@@ -38,8 +38,10 @@ fn inspect(
         matches.next().is_none()
             && !group.path_collision
             && !group.original_unavailable
+            && !group.ambiguous_original
+            && group.originals.len() == 1
             && group.branches.len() >= 2,
-        "only conflicts between edits of the same file can be resolved here"
+        "only edits of the same file with one common original can be resolved here"
     );
     anyhow::ensure!(
         projection
@@ -61,10 +63,36 @@ fn inspect(
         ids == heads,
         "this conflict includes an alias from another path or move"
     );
+    // Classify the entire set before inspecting individual publication flags:
+    // the outcome must not depend on which revision ID sorts first.
+    if let Some(deletion) = group.branches.iter().find(|b| b.file.is_none()) {
+        bail!(
+            "deletion {} conflicts with edits; save the edits from Versions and leave the conflict open",
+            deletion.revision
+        );
+    }
     let mut affected: BTreeSet<_> = group.originals.iter().cloned().collect();
     affected.insert(group.path.clone());
     let mut candidates = Vec::with_capacity(group.branches.len());
-    let mut picked = None;
+    let mut evidence = Evidence {
+        originals: BTreeMap::new(),
+        payloads: BTreeMap::new(),
+        events: state.events.len(),
+        folders: state.folder_records.len(),
+    };
+    for name in &group.originals {
+        let original = projection
+            .files
+            .get(name)
+            .context("missing conflict original")?;
+        anyhow::ensure!(
+            original.event.path == group.path && original.event.content.is_some(),
+            "the conflict original belongs to a different file"
+        );
+        evidence
+            .originals
+            .insert(name.clone(), original.event_id.clone());
+    }
     for branch in &group.branches {
         let id = &branch.revision;
         let event = state
@@ -74,7 +102,7 @@ fn inspect(
         let display = branch
             .file
             .as_ref()
-            .context("delete-versus-edit conflicts are not supported here")?;
+            .context("missing conflict edit path")?;
         anyhow::ensure!(
             event.path == group.path
                 && event.moved.is_none()
@@ -92,9 +120,7 @@ fn inspect(
             state.published.contains(id),
             "wait for all candidate revisions to be acknowledged on the metadata replicas"
         );
-        if id == take {
-            picked = Some(content.clone());
-        }
+        evidence.payloads.insert(id.clone(), content.clone());
         affected.insert(display.clone());
         candidates.push(Candidate {
             id: id.clone(),
@@ -103,7 +129,10 @@ fn inspect(
             display_path: display.clone(),
         });
     }
-    let picked = picked.context("the selected revision is not a current published candidate")?;
+    anyhow::ensure!(
+        evidence.payloads.contains_key(take),
+        "the selected revision is not a current published candidate"
+    );
     let touches = |name: &str| affected.iter().any(|path| overlaps(name, path));
     anyhow::ensure!(
         open.iter().all(|name| !touches(name))
@@ -138,13 +167,21 @@ fn inspect(
             selected: take.into(),
             candidates,
         },
-        picked,
+        evidence,
         affected,
     ))
 }
 
 impl FsCore {
-    pub(crate) fn conflict_plan(&self, path: &str, take: &str) -> Result<(Plan, Content)> {
+    /// A partial pull can return Ok after skipping broken checkpoints. Do not
+    /// mistake that for a complete observation, or force a background retry.
+    pub(crate) fn conflict_observation(&self) -> Result<u64> {
+        self.drive.reception.conflict_epoch().context(
+            "peer metadata is unavailable, incomplete or updating; wait for sync and preview again",
+        )
+    }
+
+    pub(crate) fn conflict_plan(&self, path: &str, take: &str) -> Result<(Plan, Evidence)> {
         let _gate = self.exclusive().map_err(|e| anyhow!("{e}"))?;
         let open = self.unsealed_write_paths().map_err(|e| anyhow!("{e}"))?;
         let state = self
@@ -156,14 +193,28 @@ impl FsCore {
             !self.drive.pool_sync_roots.is_empty(),
             "conflict resolution requires a shared drive"
         );
-        let (plan, content, _) = inspect(&state, path, take, &open)?;
-        Ok((plan, content))
+        let (plan, evidence, _) = inspect(&state, path, take, &open)?;
+        Ok((plan, evidence))
     }
 
-    pub(crate) fn conflict_commit(
+    /// The final observation and the local change must belong to one
+    /// uninterrupted reception epoch. All remote checks precede this fence.
+    pub(crate) fn conflict_commit_observed(
         &self,
         expected: &Plan,
-        verified: &Content,
+        verified: &Evidence,
+        observed: u64,
+        stopped: &AtomicBool,
+    ) -> Result<Receipt> {
+        let _admission = self.drive.reception.hold_conflict(observed)
+            .context("metadata reception interrupted; preview again")?;
+        self.conflict_commit(expected, verified, stopped)
+    }
+
+    fn conflict_commit(
+        &self,
+        expected: &Plan,
+        verified: &Evidence,
         stopped: &AtomicBool,
     ) -> Result<Receipt> {
         let _identity = self.native_identity_guard();
@@ -183,11 +234,16 @@ impl FsCore {
             !self.drive.pool_sync_roots.is_empty(),
             "conflict resolution requires a shared drive"
         );
-        let (plan, content, affected) = inspect(&state, &expected.path, &expected.selected, &open)?;
+        let (plan, mut evidence, affected) =
+            inspect(&state, &expected.path, &expected.selected, &open)?;
         anyhow::ensure!(
-            &plan == expected && serde_json::to_vec(&content)? == serde_json::to_vec(verified)?,
-            "the conflict or selected content changed; preview again"
+            &plan == expected && serde_json::to_vec(&evidence)? == serde_json::to_vec(verified)?,
+            "the conflict or reviewed revisions changed; preview again"
         );
+        let content = evidence
+            .payloads
+            .remove(&plan.selected)
+            .context("missing chosen edit")?;
         anyhow::ensure!(
             affected
                 .iter()

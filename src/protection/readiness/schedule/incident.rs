@@ -1,11 +1,12 @@
 //! Pinned, read-only view of an enrolled job's repository for incident evidence.
 //!
-//! Reuses the private journal reader unchanged. The repository root and its
+//! Reuses the private journal reader and its checked (scoped or unscoped)
+//! projection unchanged. The repository root and its
 //! `config` are revalidated against the immutable grant's physical pins before
 //! and after a caller-supplied probe. Nothing here locks, unlocks, writes,
 //! launches a process or reads the source tree, tool or password file.
 use super::super::ScheduleReport;
-use super::{boot, parent, profile, report, Job, Pins};
+use super::{parent, profile, Job, Pins};
 use crate::drive_history::export_local::{identity, LocalRoot};
 use crate::mount::offline::inspection as safe;
 use anyhow::{ensure, Context, Result};
@@ -53,16 +54,8 @@ pub(in super::super) fn observe<T>(
     let pins = &job.policy.pins;
     ensure!(pins.profile == profile()?, "different profile");
     let root = pinned(repo, pins)?;
-    let same_boot = boot()
-        .ok()
-        .map(|current| current == job.time.renewed_boot.as_deref().unwrap_or(&job.policy.boot));
-    let now = crate::utils::now_unix();
-    let checkpoint = report(
-        &job.time,
-        job.policy.inputs.interval_seconds,
-        now,
-        same_boot,
-    );
+    // The same checked projection as the normal readiness reader.
+    let checkpoint = job.project()?;
     let found = probe(root.directory());
     let again = pinned(repo, pins)?;
     ensure!(

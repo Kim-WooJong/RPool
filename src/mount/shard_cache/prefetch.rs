@@ -1,6 +1,7 @@
 //! Bounded stream history. Only actual forward progress earns shard reads.
 use crate::prelude::*;
 use std::collections::VecDeque;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 const STREAMS: usize = 64;
@@ -23,6 +24,16 @@ struct Pace {
 }
 
 impl Pace {
+    /// Change only when the next window may start. This never raises the
+    /// byte, shard or worker budgets enforced by the dispatcher.
+    fn runway(&self) -> u64 {
+        if self.steps >= 8 && self.recent == super::ranged::CHUNK {
+            2 * super::ranged::CHUNK
+        } else {
+            self.recent.max(super::ranged::NEAR)
+        }
+    }
+
     /// Count only newly covered bytes. Decay credit over two seconds and
     /// cap it at one range chunk, so a large probe cannot buy a long run.
     fn advance(&mut self, bytes: u64, elapsed: Duration) -> Window {
@@ -52,9 +63,23 @@ struct Stream {
     end: u64,
     seen: Instant,
     pace: Pace,
+    /// Only this run owns the token. A seek, replacement or LRU removal
+    /// revokes late speculation without cancelling demand owners.
+    run: Option<Arc<()>>,
     /// Index of the first shard outside the demand range. Avoid rebuilding
     /// the same window for every small callback, including on fast errors.
     planned: Option<(usize, Instant)>,
+}
+
+/// Admission hint for delayed work; never keeps an old stream alive.
+#[derive(Clone, Default)]
+pub(super) struct Ticket(Weak<()>);
+
+impl Ticket {
+    /// True only while the history still owns this sequential run.
+    pub(super) fn current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +93,49 @@ pub(super) fn stream_key(m: &Manifest) -> String {
 }
 
 impl Sequential {
+    /// Do not download entire following shards while even the first one is
+    /// far beyond the current cursor. Only a sustained full-credit run earns
+    /// two chunks of lead time. Short bursts keep their previous boundary.
+    pub(super) fn plan(
+        &mut self,
+        key: &str,
+        offset: u64,
+        end: u64,
+        next: usize,
+        smart: bool,
+        remaining: u64,
+    ) -> (Window, Ticket) {
+        let mut window = self.observe(key, offset, end, next, smart);
+        let Some(stream) = self.streams.front_mut() else { return (window, Ticket::default()) };
+        let recent = stream.pace.recent;
+        if remaining > stream.pace.runway() {
+            window.shards = 0;
+            window.due = false;
+            // Entering the runway later in this same shard is a new plan.
+            stream.planned = None;
+        }
+        if recent < super::ranged::NEAR {
+            window.chunks = window.chunks.min(1);
+        }
+        if smart && recent < (256 << 10) {
+            window.chunks = 0;
+        }
+        let ticket = if window.due || window.chunks != 0 {
+            Ticket(Arc::downgrade(stream.run.get_or_insert_with(|| Arc::new(()))))
+        } else {
+            Ticket::default()
+        };
+        (window, ticket)
+    }
+
+    /// A speculative window denied every slot is not a failed download.
+    /// Only rearm this exact cursor, never a newer seek or generation.
+    pub(super) fn deferred(&mut self, key: &str, offset: u64, end: u64) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.key == key && s.start == offset && s.end == end) {
+            s.planned = None;
+        }
+    }
+
     /// Returns lookahead widths and whether a new shard window is due. Replays
     /// inside the last read must not drag the cursor backwards or keep it alive.
     pub(super) fn observe(
@@ -93,7 +161,7 @@ impl Sequential {
         let previous = self.streams.iter().position(|s| s.key == key)
             .and_then(|i| self.streams.remove(i))
             .filter(|s| now.saturating_duration_since(s.seen) < IDLE);
-        if smart && previous.is_none() {
+        if previous.is_none() {
             // Do not resurrect an old generation's momentum on A -> B -> A.
             if let Some((archive, _)) = key.rsplit_once(':') {
                 self.streams.retain(|s| !s.key.rsplit_once(':').is_some_and(|(id, _)| id == archive));
@@ -102,6 +170,7 @@ impl Sequential {
         let mut width = Window::default();
         let mut pace = Pace::default();
         let mut planned = None;
+        let mut run = None;
         if let Some(mut s) = previous {
             if offset >= s.start && end <= s.end {
                 s.pace = Pace::default();
@@ -114,10 +183,10 @@ impl Sequential {
             if offset > s.start && offset <= s.end && end > s.end
                 && overlap <= MAX_OVERLAP && overlap <= end - s.end
             {
-                width = if smart {
-                    pace = s.pace;
-                    pace.advance(end - s.end, now.saturating_duration_since(s.seen))
-                } else {
+                pace = s.pace;
+                run = s.run;
+                let adaptive = pace.advance(end - s.end, now.saturating_duration_since(s.seen));
+                width = if smart { adaptive } else {
                     Window { shards: super::MAX_PREFETCH, chunks: 2, due: false }
                 };
                 planned = s.planned;
@@ -133,7 +202,7 @@ impl Sequential {
             planned = Some((next, now));
         }
         self.streams.push_front(Stream {
-            key: key.to_owned(), start: offset, end, seen: now, pace, planned,
+            key: key.to_owned(), start: offset, end, seen: now, pace, planned, run,
         });
         self.streams.truncate(STREAMS);
         width
@@ -157,6 +226,9 @@ pub(super) fn window<'a>(
         }
     })
 }
+
+#[cfg(test)]
+mod runway_tests;
 
 #[cfg(test)]
 mod tests {

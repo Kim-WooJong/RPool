@@ -1,6 +1,6 @@
 # Local backup readiness
 
-Included in the macOS and Linux downloads. In source builds, `--features restic-readiness` is off by default. Alone it does not enable strict SFTP, add a scheduler, install a service, send notifications, or provide a way to save or restore data. It reads the existing unscoped scheduler and recovery-record formats, not arbitrary restic repositories. No external restic executable or network connection is needed for these checks. The separately enabled [local executor](RESTIC_SCHEDULE.md) includes these readers. The [recovery wizard](RESTIC_RECOVERY.md) requires separate write and transport gates.
+Included in the macOS and Linux downloads. In source builds, `--features restic-readiness` is off by default. Alone it does not enable strict SFTP, add a scheduler, install a service, send notifications, or provide a way to save or restore data. The development reader handles both unscoped and scoped scheduler policies plus recovery records, not arbitrary restic repositories. No external restic executable or network connection is needed for these checks. The separately enabled [local executor](RESTIC_SCHEDULE.md) includes these readers. The [recovery wizard](RESTIC_RECOVERY.md) requires separate write and transport gates.
 
 The Protection center offers explicit local checks and an interruption guide. Paths and expected selections are local inputs. Use a trusted machine: command arguments can be visible to other local processes. Never enter key or password contents in a command, log, or chat. Use real, owner-only local files and directories outside the RPool configuration tree. Do not use synced folders, aliases or mounted storage.
 
@@ -27,7 +27,19 @@ rpool protection readiness schedule --repo REPO
 rpool assistant protection schedule --repo REPO
 ```
 
-Use the original RPool profile and exact repository path of an enrolled unscoped job. The reader checks the existing private sibling journal. It does not open the backup source, execute restic, probe storage or issue a retry. An unreadable or changing checkpoint is an error, not a successful empty result. A checksum helps detect torn or mixed checkpoints; it cannot prove freshness against deliberate rollback.
+Use the original RPool profile and exact repository path of the enrolled job. The reader checks the existing private sibling journal. It does not open the backup source, execute restic, probe storage or issue a retry. An unreadable or changing checkpoint is an error, not a successful empty result. A checksum helps detect torn or mixed checkpoints; it cannot prove freshness against deliberate rollback.
+
+For a [scoped job](RESTIC_SCOPED.md), a trusted `clock` reads `window-open`,
+`outside-window` or `expired`. An unreadable, reversed or different-boot
+clock is never used to classify the window. The UTC window and expiry limit
+**new starts**, not an already running backup. `due` is false outside the
+window or at expiry; unrecorded misses are projected only when due. Do not
+use the older clock enum to interpret a scoped response. The recorded phase
+is independent. `scope-held` may follow a rejected preview **or** a saved
+snapshot. Compare the last recorded slot and repository before any human
+review. Review cannot extend the grant, change a cap or resolve `uncertain`.
+The local alert kinds `scope_held`, `expired` and `outside_window` do not
+authorize a retry. An unconfirmed save always takes priority.
 
 - `phase` is what was recorded. `preparing` or `intent` might belong to a live worker. Never start a second one to investigate.
 - `clock` describes the current time and boot observation. A reboot or a backwards clock requires investigation. `due` is not permission to execute.
@@ -54,3 +66,10 @@ rpool protection readiness recovery --record RECORD --key-file KEY_FILE --expect
 Provide the existing authenticated recovery record and an independent private file containing its 32-byte binary key. Supply the exact pool name, full RPool transfer archive ID and full restic snapshot ID from a separately trusted source. Do not derive these expectations from the record you are checking. A valid old record can otherwise be mistaken for the desired one. A mismatch or invalid input fails without printing the selection. The assistant command surface cannot select a recovery key or request this operation.
 
 Successful results use `rpool.readiness.v1`. A matching authenticated record is evidence only of the selected identifiers. Both `remote_verified` and `restore_verified` remain false. A separate drill must still retrieve the repository and restore the requested snapshot to a new location before checking its contents.
+
+The reader pins both private files before reading, rejects aliases and
+rechecks the parent directories, file identities and change metadata after
+matching the trusted selection. This is not an atomic filesystem snapshot,
+a lease, or authentication of a new PC. Verify the destination computer,
+recovery media and server identity independently. Never take a replacement
+trust anchor from the backup being checked.

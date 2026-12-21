@@ -45,16 +45,23 @@ pub(crate) fn show(
     actions_ready: bool,
     resolve_ready: bool,
 ) {
-    let can_save = history.export.is_none();
-    let can_resolve = resolve_ready && !history.resolution.busy() && !task.is_running();
+    let conflict = observed.and_then(|file| file.conflict.as_ref());
+    let copying_edits = conflict.is_some() && history.batch.poll();
+    let can_save = history.export.is_none() && !copying_edits;
+    let can_resolve = resolve_ready && can_save && !history.resolution.busy() && !task.is_running();
     let Some(panel) = history.versions.as_mut() else {
         return;
     };
+    let current = conflict.filter(|_| {
+        resolve_ready && observed.is_some_and(|file| file.pending.is_none())
+    });
+    history.resolution.observe(&panel.pool, current.map(|group| group.as_ref()));
     let (folder, name) = paths::split(&panel.path);
     let mut close = false;
     let mut restore = None;
     let mut save_local = None;
     let mut resolution = None;
+    let mut save_edits = false;
     theme::card(ui).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -80,8 +87,9 @@ pub(crate) fn show(
         });
         ui.add(egui::Label::new(egui::RichText::new(format!("📄 {name}")).strong()).truncate());
         ui.add(egui::Label::new(egui::RichText::new(&folder).weak()).truncate());
-        let actions = live_version::panel(ui, observed, can_save, can_resolve);
+        let actions = live_version::panel(ui, observed, can_save, actions_ready, can_resolve);
         save_local = actions.copy;
+        save_edits = actions.save_edits;
         resolution = actions.resolve;
         let updating = panel.fetch.is_loading() || panel.fetch.stale;
         if panel.outdated() {
@@ -214,8 +222,20 @@ pub(crate) fn show(
     let path = panel.path.clone();
     if close {
         history.versions = None;
-    } else if let Some((path, id)) = resolution {
-        history.resolution.start(ui.ctx(), pool, path, id);
+    } else if let (Some(id), Some(group)) = (resolution, conflict) {
+        history.resolution.start(ui.ctx(), pool, group.clone(), id);
+    } else if save_edits {
+        // Exact IDs, never a live path read. The existing batch exporter
+        // verifies each file, refuses overwrite and reports partial results.
+        use super::super::explorer::BatchSource;
+        if let Some(group) = conflict {
+            let edits = group
+                .branches
+                .iter()
+                .filter_map(|b| Some((b.file.clone()?, BatchSource::Exact(b.revision.clone()))))
+                .collect();
+            history.batch.start(rclone, &pool, edits);
+        }
     } else if let Some(id) = save_local {
         export::start(history, rclone, &pool, id.clone(), &copy_name(&name, &id));
     } else if let Some((id, as_copy)) = restore {

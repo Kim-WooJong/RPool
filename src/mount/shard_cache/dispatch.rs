@@ -1,6 +1,7 @@
 //! Foreground admission and bounded overlap for verified and interactive reads.
 use super::fetch::Job;
 use super::flight::{Outcome, Ready};
+use super::ranged::RangeRead;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,8 @@ struct Request<'a> {
     /// Never enabled for a borrowed/verified reader.
     interactive: bool,
     chunks: usize,
+    /// Only speculative work depends on the cursor still being current.
+    ticket: &'a prefetch::Ticket,
 }
 
 /// Remember misses even if admission was deferred or another reader
@@ -110,9 +113,9 @@ impl ShardCache {
         let mut result = Vec::new();
         result.try_reserve_exact(count).context("cannot allocate read buffer")?;
         result.resize(count, 0);
-        let mut request = Request {
+        let request = Request {
             source, manifest: m, workers: workers.clamp(1, MAX_DEMAND), retries,
-            interactive: false, chunks: 0,
+            interactive: false, chunks: 0, ticket: &prefetch::Ticket::default(),
         };
         match source {
             Source::Inline(reader) => {
@@ -130,17 +133,26 @@ impl ShardCache {
                 let policy = if pack { Ahead::Off } else {
                     self.ahead.get(&key).copied().unwrap_or_default()
                 };
-                request.interactive = self.inner.serve_prefix && (!pack
+                let interactive = self.inner.serve_prefix && (!pack
                     || self.inner.ranged_only.load(std::sync::atomic::Ordering::Relaxed));
                 let smart = reader.performance().is_some_and(|meter| meter.smart());
-                let window = if policy != Ahead::Off {
-                    self.inner.lock()?.sequential.observe(&key, offset, end, last, smart)
+                let (window, ticket) = if policy != Ahead::Off {
+                    let tail = data[last - 1]; // nonempty coverage checked above
+                    let remaining = tail.offset + tail.size - end;
+                    let mut st = self.inner.lock()?;
+                    let (mut window, ticket) = st.sequential.plan(&key, offset, end, last, smart, remaining);
+                    if st.waiting != 0 || st.recovering {
+                        if window.due {
+                            st.sequential.deferred(&key, offset, end);
+                        }
+                        window = prefetch::Window::default();
+                    }
+                    (window, ticket)
                 } else {
-                    prefetch::Window::default()
+                    Default::default()
                 };
-                if policy == Ahead::Normal {
-                    request.chunks = window.chunks.min(request.workers);
-                }
+                let chunks = if policy == Ahead::Normal { window.chunks.min(request.workers) } else { 0 };
+                let request = Request { interactive, chunks, ticket: &ticket, ..request };
                 let cap = if policy == Ahead::One { 1 } else { request.workers.min(MAX_PREFETCH) };
                 let following = &data[last..];
                 let width = prefetch::window(following, window.shards.min(cap),
@@ -271,7 +283,8 @@ impl Inner {
                 // again after copying the current part of this same read.
                 let room = {
                     let st = self.lock()?;
-                    st.flights.len().saturating_sub(st.prefetching) < req.workers
+                    st.waiting == 0 && !st.recovering && st.prefetching < req.workers.min(MAX_PREFETCH)
+                        && st.flights.len().saturating_sub(st.prefetching) < req.workers
                 };
                 planned = room;
                 if room {
@@ -285,6 +298,10 @@ impl Inner {
             let left = (start - offset) as usize;
             let right = (end.min(s.offset + s.size) - offset) as usize;
             self.read_shard(&slice, s, within, &mut out[left..right], current)?;
+        }
+        if !planned && req.ticket.current() {
+            let key = prefetch::stream_key(req.manifest);
+            self.lock()?.sequential.deferred(&key, offset, end);
         }
         Ok(())
     }
@@ -311,7 +328,7 @@ impl Inner {
         let deadline = Instant::now() + SPACE_WAIT;
         let mut st = self.lock()?;
         let mut prepared = None;
-        let job = loop {
+        let (job, source) = loop {
             check_read_context(context)?;
             if let Some(flight) = st.flights.get(&name) {
                 pending.missed = true;
@@ -329,7 +346,7 @@ impl Inner {
             if mode == Admission::Prefetch {
                 let bytes = st.flights.values().filter(|f| f.mode == Admission::Prefetch)
                     .fold(s.size, |n, f| n.saturating_add(f.size));
-                if st.prefetching >= req.workers.min(MAX_PREFETCH)
+                if !req.ticket.current() || st.prefetching >= req.workers.min(MAX_PREFETCH)
                     || bytes > self.limit / PREFETCH_SHARE || demand >= req.workers
                 {
                     return Ok(());
@@ -351,10 +368,11 @@ impl Inner {
             // Group manifest construction can hash and allocate. Recheck
             // admission after preparing it outside the state mutex.
             drop(st);
-            prepared = Some(Job::new(req.manifest, s, mode, req.workers, req.retries, req.source.reader())?);
+            let job = Job::new(req.manifest, s, mode, req.workers, req.retries, req.source.reader())?;
+            prepared = Some((job, ranged::source_id(req.manifest, s)));
             st = self.lock()?;
         };
-        let flight = Arc::new(Flight::new(mode, s.size));
+        let flight = Arc::new(Flight::new(mode, s.size, source));
         st.flights.insert(name, Arc::clone(&flight));
         if mode == Admission::Prefetch {
             st.prefetching += 1;
@@ -432,7 +450,10 @@ impl Inner {
                     current.missed = true;
                     if let Source::Shared(reader) = req.source {
                         if allow_range && self.seek_only(within) {
-                            if self.windows.read(reader, &name, s, within, out, req.retries, req.chunks, None)? {
+                            let source = ranged::source_id(req.manifest, s);
+                            if let RangeRead::Ready(()) = self.windows.read(
+                                reader, &name, source, s, within, out, req.retries, (req.chunks, req.ticket), None,
+                            )? {
                                 current.record(reader, &name, false);
                                 return Ok(());
                             }
@@ -444,17 +465,31 @@ impl Inner {
                 }
                 Step::Join(flight) => {
                     current.missed = true;
+                    // A content-addressed flight can serve a different revision
+                    // only after verification. Never mix its private prefix or
+                    // range windows into the other revision's response.
+                    let compatible = allow_range && flight.source == ranged::source_id(req.manifest, s);
                     if let Source::Shared(reader) = req.source {
-                        if allow_range && within >= flight.written().saturating_add(ranged::NEAR) {
-                            if self.windows.read(reader, &name, s, within, out, req.retries, req.chunks, Some(&flight))? {
-                                flight.mark_served();
-                                current.record(reader, &name, false);
-                                return Ok(());
+                        if compatible && within >= ranged::NEAR {
+                            let written = flight.written();
+                            // A warm chunk can bridge a short gap without a new
+                            // request. Near reads ending at EOF still verify.
+                            if written < end && (end < s.size || within >= written.saturating_add(ranged::NEAR)) {
+                                match self.windows.read(
+                                    reader, &name, flight.source, s, within, out, req.retries,
+                                    (req.chunks, req.ticket), Some(&flight),
+                                )? {
+                                    RangeRead::Ready(()) => {
+                                        current.record(reader, &name, false);
+                                        return Ok(());
+                                    }
+                                    RangeRead::Near => {}
+                                    RangeRead::Fallback => allow_range = false,
+                                }
                             }
-                            allow_range = false;
                         }
                     }
-                    match flight.wait(end, req.interactive && allow_range && end < s.size, context)? {
+                    match flight.wait(end, compatible && allow_range && end < s.size, context)? {
                         Ready::Prefix(file) => {
                             crate::utils::read_exact_at(&file, out, within)?;
                             current.record(reader, &name, false);

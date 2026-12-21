@@ -56,7 +56,8 @@ impl std::error::Error for Failure {}
 
 /// Succeeds only for an authenticated, internally consistent record whose
 /// pool, archive and snapshot all equal the independently expected values.
-/// Success is not evidence that the archive exists or is restorable.
+/// Success neither authenticates a receiving device nor establishes that the
+/// archive exists or is restorable. It grants no approval for a later operation.
 pub(super) fn inspect(
     record: &Path,
     key_file: &Path,
@@ -84,12 +85,18 @@ fn check(
     snapshot: &str,
 ) -> Result<(), Failure> {
     let expected = record::Expected::new(pool, archive, snapshot)?;
-    let (key, key_id) = files::key(key_file)?;
-    let (bytes, record_id) = files::read_record(record)?;
-    if key_id == record_id {
+    let mut key_input = files::Input::open(key_file).map_err(|_| Failure::Input)?;
+    let mut record_input = files::Input::open(record).map_err(|_| Failure::Input)?;
+    // Reject aliases before key bytes can enter the ordinary record buffer.
+    if key_input.same_file(&record_input) {
         return Err(Failure::Alias);
     }
+    let key = files::key(&mut key_input)?;
+    let bytes = files::read_record(&mut record_input)?;
     let selection = record::decode(&bytes, &key)?;
     drop(key);
-    expected.matches(&selection)
+    expected.matches(&selection)?;
+    // A pair of sequential observations, not an atomic snapshot or a lease.
+    key_input.recheck().map_err(|_| Failure::Input)?;
+    record_input.recheck().map_err(|_| Failure::Input)
 }

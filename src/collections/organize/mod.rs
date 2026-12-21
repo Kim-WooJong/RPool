@@ -9,23 +9,33 @@ pub(crate) mod assistant;
 mod cli;
 /// Local, durable single-use markers and input-bound review references.
 mod consent;
+/// Separate read-only text inspection. Never reachable via assistant commands.
+pub(crate) mod content;
+/// Private, bounded explanations for the current preview, not a write plan.
+mod insights;
 /// Fresh published metadata and local-overlay reconciliation.
-mod planner;
+pub(in crate::collections) mod planner;
+/// Aggregate or explicitly detailed review for a local operator, without approval.
+mod review;
 /// Pure name and extension rules; no content classification.
 mod rules;
 /// Scoped label evidence, never a destination path.
 mod signals;
+/// Human-only compensating membership changes, never original file deletion.
+pub(crate) mod undo;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use cli::{run, Options};
+pub(crate) use insights::Insights;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 /// Review at most one small batch at a time.
 const MAX_ROWS: usize = 64;
 
-/// Ordinary builds never inspect a body or move a file via the organizer.
+/// Legacy plan/apply cannot fetch bodies or move files. Text inspection is a
+/// separate, consent-gated observation and never produces a writable plan.
 pub(crate) const LAB: bool = false;
 
 /// One strategy per review. Changing it invalidates the approval.
@@ -164,6 +174,20 @@ pub(crate) fn plan(rclone: &str, q: &Query) -> Result<Plan, Problem> {
     let _lease = crate::config_sync::location_use::acquire(false).map_err(|_| Problem::Blocked)?;
     let observed = planner::observe(rclone, &q)?;
     observed.issue(rclone, &q, None)
+}
+
+/// One observation feeds both the original consent-bound rows and their
+/// advisory metadata. Never join an explanation from a second pool read.
+pub(crate) fn preview(rclone: &str, q: &Query) -> Result<(Plan, Insights), Problem> {
+    let q = rules::checked(q)?;
+    let _lease = crate::config_sync::location_use::acquire(false).map_err(|_| Problem::Blocked)?;
+    let observed = planner::observe(rclone, &q)?;
+    let plan = observed.issue(rclone, &q, None)?;
+    let facts = observed.into_insights();
+    if !facts.matches(&plan) {
+        return Err(Problem::Stale);
+    }
+    Ok((plan, facts))
 }
 
 /// Enforce all selection constraints before a persistent marker or remote mutation.

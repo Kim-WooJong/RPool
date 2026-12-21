@@ -2,6 +2,7 @@
 //! running mounts through `crate::monitor`; tests, layout fixtures and debug
 //! snapshots supply fixed data instead.
 use crate::monitor::model::{HistoryPoint, MountEntry, NetStatus};
+use crate::monitor::observation::NamespaceBusy;
 use std::path::Path;
 
 /// Data access of the Monitoring page, so tests and snapshots can replace the
@@ -16,6 +17,10 @@ pub(crate) trait MonitorSource: Send + Sync {
     fn active_mounts(&self) -> Vec<MountEntry>;
     /// The latest live status of a mount, if one can be read.
     fn read_status(&self, entry: &MountEntry) -> Option<NetStatus>;
+    /// Fixtures and older sources have no separate writer observation.
+    fn read_busy(&self, _entry: &MountEntry) -> Option<NamespaceBusy> {
+        None
+    }
     /// Per-minute traffic points of the mount `workspace` from `since_unix` on.
     fn load_history(&self, workspace: &Path, since_unix: u64) -> Vec<HistoryPoint>;
 }
@@ -30,6 +35,9 @@ impl MonitorSource for LiveSource {
     }
     fn read_status(&self, entry: &MountEntry) -> Option<NetStatus> {
         crate::monitor::read_status(entry)
+    }
+    fn read_busy(&self, entry: &MountEntry) -> Option<NamespaceBusy> {
+        crate::monitor::observation::read_busy(entry, crate::utils::now_unix())
     }
     fn load_history(&self, workspace: &Path, since_unix: u64) -> Vec<HistoryPoint> {
         crate::monitor::load_history(workspace, since_unix)

@@ -1,4 +1,6 @@
 {
+  "This record does not authenticate this PC or the storage server. Compare the pool, archive and snapshot with an independent copy.": "이 기록은 현재 PC나 저장소 서버의 신원을 증명하지 않아요. 따로 보관한 자료와 풀·아카이브·스냅샷을 대조하세요.",
+  "I independently checked this computer, the destination and the selected server trust settings for this recovery.": "이번 복구에 사용할 PC, 대상 경로와 서버 신뢰 설정을 별도로 확인했어요.",
   "At the time of the check: {required} required, {available} available. Short by {missing} bytes.": "확인 당시 필요 공간은 {required}, 여유 공간은 {available}였어요. {missing}바이트가 더 필요해요.",
   "List restic snapshots": "restic 스냅샷 목록",
   "Check restic repository": "restic 저장소 검사",

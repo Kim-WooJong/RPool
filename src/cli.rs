@@ -228,8 +228,11 @@ pub(crate) enum Commands {
     /// Back up a local PC folder to a pool and restore older snapshots.
     Backup(crate::backup::BackupArgs),
 
-    /// Plan a one-time classification or explicitly apply reviewed file numbers.
+    /// Review label and duplicate hints, plan a classification or approve selected rows.
     Organize(crate::collections::organize::Options),
+
+    /// Exchange signed folder observations between independently identified peers.
+    Peer(crate::peer::Options),
 
     /// Plan, prepare or open an exact offline drive snapshot.
     Offline(crate::mount::offline::Args),

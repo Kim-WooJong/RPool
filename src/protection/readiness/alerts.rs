@@ -21,12 +21,25 @@ pub(crate) enum AlertKind {
     Due,
     /// Claimed pre-dispatch work is not a failed backup.
     Preparing,
+    /// A scoped job's byte cap stopped it for human review. Not a failed
+    /// backup and not proof that nothing was saved: a reconciled save may
+    /// have been recorded in the same commit.
+    ScopeHeld,
+    /// A scoped grant has expired; no further save is ever started under it.
+    Expired,
+    /// A scoped job is outside its daily UTC window. Not a failure; nothing
+    /// is due in this observation.
+    OutsideWindow,
     /// No alert in this observation. Not evidence of a working restore.
     Clear,
 }
 
 impl ScheduleReport {
     /// A possible write always takes precedence over clock or cadence issues.
+    /// Recorded holds (including a scope hold) come before the current clock;
+    /// an untrusted clock comes before any scoped window or expiry reading,
+    /// which are only ever taken from a trusted sample. Expiry outranks the
+    /// cumulative missed counters, which never clear; a closed window does not.
     pub(crate) fn alert(&self) -> AlertKind {
         match self.phase {
             Phase::Intent | Phase::Uncertain => AlertKind::Unconfirmed,
@@ -35,11 +48,14 @@ impl ScheduleReport {
             Phase::ClockBackwards | Phase::ClockUnavailable | Phase::BootChanged => {
                 AlertKind::Clock
             }
-            _ if self.clock != Clock::Current => AlertKind::Clock,
+            Phase::ScopeHeld => AlertKind::ScopeHeld,
+            _ if !self.clock.trusted() => AlertKind::Clock,
             Phase::Preparing => AlertKind::Preparing,
+            Phase::Ready if self.clock == Clock::Expired => AlertKind::Expired,
             Phase::Ready if self.missed_slots != 0 || self.unrecorded_missed_slots != 0 => {
                 AlertKind::Missed
             }
+            Phase::Ready if self.clock == Clock::OutsideWindow => AlertKind::OutsideWindow,
             Phase::Ready if self.due => AlertKind::Due,
             Phase::Ready => AlertKind::Clear,
         }
@@ -57,6 +73,9 @@ impl ScheduleReport {
             AlertKind::Missed => ("warning", "review_missed_slots"),
             AlertKind::Due => ("info", "check_schedule_owner"),
             AlertKind::Preparing => ("info", "observe_current_owner"),
+            AlertKind::ScopeHeld => ("attention", "review_scope_hold_without_retry"),
+            AlertKind::Expired => ("warning", "review_expired_grant"),
+            AlertKind::OutsideWindow => ("info", "none_until_window"),
             AlertKind::Clear => ("none", "none"),
         };
         json!({"schema":"rpool.schedule.alerts.v1", "kind":kind, "severity":severity,

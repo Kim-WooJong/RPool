@@ -9,9 +9,8 @@ The goal is an encrypted, recoverable drive across accounts, clouds, NAS and dis
 
 - **2.29.0 — shipped:** shared labels and external restic inspection.
 - **2.30.0 — shipped:** structured assistant CLI with previews, operation status and scoped confirmation. The Windows fixed SFTP writer and explicit resume remain opt-in source features pending Windows and destination qualification.
-- **2.31.0:** macOS and Linux [scoped local jobs](docs/RESTIC_SCOPED.md), [recovery rehearsals](docs/RESTIC_ASSURANCE.md) and [retention previews](docs/RESTIC_RETENTION.md). Windows keeps local restic inspection. Large local moves use one final projection and bounded folder publication. Remote restic delivery, recovery and coordinated cross-PC moves are separate qualification tracks.
-- **2.32.0:** advanced local document and project classification, duplicate review, guarded batch changes and undo.
-- **2.33.0:** multi-PC reconciliation, offline conflicts, streaming, small-file throughput, caching and rebalancing.
+- **2.31.0 — shipped:** macOS and Linux [scoped local jobs](docs/RESTIC_SCOPED.md), [recovery rehearsals](docs/RESTIC_ASSURANCE.md) and [retention previews](docs/RESTIC_RETENTION.md). Windows keeps local restic inspection. Large local moves use one final projection and bounded folder publication. Remote restic delivery, recovery and coordinated cross-PC moves are separate qualification tracks.
+- **2.32.0 — integrated release:** [shared links with logical file identity](docs/FILE_LINKS.md), [organization review and selected undo](docs/ON_DEMAND_ORGANIZE.md), [signed per-device folder observations](docs/PEER_RECEIPTS.md), [reconnect and conflict review](docs/CONFLICT_REVIEW.md), single-pass small-file pack gathering, adaptive read-ahead, indexed cache eviction and [physical peak rebalance planning](docs/REBALANCE_SAFETY.md). Keep mixed-client compatibility and real-device qualification separate.
 - **3.0.0 candidate:** integrate scoped assistant tools, natural-language management, health reporting and anomaly response into the personal data platform.
 
 These are recommended milestones, not a calendar or automatic release commitment. Adjust version numbers for compatibility and demonstrated readiness. A safety fix need not wait for its feature milestone.
@@ -21,7 +20,7 @@ These are recommended milestones, not a calendar or automatic release commitment
 - **R1–R4:** external restic inspection; local save, verification and restore on macOS and Linux. Fixed-route encrypted repository delivery is development-only.
 - **R5–R6:** local foreground scheduling, alerts and frozen copies. The authenticated remote recovery workflow still needs independent hardware and provider qualification.
 - **R7–R9:** distinguish evidence from current availability, protect rehearsed points in retention previews and limit automatic local saves by target, time and size. No automatic remote upload, cleanup or unconfirmed retry.
-- **Next:** scoped readiness views, device identity and a mixed-version rollout for coordinated moves. Do not enable the [receipt experiment](docs/MOVE_BUNDLE_LAB.md) in a production pool.
+- **Stabilization in development:** scoped status and interruption guidance, paired recovery inputs and one-request target review. Actual device authentication, approved route qualification and a mixed-version rollout for coordinated moves remain open. Do not enable the [receipt experiment](docs/MOVE_BUNDLE_LAB.md) in a production pool.
 
 ## Development principles
 

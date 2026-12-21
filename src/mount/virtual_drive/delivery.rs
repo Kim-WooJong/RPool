@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// The five copy-on-write collections and device are the complete inputs to
+/// The copy-on-write collections and device are the complete inputs to
 /// the count. Weak keys invalidate on mutation without keeping old maps alive
 /// or forcing a deep copy on the next write. Queue-only changes need no scan.
 struct ReceiptKey {
@@ -22,6 +22,7 @@ struct ReceiptKey {
     published: Weak<BTreeSet<String>>,
     folders: Weak<folders::Records>,
     folders_published: Weak<BTreeSet<String>>,
+    moves: Weak<BTreeMap<String, crate::mount::file_moves::Batch>>,
 }
 
 impl ReceiptKey {
@@ -33,6 +34,7 @@ impl ReceiptKey {
             published: s.published.downgrade(),
             folders: s.folder_records.downgrade(),
             folders_published: s.folders_published.downgrade(),
+            moves: s.move_outbox.downgrade(),
         }
     }
 
@@ -43,6 +45,7 @@ impl ReceiptKey {
             && s.published.is(&self.published)
             && s.folder_records.is(&self.folders)
             && s.folders_published.is(&self.folders_published)
+            && s.move_outbox.is(&self.moves)
     }
 }
 
@@ -83,6 +86,7 @@ fn read(
     let published = state.published.clone();
     let folders = state.folder_records.clone();
     let folders_published = state.folders_published.clone();
+    let moves = state.move_outbox.clone();
     drop(state);
 
     // A direct import has no intent. Conversely a commit receipt can outlive
@@ -100,8 +104,12 @@ fn read(
         .iter()
         .filter(|(id, folder)| folder.device == key.device && !folders_published.contains(*id))
         .count();
+    // Count an arrival only once even when both its event and its witness
+    // still need publication. No acknowledgement from another PC is implied.
+    let witnesses = moves.values().flat_map(|batch| batch.edges.iter())
+        .filter(|edge| published.contains(&edge.arrival)).count();
     let backlog = Backlog {
-        file_changes: files.len() as u64,
+        file_changes: (files.len() as u64).saturating_add(witnesses as u64),
         folder_changes: folder_changes as u64,
     };
     *cached = Some((key, backlog));

@@ -49,6 +49,17 @@ fn project(relative: &str) -> Option<String> {
     Some(format!("프로젝트 {name}"))
 }
 
+/// Path relative to the selected folder, never to any of its ancestors.
+fn relative<'a>(folder: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(folder)?.strip_prefix('/')
+}
+
+/// Display-only project and year evidence under the same scoped rules as labels.
+/// Independent of the selected strategy and of any custom label.
+pub(super) fn evidence(folder: &str, path: &str) -> (Option<String>, Option<String>) {
+    relative(folder, path).map_or((None, None), |r| (project(r), year(r)))
+}
+
 /// Evidence is relative to the selected folder, never to any of its ancestors.
 pub(super) fn label(q: &Query, path: &str, subject: Option<&str>) -> Option<String> {
     match q.by {
@@ -58,7 +69,7 @@ pub(super) fn label(q: &Query, path: &str, subject: Option<&str>) -> Option<Stri
             .or_else(|| rules::automatic(path.rsplit('/').next()?).map(str::to_owned)),
         By::Content => subject.map(str::to_owned),
         By::Year | By::Project => {
-            let relative = path.strip_prefix(q.folder.as_str())?.strip_prefix('/')?;
+            let relative = relative(&q.folder, path)?;
             if q.by == By::Year {
                 year(relative)
             } else {

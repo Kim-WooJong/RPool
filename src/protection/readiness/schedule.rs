@@ -6,6 +6,11 @@
 //! never opens the executable, password file, source tree or repository
 //! contents. A ready slot only says a backup is due or not; it is never a claim
 //! that anything is protected.
+//!
+//! A scoped (R9, policy format 2) job is read with a mirror of the writer's
+//! immutable scope. Its trusted clock is reported as a window or expiry
+//! observation and a slot is due only inside the window before expiry. The
+//! scope's bounds themselves never leave this module.
 use super::{Clock, Phase, ScheduleReport};
 use crate::drive_history::export_local::{identity, LocalRoot};
 use crate::mount::offline::inspection as safe;
@@ -30,13 +35,19 @@ const PENDING: &str = "pending";
 const LIMIT: usize = 64 * 1024;
 /// Seconds between slots accepted by the scheduler.
 const INTERVALS: std::ops::RangeInclusive<u64> = 60..=31_536_000;
+/// Seconds per UTC day; Unix time counts no leap seconds.
+const DAY: u64 = 86_400;
+/// Window bounds are minutes after UTC midnight.
+const MINUTES: u16 = 1_440;
+/// Longest lifetime the writer accepts between enrolment and expiry.
+const MAX_LIFETIME: u64 = 366 * DAY;
 
 /// Device and file number from an opened local handle.
 type Id = (u64, u64);
 
 /// Approved invocation and cadence. Only parsed here, never opened.
 #[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
     executable: PathBuf,
@@ -49,7 +60,7 @@ struct Inputs {
 /// Physical identities recorded at enrolment. Only the profile is compared;
 /// re-measuring the rest would require reading protected inputs.
 #[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pins {
     profile: Id,
@@ -61,8 +72,68 @@ struct Pins {
     password_file: Id,
 }
 
+/// R9 bounds, field for field as the writer persists them. Read only to
+/// classify the current sample; never printed, compared to a size or used
+/// to authorize anything.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    /// Daily window start, minutes after UTC midnight (inclusive).
+    window_start: u16,
+    /// Daily window end (exclusive); before the start wraps midnight.
+    window_end: u16,
+    /// No save starts at or after this Unix second.
+    expires_at: u64,
+    /// Only shape-checked here.
+    max_source_bytes: u64,
+    /// Only shape-checked here; the writer always persists it, possibly null.
+    max_growth_bytes: Option<u64>,
+}
+
+impl Scope {
+    /// The writer's shape rules.
+    fn valid(&self) -> bool {
+        self.window_start < MINUTES
+            && self.window_end < MINUTES
+            && self.window_start != self.window_end
+            && self.expires_at > 0
+            && self.max_source_bytes > 0
+            && self.max_growth_bytes != Some(0)
+    }
+
+    /// The writer's enrolment bounds, checked at the same `now` it stored as
+    /// `enrolled_at`: expiry after the first slot and within 366 days.
+    fn enrolled(&self, enrolled_at: u64, interval: u64) -> bool {
+        self.valid()
+            && enrolled_at
+                .checked_add(interval)
+                .is_some_and(|first| self.expires_at > first)
+            && enrolled_at
+                .checked_add(MAX_LIFETIME)
+                .is_some_and(|last| self.expires_at <= last)
+    }
+
+    /// Half-open daily window `[start, end)`; wraps midnight when end < start.
+    fn open(&self, now: u64) -> bool {
+        let minute = (now % DAY / 60) as u16;
+        if self.window_start < self.window_end {
+            (self.window_start..self.window_end).contains(&minute)
+        } else {
+            minute >= self.window_start || minute < self.window_end
+        }
+    }
+}
+
+/// An explicit `null` is not the writer's spelling of "unscoped": it omits
+/// the field. Only an absent field defaults to no scope.
+fn present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Scope>, D::Error> {
+    Scope::deserialize(d).map(Some)
+}
+
 /// Immutable grant, exactly as persisted by the scheduler.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
     format: u8,
@@ -70,6 +141,13 @@ struct Policy {
     inputs: Inputs,
     boot: String,
     pins: Pins,
+    /// Present only with format 2; absent keeps the exact v1 bytes.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    scope: Option<Scope>,
 }
 
 /// Progress and durable alerts. Field order, defaults and omissions must match
@@ -116,8 +194,12 @@ fn hex64(text: &str) -> bool {
 impl Policy {
     /// Persisted selections must be the exact ones the caller named.
     fn validate(&self, selected: &Path) -> Result<()> {
+        let shape = match &self.scope {
+            None => self.format == 1,
+            Some(scope) => self.format == 2 && scope.valid(),
+        };
         ensure!(
-            self.format == 1
+            shape
                 && self.repo.as_os_str() == selected.as_os_str()
                 && INTERVALS.contains(&self.inputs.interval_seconds)
                 && hex64(&self.inputs.sha256)
@@ -176,6 +258,26 @@ impl Timeline {
         );
         Ok(())
     }
+}
+
+/// Cross-checks between the grant and the checkpoint that the writer's
+/// transitions guarantee. Anything else is an impossible or foreign state.
+fn admit(time: &Timeline, interval: u64, scope: Option<&Scope>) -> Result<()> {
+    match scope {
+        // Only a scoped job can ever be held for scope review.
+        None => ensure!(time.phase != Phase::ScopeHeld, "unscoped scope hold"),
+        Some(scope) => ensure!(
+            scope.enrolled(time.enrolled_at, interval)
+                // A slot is claimed only from a trusted sample before expiry.
+                && time
+                    .last_attempt_slot
+                    .is_none_or(|slot| slot < scope.expires_at)
+                // A hold follows a claim (before intent) or a reconciled save.
+                && (time.phase != Phase::ScopeHeld || time.last_attempt_slot.is_some()),
+            "scope and checkpoint disagree"
+        ),
+    }
+    Ok(())
 }
 
 /// Bind the local configuration by physical identity, without creating it.
@@ -276,6 +378,12 @@ impl Job {
         let key = binding(&dir, &lock, &bytes)?;
         let policy: Policy = serde_json::from_slice(&bytes)?;
         policy.validate(repo)?;
+        // A scoped grant must be exactly the writer's own encoding, so a
+        // dropped, null, duplicated or reordered bound is never reinterpreted.
+        ensure!(
+            policy.scope.is_none() || serde_json::to_vec(&policy)? == bytes,
+            "non-canonical scoped policy"
+        );
         let (_, state) = read(&dir, STATE)?;
         let checkpoint: Checkpoint = serde_json::from_slice(&state)?;
         ensure!(
@@ -287,6 +395,11 @@ impl Job {
         checkpoint
             .timeline
             .validate(policy.inputs.interval_seconds)?;
+        admit(
+            &checkpoint.timeline,
+            policy.inputs.interval_seconds,
+            policy.scope.as_ref(),
+        )?;
         let job = Self {
             policy,
             time: checkpoint.timeline,
@@ -311,6 +424,24 @@ impl Job {
         ensure!(read(&self.dir, STATE)?.1 == self.state, "changed state");
         Ok(())
     }
+
+    /// The single checked projection for normal readiness and incident
+    /// evidence: one boot probe, one clock sample, then the report invariants.
+    fn project(&self) -> Result<ScheduleReport> {
+        let same_boot = boot().ok().map(|current| {
+            current == self.time.renewed_boot.as_deref().unwrap_or(&self.policy.boot)
+        });
+        let now = crate::utils::now_unix();
+        let report = project(
+            &self.time,
+            self.policy.inputs.interval_seconds,
+            self.policy.scope.as_ref(),
+            now,
+            same_boot,
+        )?;
+        ensure!(report.valid(), "inconsistent schedule projection");
+        Ok(report)
+    }
 }
 
 /// Clock validity relative to the durable high-water mark and boot session.
@@ -324,13 +455,45 @@ fn clock(observed_at: u64, now: u64, same_boot: Option<bool>) -> Clock {
     }
 }
 
-/// Pure projection. The stored phase is reported unchanged so an active
-/// owner's pre-save intent is never mistaken for an abandoned dispatch. Slots
-/// beyond the first due one are reported separately as unrecorded, and only
-/// when the clock is trusted and the checkpoint is ready.
+/// Unscoped (format 1) projection, unchanged from v1.
 fn report(time: &Timeline, interval: u64, now: u64, same_boot: Option<bool>) -> ScheduleReport {
-    let clock = clock(time.observed_at, now, same_boot);
-    let due = matches!(clock, Clock::Current) && time.phase == Phase::Ready && now >= time.next_due;
+    slots(time, interval, clock(time.observed_at, now, same_boot), now)
+}
+
+/// Pure projection for either policy format. Contradictory inputs (a scope
+/// hold without a scope, a scope the writer could not have enrolled, a claim
+/// at or after expiry, a timeline that fails its own rules) are refused, not
+/// projected. A scoped job's trusted sample becomes `expired`, `window-open`
+/// or `outside-window`, in the writer's order; any other clock problem and the
+/// recorded phase are kept unchanged.
+fn project(
+    time: &Timeline,
+    interval: u64,
+    scope: Option<&Scope>,
+    now: u64,
+    same_boot: Option<bool>,
+) -> Result<ScheduleReport> {
+    time.validate(interval)?;
+    admit(time, interval, scope)?;
+    let Some(scope) = scope else {
+        return Ok(report(time, interval, now, same_boot));
+    };
+    let observed = match clock(time.observed_at, now, same_boot) {
+        Clock::Current if now >= scope.expires_at => Clock::Expired,
+        Clock::Current if scope.open(now) => Clock::WindowOpen,
+        Clock::Current => Clock::OutsideWindow,
+        other => other,
+    };
+    Ok(slots(time, interval, observed, now))
+}
+
+/// The stored phase is reported unchanged so an active owner's pre-save
+/// intent is never mistaken for an abandoned dispatch. Slots beyond the first
+/// due one are reported separately as unrecorded, and only when the clock
+/// admits a due slot (trusted, and for a scoped job inside its window before
+/// expiry) and the checkpoint is ready.
+fn slots(time: &Timeline, interval: u64, clock: Clock, now: u64) -> ScheduleReport {
+    let due = clock.admits_due() && time.phase == Phase::Ready && now >= time.next_due;
     ScheduleReport {
         phase: time.phase,
         clock,
@@ -358,18 +521,10 @@ pub(super) fn inspect(repo: &std::path::Path) -> anyhow::Result<super::ScheduleR
 fn load(repo: &Path) -> Result<ScheduleReport> {
     let job = Job::open(repo)?;
     ensure!(job.policy.pins.profile == profile()?, "different profile");
-    let same_boot = boot()
-        .ok()
-        .map(|current| current == job.time.renewed_boot.as_deref().unwrap_or(&job.policy.boot));
-    let now = crate::utils::now_unix();
+    let report = job.project()?;
     // Reject a checkpoint that changed while it was being interpreted.
     job.verify()?;
-    Ok(report(
-        &job.time,
-        job.policy.inputs.interval_seconds,
-        now,
-        same_boot,
-    ))
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -474,3 +629,6 @@ mod tests {
         assert!(!hex64(&"g".repeat(64)) && !hex64("abc"));
     }
 }
+
+#[cfg(test)]
+mod qualification;

@@ -7,7 +7,7 @@ RPool combines cloud accounts, NAS storage and local disks into one encrypted dr
 ## Get started
 
 1. Install [rclone](https://rclone.org/downloads/). Download the archive for your system, verify it against `SHA256SUMS.txt` and extract both executables.
-2. Open `rpool-gui`, connect your storage using rclone `crypt` remotes and create a pool. Try a few sample files in **File Explorer** without mounting a drive.
+2. Open `rpool-gui`, connect your storage using rclone `crypt` remotes and create a pool. In **File Explorer**, browse without mounting a drive or [link one file from multiple folders](docs/FILE_LINKS.md).
 3. Use `rpool --help` for commands or `rpool assistant capabilities` for machine-readable output. No AI service is required.
 
 Optional parity cannot replace a backup. Keep independent copies of your files, settings and keys. On macOS and Linux, you can [schedule local backups and rehearse a restore](docs/RESTIC_ASSURANCE.md) with a separately installed restic executable.

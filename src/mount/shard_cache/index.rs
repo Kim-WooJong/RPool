@@ -4,7 +4,8 @@
 //! files (dirty data, foreign files) are never counted or removed.
 use super::policy::Protection;
 use crate::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Who asks for space. Demand may evict unpinned non-keep entries; readahead
@@ -21,8 +22,13 @@ pub(super) enum Admission {
 /// Recently accessed entries readahead must not evict.
 pub(super) const PREFETCH_PROTECT: Duration = Duration::from_secs(30);
 
+/// Eviction order within one class: oldest access first, then name.
+type Order = BTreeSet<(SystemTime, Arc<str>)>;
+
 /// One published clean cache entry.
 struct Entry {
+    /// Shared with the map key and the eviction order (one allocation).
+    name: Arc<str>,
     /// Resolved at scan/publication time, independent of temporary read pins.
     protection: Option<Protection>,
     /// File size in bytes.
@@ -33,6 +39,36 @@ struct Entry {
     pins: u32,
 }
 
+impl Entry {
+    /// Index into [`Index::order`] while this entry may be evicted: 0 ordinary,
+    /// 1 working. Pinned and keep entries are in no class.
+    fn class(&self) -> Option<usize> {
+        if self.pins > 0 {
+            return None;
+        }
+        match self.protection {
+            None => Some(0),
+            Some(Protection::Working) => Some(1),
+            Some(Protection::Keep) => None,
+        }
+    }
+}
+
+/// Adds an entry to its eviction class, if it has one.
+fn link(order: &mut [Order; 2], entry: &Entry) {
+    if let Some(class) = entry.class() {
+        order[class].insert((entry.accessed, Arc::clone(&entry.name)));
+    }
+}
+
+/// Removes an entry from its eviction class, if it is in one. Must be called
+/// before any change of `pins` or `accessed` and followed by [`link`].
+fn unlink(order: &mut [Order; 2], entry: &Entry) {
+    if let Some(class) = entry.class() {
+        order[class].remove(&(entry.accessed, Arc::clone(&entry.name)));
+    }
+}
+
 /// Accounting of the clean cache, kept under the cache state mutex.
 #[derive(Default)]
 pub(super) struct Index {
@@ -41,7 +77,12 @@ pub(super) struct Index {
     /// Published non-evictable bytes, counted once per physical entry.
     kept: u64,
     /// Entries by file name (`<blake3>-<size>`).
-    entries: HashMap<String, Entry>,
+    entries: HashMap<Arc<str>, Entry>,
+    /// Exactly the unpinned, non-keep entries, per class (ordinary, working),
+    /// sorted by (access time, name). The first element of a class is its
+    /// victim, so selection is O(log n) and nothing here can be stale: every
+    /// pin, unpin, access update, replacement and removal re-links the entry.
+    order: [Order; 2],
     /// Sum of published entry sizes.
     total: u64,
     /// Bytes promised to in-flight downloads and restores.
@@ -94,21 +135,24 @@ impl Index {
     }
     /// Publish or replace an entry (an atomic rename over the same name).
     pub(super) fn insert(&mut self, name: String, size: u64, accessed: SystemTime) {
-        let pins = self.remove(&name).map_or(0, |old| old.pins);
-        let protection = self.protection.get(&name).copied();
+        let (name, pins) = match self.remove(&name) {
+            Some(old) => (old.name, old.pins),
+            None => (Arc::from(name), 0),
+        };
+        let protection = self.protection.get(&*name).copied();
         if protection == Some(Protection::Keep) {
             self.kept += size;
         }
         self.total += size;
-        self.entries.insert(
-            name,
-            Entry {
-                protection,
-                size,
-                accessed,
-                pins,
-            },
-        );
+        let entry = Entry {
+            name: Arc::clone(&name),
+            protection,
+            size,
+            accessed,
+            pins,
+        };
+        link(&mut self.order, &entry);
+        self.entries.insert(name, entry);
     }
     /// Forget an entry whose file is gone or invalid. Returns its size.
     pub(super) fn forget(&mut self, name: &str) -> Option<u64> {
@@ -117,6 +161,7 @@ impl Index {
     /// Forget both accounting charges on invalidation, replacement or eviction.
     fn remove(&mut self, name: &str) -> Option<Entry> {
         let entry = self.entries.remove(name)?;
+        unlink(&mut self.order, &entry);
         self.total -= entry.size;
         if entry.protection == Some(Protection::Keep) {
             self.kept -= entry.size;
@@ -127,6 +172,7 @@ impl Index {
     pub(super) fn pin(&mut self, name: &str) -> bool {
         match self.entries.get_mut(name) {
             Some(entry) => {
+                unlink(&mut self.order, entry);
                 entry.pins += 1;
                 true
             }
@@ -136,10 +182,12 @@ impl Index {
     /// Releases one pin and advances the access time to `accessed`, if given.
     pub(super) fn unpin(&mut self, name: &str, accessed: Option<SystemTime>) {
         if let Some(entry) = self.entries.get_mut(name) {
+            unlink(&mut self.order, entry);
             entry.pins = entry.pins.saturating_sub(1);
             if let Some(time) = accessed {
                 entry.accessed = entry.accessed.max(time);
             }
+            link(&mut self.order, entry);
         }
     }
     /// Adds bytes promised to a download or restore.
@@ -151,23 +199,19 @@ impl Index {
         self.reserved = self.reserved.saturating_sub(bytes);
     }
     /// Ordinary first, working last, LRU within each class; never keep.
-    fn victim(&self, mode: Admission, now: SystemTime) -> Option<String> {
-        self.entries
-            .iter()
-            .filter(|(_, e)| e.pins == 0 && e.protection != Some(Protection::Keep))
-            .filter(|(_, e)| {
-                mode == Admission::Demand
-                    || now
-                        .duration_since(e.accessed)
-                        .is_ok_and(|idle| idle >= PREFETCH_PROTECT)
-            })
-            .min_by(|a, b| {
-                a.1.protection
-                    .cmp(&b.1.protection)
-                    .then_with(|| a.1.accessed.cmp(&b.1.accessed))
-                    .then_with(|| a.0.cmp(b.0))
-            })
-            .map(|(name, _)| name.clone())
+    ///
+    /// Idleness is monotone in the access time, so if the oldest entry of a
+    /// class is too recent for readahead, every entry of that class is; the
+    /// search then moves on to the next class, as the full scan did.
+    fn victim(&self, mode: Admission, now: SystemTime) -> Option<Arc<str>> {
+        self.order.iter().find_map(|class| {
+            let (accessed, name) = class.first()?;
+            let allowed = mode == Admission::Demand
+                || now
+                    .duration_since(*accessed)
+                    .is_ok_and(|idle| idle >= PREFETCH_PROTECT);
+            allowed.then(|| Arc::clone(name))
+        })
     }
     /// Delete one evictable entry. Returns the bytes freed, or `None` when no
     /// entry may be evicted.
@@ -180,7 +224,7 @@ impl Index {
         let Some(name) = self.victim(mode, now) else {
             return Ok(None);
         };
-        let path = root.join(&name);
+        let path = root.join(&*name);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
@@ -256,3 +300,6 @@ mod tests {
         assert!(temp.path().join("a").exists());
     }
 }
+
+#[cfg(test)]
+mod qualification;

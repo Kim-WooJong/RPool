@@ -4,7 +4,11 @@ use super::{hex, local, selected, Entry, Part, Snapshot};
 use crate::drive_history::export_local::LocalRoot;
 use crate::models::{PoolDefinition, Shard};
 use crate::mount::{
-    cache_recovery, folders, namespace::Namespace, pool_sync, shared_model::Content, spool,
+    cache_recovery, folders,
+    namespace::{FullProjection, Namespace},
+    pool_sync,
+    shared_model::Content,
+    spool,
 };
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -12,6 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+
+/// Read-only peer receipt evidence over the same stopped-workspace gate.
+#[path = "receipt.rs"]
+pub(crate) mod receipt;
 
 /// Fields used from the existing workspace's virtual.json.
 #[derive(Deserialize)]
@@ -222,31 +231,27 @@ fn check_tree(dir: &LocalRoot, depth: usize) -> Result<()> {
     Ok(())
 }
 
-impl Source {
-    /// Only an explicitly network-enabled operation with missing bytes may
-    /// acquire the machine location fence or consult live account settings.
-    pub fn network_lease(&self) -> Result<File> {
-        let lease = crate::config_sync::location_use::acquire(false)?;
-        let pools = crate::pool::load_pool_store()?;
-        let policy = pools
-            .pools
-            .get(&self.binding.pool)
-            .context("pool is not configured here")?;
-        crate::pool::validate_pool(policy)?;
-        let roots = crate::mount::virtual_drive::drive_metadata_roots(
-            &self.binding.pool,
-            &policy.remotes,
-            self.binding.epoch.as_deref(),
-        )?;
-        ensure!(
-            roots == self.binding.metadata_roots,
-            "pool locations changed; check the original workspace first"
-        );
-        Ok(lease)
-    }
+/// Locked, fully published and conflict-free workspace state. Shared by
+/// offline pinning and peer receipt evidence; plans no payload.
+struct Stopped {
+    /// Canonical pinned workspace.
+    root: LocalRoot,
+    /// Saved v6 binding, validated against its own expanded roots.
+    binding: Binding,
+    /// Exact expanded pool roots of the binding.
+    roots: BTreeSet<String>,
+    /// Strictly journaled, fully published namespace.
+    state: Namespace,
+    /// Conflict-free projection of `state`.
+    view: Arc<FullProjection>,
+    /// Shared transition and mount locks; held for the caller's lifetime.
+    locks: Vec<File>,
+}
 
-    /// Acquire both existing workspace locks without creating a missing file.
-    pub fn load(path: &Path, selection: &str) -> Result<Self> {
+impl Stopped {
+    /// Acquire both existing workspace locks without creating a missing file,
+    /// then require a quiescent, fully published and conflict-free state.
+    fn open(path: &Path) -> Result<Self> {
         let root = local::workspace(path)?;
         let parent = LocalRoot::open(root.path().parent().context("invalid workspace")?)?;
         let name = root
@@ -282,6 +287,7 @@ impl Source {
             state.version == 6
                 && state.folders_version == 1
                 && state.pending.is_empty()
+                && state.move_outbox.is_empty()
                 && state.published.len() == state.events.len()
                 && state.folders_published.len() == state.folder_records.len(),
             "pending or unconfirmed changes; finish synchronization first"
@@ -297,6 +303,50 @@ impl Source {
             check_tree(&local::child(&root, "vfs-cache")?, 0)?;
             cache_recovery::ensure_vfs_cache_clean(&root.path().join("vfs-cache"))?;
         }
+        Ok(Self {
+            root,
+            binding,
+            roots,
+            state,
+            view,
+            locks,
+        })
+    }
+}
+
+impl Source {
+    /// Only an explicitly network-enabled operation with missing bytes may
+    /// acquire the machine location fence or consult live account settings.
+    pub fn network_lease(&self) -> Result<File> {
+        let lease = crate::config_sync::location_use::acquire(false)?;
+        let pools = crate::pool::load_pool_store()?;
+        let policy = pools
+            .pools
+            .get(&self.binding.pool)
+            .context("pool is not configured here")?;
+        crate::pool::validate_pool(policy)?;
+        let roots = crate::mount::virtual_drive::drive_metadata_roots(
+            &self.binding.pool,
+            &policy.remotes,
+            self.binding.epoch.as_deref(),
+        )?;
+        ensure!(
+            roots == self.binding.metadata_roots,
+            "pool locations changed; check the original workspace first"
+        );
+        Ok(lease)
+    }
+
+    /// Acquire both existing workspace locks without creating a missing file.
+    pub fn load(path: &Path, selection: &str) -> Result<Self> {
+        let Stopped {
+            root,
+            binding,
+            roots,
+            state,
+            view,
+            locks,
+        } = Stopped::open(path)?;
         let cache = local::child(&root, "clean-cache")?;
         let scope = blake3::hash(&serde_json::to_vec(&(
             &binding.pool,

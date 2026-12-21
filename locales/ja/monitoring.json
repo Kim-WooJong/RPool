@@ -1,4 +1,8 @@
 {
+  "Publication is unknown. Do not infer delivery from the transfer queue.": "公開状態は不明です。転送キューだけで受信を判断しないでください。",
+  "Path changes are still being published. Other PCs may show both locations. Do not repeat the move.": "パスの変更を公開中です。他の PC に両方の場所が表示されることがあります。移動を繰り返さないでください。",
+  "Receipt on other PCs is unknown. Check the destination and refresh status on the receiving PC.": "他の PC での受信は不明です。受信側で移動先と一覧の更新状態を確認してください。",
+  "Workspace busy for {time}. Current counts are unknown. Wait for a new sample before retrying or disconnecting.": "ワークスペースの処理中（{time} 経過）。現在の件数は不明です。再試行や切断の前に新しい観測を待ってください。",
   "Read performance is not supported by this mount.": "このマウントは読み取り性能の計測に対応していません。",
   "Network transfers": "ネットワーク転送",
   "1 s average": "1 秒平均",

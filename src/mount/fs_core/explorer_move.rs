@@ -181,6 +181,11 @@ impl MovePlan {
         } else {
             None
         };
+        // An untagged v6 move is recorded as ordinary move edges: each source
+        // was checked above as an exact, published, displayed revision moving
+        // to a tombstone-only destination. Never with a v4 tag or in v3.
+        let plain = operation.is_none() && state.version == 6;
+        let mut edges = Vec::new();
         // Read ancestry only from the pre-move state. Never project an
         // incomplete group just to prepare the next destination.
         let prior = state.clone();
@@ -201,6 +206,7 @@ impl MovePlan {
                 expected_files.remove(&path).as_deref() == Some(source.as_str()),
                 "the source no longer projects to its exact path"
             );
+            let exact = plain.then(|| source.clone());
             let tag = operation.as_ref().map(|op| MoveTag {
                 operation: op.clone(),
                 members,
@@ -209,8 +215,15 @@ impl MovePlan {
                 to: target.clone(),
             });
             // Departures first also permit a case-only rename in legacy local namespaces.
-            state.stage_move_event(&departure, None, tag.clone())?;
+            let departed = state.stage_move_event(&departure, None, tag.clone())?;
             let id = state.stage_move_event(&destination, Some(content), tag)?;
+            if let Some(source) = exact {
+                edges.push(crate::mount::file_moves::Edge {
+                    source,
+                    departure: departed,
+                    arrival: id.clone(),
+                });
+            }
             anyhow::ensure!(
                 expected_files.insert(target, id).is_none(),
                 "a destination entry already exists"
@@ -234,6 +247,10 @@ impl MovePlan {
             actual_files == expected_files && visible_dirs(state, &actual_files) == expected_dirs,
             "the move would change another entry's displayed path; nothing changed"
         );
+        // One record per operation, in the same private candidate as the move.
+        if !edges.is_empty() {
+            crate::mount::file_moves::record(state, edges)?;
+        }
         Ok(self.directory)
     }
 }

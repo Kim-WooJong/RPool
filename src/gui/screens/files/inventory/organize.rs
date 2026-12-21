@@ -1,11 +1,18 @@
 //! A short-lived, exclusive Explorer view. No rule storage, watcher or implicit plan.
+/// Opt-in, one-request local text inspection. Suggestions only, no writes.
+mod inspect;
 mod job;
+/// Exact removal of labels added by one confirmed batch.
+mod revert;
+/// Nonblocking worker for inspection and undo, same rules as `job`.
+mod side;
 mod view;
 
 use super::drive_state::{DriveForm, DriveLoad};
-use crate::collections::organize::{By, Plan, Problem, Query, LAB};
+use crate::collections::organize::{By, Insights, Plan, Problem, Query, LAB};
 use crate::drive_history::app_session;
 use crate::gui::i18n::tr;
+use crate::gui::theme;
 use crate::gui::screens::storage::mount::{MountForm, MountedSession};
 use crate::pool::browse_local::MountedStamp;
 use eframe::egui;
@@ -143,6 +150,8 @@ impl Rules {
 struct Review {
     query: Query,
     plan: Plan,
+    // Name-derived hints for exactly this plan; dropped with it, never persisted.
+    insights: Insights,
     requested: Instant,
     selected: BTreeSet<usize>,
     armed: bool,
@@ -154,6 +163,28 @@ impl Review {
     }
 }
 
+/// One task per open panel. Switching revokes the other tabs' transient state.
+#[derive(Default, PartialEq, Eq, Copy, Clone)]
+enum Tab {
+    #[default]
+    Labels,
+    Inspect,
+    Undo,
+}
+
+/// A user request that must pass the same fresh scope check before it runs.
+enum Action {
+    None,
+    Close,
+    Plan,
+    Apply,
+    Inspect,
+    Preview,
+    Revert,
+    /// Open the undo tab for the confirmed batch receipt in this folder.
+    Batch,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     scope: Option<Scope>,
@@ -163,6 +194,12 @@ pub(crate) struct Panel {
     problem: Option<Problem>,
     notice: Option<Problem>,
     receipts: std::collections::BTreeMap<String, job::Receipt>,
+    tab: Tab,
+    inspect: inspect::State,
+    revert: revert::State,
+    side: Option<side::Task>,
+    // Per-pool removal results; like `receipts`, they survive `leave`.
+    undone: std::collections::BTreeMap<String, revert::Receipt>,
 }
 
 impl std::fmt::Debug for Panel {
@@ -175,7 +212,7 @@ impl std::fmt::Debug for Panel {
 
 impl Panel {
     pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.side.is_some()
     }
     pub(super) fn active(&self) -> bool {
         self.scope.is_some() || self.busy()
@@ -184,11 +221,36 @@ impl Panel {
         if let Some(job) = &self.job {
             job.cancel();
         }
+        if let Some(task) = &self.side {
+            task.cancel();
+        }
         self.scope = None;
         self.notice = None;
         self.rules = Rules::default();
         self.review = None;
         self.problem = None;
+        // Revoke text findings, pasted references and undo previews, too.
+        self.tab = Tab::default();
+        self.inspect = Default::default();
+        self.revert = Default::default();
+    }
+
+    /// Nothing reviewed in one tab carries over to another.
+    fn switch(&mut self, tab: Tab) {
+        if tab == self.tab {
+            return;
+        }
+        self.review = None;
+        self.problem = None;
+        self.rules.content_consent = false;
+        self.inspect = Default::default();
+        self.revert = Default::default();
+        self.tab = tab;
+    }
+
+    /// A result of this pool must be acknowledged before any new request.
+    fn pending(&self, pool: &str) -> bool {
+        self.receipts.contains_key(pool) || self.undone.contains_key(pool)
     }
 }
 
@@ -200,8 +262,17 @@ pub(super) fn button(
     pools: &[String],
     blocked: bool,
 ) -> bool {
-    form.organize
-        .report(ui, &form.pool, form.explorer.nav.current());
+    let folder = form.explorer.nav.current().to_owned();
+    form.organize.report(ui, &form.pool, &folder);
+    form.organize.report_undo(ui, &form.pool, &folder);
+    let ready = !blocked && !form.organize.busy() && eligible(form, pools);
+    if form.organize.offer(ui, &form.pool, &folder, ready) {
+        form.organize.scope = Scope::capture(form, mount, rclone);
+        form.organize.notice = form.organize.scope.is_none().then_some(Problem::Workspace);
+        form.organize.open_batch();
+        ui.ctx().request_repaint();
+        return form.organize.active();
+    }
     if let Some(e) = form.organize.notice {
         ui.horizontal_wrapped(|ui| {
             ui.label(view::message(e));
@@ -214,7 +285,7 @@ pub(super) fn button(
         .add_enabled(
             !blocked
                 && !form.organize.busy()
-                && !form.organize.receipts.contains_key(&form.pool)
+                && !form.organize.pending(&form.pool)
                 && eligible(form, pools),
             egui::Button::new(tr("Organize this folder…")),
         )
@@ -252,13 +323,51 @@ pub(super) fn show(
         ui.label(tr("Processing the requested operation…"));
         return;
     }
-    if form.organize.scope.is_none() {
+    let Some((pool, folder)) = form
+        .organize
+        .scope
+        .as_ref()
+        .map(|s| (s.pool.clone(), s.folder.clone()))
+    else {
         return;
-    }
-    let intent = form.organize.draw(ui);
-    match intent {
-        view::Intent::Close => form.organize.leave(),
-        view::Intent::Plan | view::Intent::Apply => {
+    };
+    let mut tab = form.organize.tab;
+    theme::tabs(
+        ui,
+        &mut tab,
+        &[
+            (Tab::Labels, tr("Shared labels")),
+            (Tab::Inspect, tr("Inspect text")),
+            (Tab::Undo, tr("Undo labels")),
+        ],
+    );
+    form.organize.switch(tab);
+    let action = if form.organize.report_undo(ui, &pool, &folder) {
+        // Inspect the removal result first; never a blind second attempt.
+        if ui.button(tr("Close")).clicked() {
+            Action::Close
+        } else {
+            Action::None
+        }
+    } else {
+        match form.organize.tab {
+            Tab::Labels => match form.organize.draw(ui) {
+                view::Intent::Close => Action::Close,
+                view::Intent::Plan => Action::Plan,
+                view::Intent::Apply => Action::Apply,
+                view::Intent::None if form.organize.offer(ui, &pool, &folder, true) => {
+                    Action::Batch
+                }
+                view::Intent::None => Action::None,
+            },
+            Tab::Inspect => form.organize.draw_inspect(ui),
+            Tab::Undo => form.organize.draw_undo(ui),
+        }
+    };
+    match action {
+        Action::None => (),
+        Action::Close => form.organize.leave(),
+        action => {
             // Re-read after the last widget. Never queue an approval behind another job.
             if !eligible(form, pools) || Scope::capture(form, mount, rclone) != form.organize.scope
             {
@@ -267,10 +376,18 @@ pub(super) fn show(
                 ui.ctx().request_repaint();
                 return;
             }
-            form.organize
-                .submit(ui.ctx(), matches!(intent, view::Intent::Apply));
+            let ctx = ui.ctx();
+            match action {
+                Action::Plan => form.organize.submit(ctx, false),
+                Action::Apply => form.organize.submit(ctx, true),
+                Action::Inspect => form.organize.submit_inspect(ctx),
+                Action::Preview => form.organize.submit_preview(ctx),
+                Action::Revert => form.organize.submit_revert(ctx),
+                Action::Batch => form.organize.open_batch(),
+                Action::None | Action::Close => (),
+            }
+            ui.ctx().request_repaint();
         }
-        view::Intent::None => (),
     }
 }
 

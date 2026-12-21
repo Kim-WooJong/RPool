@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.32.0 — 2026-12-21
+
+- **One file, many locations.** Create [shared file links](https://github.com/Kim-WooJong/RPool/blob/v2.32.0/docs/FILE_LINKS.md) in Explorer. Follow a file across ordinary published edits and supported file or folder moves, or keep a link fixed to one revision. Moving or removing a link changes only metadata, not the original. An uncertain history, conflicting heads or deletion followed by re-creation never authorizes guessing by name or hash. Links are not backups or OS shortcuts.
+- **Organize with control.** Compare likely versions and exact duplicate groups, review file type, project and year, optionally inspect selected text locally, and undo eligible labels from a reviewed batch. No automatic deletion or merging. [Guide](https://github.com/Kim-WooJong/RPool/blob/v2.32.0/docs/ON_DEMAND_ORGANIZE.md).
+- **Reconcile across devices.** Review [signed metadata observations](https://github.com/Kim-WooJong/RPool/blob/v2.32.0/docs/PEER_RECEIPTS.md), distinguish publication from receipt, and preserve competing edits when resolving conflicts. Neither an empty queue nor a folder receipt verifies file bodies on another computer.
+- **Everyday reliability.** Reduce repeated small-file queue scans, bound stream read-ahead, index cache eviction candidates and reserve space for required disk moves before optional balancing. Improve schedule diagnostics, protection against stale conflict approvals and checks before orphan recovery.
+- **Upgrade together.** Let all changes finish publishing, close workspaces and unmount before replacing the programs. Use this release on each PC that moves files for following links. Older and unproven moves cannot be reconstructed automatically. No conversion of existing file events, automatic updater or new AI service. Windows restic inspection remains read-only; fixed remote backup transport remains a separate development feature.
+
 ## 2.31.0 — 2026-12-21
 
 - **Move large folders with less waiting.** Prepare local changes as a batch, detect concurrent changes before saving and group folder publication receipts. [Mount monitoring](https://github.com/Kim-WooJong/RPool/blob/v2.31.0/docs/MOUNT.md#reading-the-status-before-unmounting) distinguishes a busy workspace, pending transfers and unpublished metadata. Synchronization is still eventual: a second PC can show partial results. Coordinated tree delivery and device receipts are lab-only.

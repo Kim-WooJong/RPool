@@ -4,6 +4,7 @@
 //! seeded through the ordinary drive upload (put_sealed_with_storage) and its
 //! v6 event (SharedTransport); classifications then reference that original.
 //! Run alone: cargo test --bin rpool collections::tests -- --ignored --test-threads=1
+mod file_links;
 use super::{load, Member, Preview, View};
 
 fn add(rclone: &str, pool: &str, label: &str, path: &str, revision: &str) -> anyhow::Result<View> {

@@ -669,3 +669,6 @@ mod tests {
         assert!(cache.read_shared(&reader, &f.manifest, 4, 1, 2, 1).is_err());
     }
 }
+
+#[cfg(test)]
+mod qualification_stream;

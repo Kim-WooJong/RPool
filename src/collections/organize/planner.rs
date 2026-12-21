@@ -8,6 +8,19 @@ use crate::pool::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Display-only notes derived from the same bounded page. Never bound into consent.
+mod notes;
+
+/// Bounded per displayed row metadata, kept only for preview notes.
+struct Seen {
+    /// Distinct current memberships of exactly this revision, never their names.
+    labels: usize,
+    /// Stored, validated digest only when another safe candidate shares size and digest.
+    hash: Option<String>,
+    /// Safe in-scope candidates with this size and digest, including this row.
+    total: usize,
+}
+
 /// Complete current authorization context. All fields remain in memory.
 pub(super) struct Review {
     /// Scope of the pool, generation and exact mapped replica roots.
@@ -28,6 +41,10 @@ pub(super) struct Review {
     records: usize,
     /// Encoded bytes already in use by this generation.
     bytes: u64,
+    /// Checked selected folder, for scoped display evidence only.
+    folder: String,
+    /// Parallel to `rows`; not part of the approval binding.
+    seen: Vec<Seen>,
 }
 
 impl Review {
@@ -65,10 +82,15 @@ impl Review {
             more: self.more,
         })
     }
+
+    /// Metadata-only notes for exactly the displayed rows. No additional read.
+    pub(super) fn into_insights(self) -> super::insights::Insights {
+        notes::build(&self.folder, &self.rows, &self.seen)
+    }
 }
 
 /// Do not fall back to cloud-only on a registered but unreadable workspace.
-fn local(pool: &str) -> Result<Option<(PoolBrowse, MountedStamp)>, Problem> {
+pub(in crate::collections) fn local(pool: &str) -> Result<Option<(PoolBrowse, MountedStamp)>, Problem> {
     match browse_local::refresh_mounted(pool, None).map_err(|_| Problem::Workspace)? {
         MountedRead::Changed(browse, stamp) => Ok(Some((browse, stamp))),
         MountedRead::Absent
@@ -84,7 +106,7 @@ fn local(pool: &str) -> Result<Option<(PoolBrowse, MountedStamp)>, Problem> {
 }
 
 /// A stale local revision cannot authorize a label on a different published file.
-fn matches_local(browse: &PoolBrowse, path: &str, id: &str, hash: &str, size: u64) -> bool {
+pub(in crate::collections) fn matches_local(browse: &PoolBrowse, path: &str, id: &str, hash: &str, size: u64) -> bool {
     browse.versions.get(path).is_some_and(|v| {
         v.visible.as_ref().is_some_and(|v| v.id == id)
             && v.published_content(size)
@@ -120,15 +142,28 @@ struct Candidate {
     subject: Option<&'static str>,
 }
 
+/// Review rows only, as consumed by the unit tests.
+#[cfg(test)]
+fn proposals(
+    q: &Query,
+    candidates: Vec<Candidate>,
+    members: &BTreeSet<Member>,
+    occupied: &BTreeSet<String>,
+    held: usize,
+) -> (Vec<Row>, usize, usize, usize) {
+    let (rows, _, held, already, more) = page(q, candidates, members, occupied, held);
+    (rows, held, already, more)
+}
+
 /// Generate a bounded, deterministic review. Duplicate indications are hints,
 /// not permission to replace, delete, merge or retarget a file.
-fn proposals(
+fn page(
     q: &Query,
     mut candidates: Vec<Candidate>,
     members: &BTreeSet<Member>,
     occupied: &BTreeSet<String>,
     mut held: usize,
-) -> (Vec<Row>, usize, usize, usize) {
+) -> (Vec<Row>, Vec<Seen>, usize, usize, usize) {
     candidates.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
@@ -139,14 +174,19 @@ fn proposals(
         *counts.entry((c.size, c.hash.as_str())).or_insert(0usize) += 1;
     }
     let mut rows = Vec::new();
+    let mut seen = Vec::new();
     let (mut already, mut more) = (0, 0);
-    let registered: BTreeSet<_> = members.iter().map(|m| m.revision.as_str()).collect();
+    // One pass as before; the set of revisions now also carries its membership count.
+    let mut registered = BTreeMap::new();
+    for m in members {
+        *registered.entry(m.revision.as_str()).or_insert(0usize) += 1;
+    }
     for c in &candidates {
         let leaf = c.path.rsplit('/').next().unwrap_or_default();
         let (label, destination) = if let Some(dir) = &q.move_to {
             let to = format!("{dir}/{leaf}");
             // A move creates a new revision; refuse to orphan known shared registrations.
-            if registered.contains(c.revision.as_str())
+            if registered.contains_key(c.revision.as_str())
                 || !rules::safe_path(&to)
                 || occupied.contains(&to.to_lowercase())
                 || (q.contains.is_none()
@@ -180,6 +220,12 @@ fn proposals(
             more += 1;
             continue;
         }
+        let total = counts[&(c.size, c.hash.as_str())];
+        seen.push(Seen {
+            labels: registered.get(c.revision.as_str()).copied().unwrap_or(0),
+            hash: (total > 1).then(|| c.hash.clone()),
+            total,
+        });
         rows.push(Row {
             number: rows.len() + 1,
             path: c.path.clone(),
@@ -187,10 +233,10 @@ fn proposals(
             size: c.size,
             label,
             destination,
-            duplicate: counts[&(c.size, c.hash.as_str())] > 1,
+            duplicate: total > 1,
         });
     }
-    (rows, held, already, more)
+    (rows, seen, held, already, more)
 }
 
 /// A user-scoped listing can require pool-wide metadata reads. Only eligible
@@ -256,7 +302,7 @@ pub(super) fn observe(rclone: &str, q: &Query) -> Result<Review, Problem> {
             subject: None,
         });
     }
-    let (rows, held, already, more) = proposals(q, candidates, &members, &occupied, held);
+    let (rows, seen, held, already, more) = page(q, candidates, &members, &occupied, held);
     let mut h = blake3::Hasher::new_derive_key("RPool shared membership set v1");
     for id in snapshot.records.keys() {
         h.update(id.as_bytes());
@@ -272,6 +318,8 @@ pub(super) fn observe(rclone: &str, q: &Query) -> Result<Review, Problem> {
         record_state: h.finalize().to_hex().to_string(),
         records: snapshot.records.len(),
         bytes: snapshot.total,
+        folder: q.folder.clone(),
+        seen,
     })
 }
 

@@ -383,6 +383,21 @@ valid figures and an optional `namespace_busy` note for the same mount run.
 Old samples still expire after 10 seconds. A temporarily busy writer does
 not stop the sampler or turn unavailable figures into zeros.
 
+The desktop reads this notice on the monitoring worker, not the UI thread.
+While the same run is busy, Monitoring and the dashboard show elapsed time;
+the previous counts do not contribute to live totals or to the Drive card.
+Wait for a new sample, not a second move. A local zero does not acknowledge
+delivery. Check the destination and the last successful list refresh on the
+receiving computer independently.
+
+For a mounted workspace the sender now takes its outgoing file and local
+folder scope together. A second move made during a long publication pass
+cannot publish its folder changes in that pass ahead of its own files. The
+receiving sync lists folders before file events to reduce the opposite race.
+This is ordering, not an atomic tree protocol: old clients, partial reads,
+delayed listings and untagged moves can still show both locations. It does
+not enable experimental device receipts or change existing storage formats.
+
 #### A list that might be out of date
 
 An incomplete pull warns immediately. A missing complete pull, a clock that

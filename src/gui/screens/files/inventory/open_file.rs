@@ -165,6 +165,18 @@ impl Panel {
     }
 }
 
+/// Pin a link to the selected published revision right now, before the next
+/// frame. The regular review keeps rechecking the target through handoff.
+pub(super) fn review_link(form: &mut DriveForm, path: &str, revision: &str, rclone: &str) {
+    if form.opening.busy() { return; }
+    form.explorer.open_request = None;
+    form.opening.message = None;
+    match Target::selected(form, path, rclone).filter(|target| target.revision == revision) {
+        Some(target) => form.opening.review = Some(Review { target, preparing: None, ready: None }),
+        None => form.opening.message = Some(tr("Select a current published file in a supported format. For other files, use Versions or Save local copy.").into()),
+    }
+}
+
 enum Choice {
     Wait,
     Prepare,

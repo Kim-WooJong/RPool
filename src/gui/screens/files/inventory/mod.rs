@@ -17,6 +17,10 @@ mod explorer_move;
 mod filters;
 mod folder_checkpoints;
 pub(crate) mod history;
+/// Named, shared references outside the original drive namespace.
+mod links;
+/// One-use metadata comparison; never a source for normal Explorer actions.
+mod matched;
 /// Exact-version, local-first pinning for one selected Explorer item.
 mod offline;
 mod open_file;
@@ -47,11 +51,29 @@ use eframe::egui;
 /// Top-level Explorer, sharing the existing navigation and history state.
 pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut TaskRunner) {
     state.inventory.drive.sync_pools(&state.pool_names);
+    // Before the normal toolbar: it can start a listing, even without a click.
+    if matched::show(ui, state, task.is_running()) {
+        return;
+    }
     let form = &mut state.inventory.drive;
     if form.explorer_delete.running() {
         // No other Explorer commands or workspace close while the confirmed
         // transaction is in flight. The app still owns page navigation.
         form.explorer_delete.show_status(ui, &form.pool);
+        return;
+    }
+    if form.links.active() {
+        if state.mount.has_multiple_workspaces(&form.pool) {
+            form.suspend_ambiguous_mount_view();
+            return;
+        }
+        let blocked = deletion_blocked(form, task.is_running() || state.protection.busy());
+        show_links(ui, form, &state.settings.rclone, blocked);
+        return;
+    }
+    if form.links.busy() {
+        ui.spinner();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         return;
     }
     if form.organize.active() {
@@ -62,9 +84,16 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     let mut open_drive = false;
     let mut open_checkpoints = false;
     let mut open_collections = false;
+    let mut open_links = false;
     let mut ambiguous = false;
+    let mut matching = false;
     toolbar(ui, |ui| {
-        pool_picker(ui, &state.pool_names, form);
+        pool_picker(ui, &state.pool_names, &mut state.inventory.drive);
+        matching = matched::button(ui, state, task.is_running());
+        if matching {
+            return;
+        }
+        let form = &mut state.inventory.drive;
         ambiguous = state.mount.has_multiple_workspaces(&form.pool);
         if ambiguous {
             return;
@@ -92,10 +121,19 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
                 egui::Button::new(tr("Shared collections…")),
             )
             .clicked();
+        let links_allowed = !form.pool.is_empty() && !form.is_loading()
+            && !form.explorer_delete_probe_pending() && !form.organize.busy()
+            && form.explorer.open_request.is_none()
+            && !deletion_blocked(form, task.is_running() || state.protection.busy());
+        open_links = ui.add_enabled(links_allowed, egui::Button::new(tr("File links…"))).clicked();
         open_drive = ui
             .add_enabled(!form.pool.is_empty(), egui::Button::new(tr("Open Drive")))
             .clicked();
     });
+    if matching {
+        return;
+    }
+    let form = &mut state.inventory.drive;
     let mounted = state.mount.mounted_sessions().iter().any(|s| s.pool == form.pool)
         || form.current().is_some_and(|v| matches!(v, drive_state::DriveLoad::Ready(t) if t.mode == "v6-mounted"));
     let busy = task.is_running() || form.offline.busy() || form.folder_checkpoints.busy()
@@ -108,6 +146,13 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
     if ambiguous {
         form.suspend_ambiguous_mount_view();
         theme::hint(ui, tr("Multiple workspaces for this pool are mounted; unmount the others before browsing this view"));
+        return;
+    }
+    if open_links {
+        form.explorer_delete.cancel();
+        form.workspace.cancel_review();
+        form.offline.leave();
+        form.links.open(ui.ctx(), &form.pool, &state.settings.rclone);
         return;
     }
     if open_drive {
@@ -224,6 +269,27 @@ pub(crate) fn show_explorer(ui: &mut egui::Ui, state: &mut GuiState, task: &mut 
             form.explorer_delete.cancel();
         }
     }
+}
+
+/// Only a fresh backend resolution plus this PC's exact published selection
+/// may reach the ordinary open review. Neither navigation nor a response
+/// dispatches an OS viewer or opens a path supplied by link metadata.
+fn show_links(ui: &mut egui::Ui, form: &mut drive_state::DriveForm, rclone: &str, blocked: bool) {
+    let selection = form.explorer.single_selection().and_then(|path| {
+        form.published_revision(path).map(|revision| (path.to_owned(), revision))
+    });
+    let Some(intent) = form.links.show(ui, &form.pool, rclone, selection, blocked) else { return };
+    if blocked || form.published_revision(&intent.original).as_deref() != Some(&intent.revision)
+        || !form.reveal_file(&intent.original)
+    {
+        form.links.report(tr("The file changed or its listing is not current; it was not revealed."));
+        return;
+    }
+    form.links.leave();
+    if intent.open {
+        open_file::review_link(form, &intent.original, &intent.revision, rclone);
+    }
+    ui.ctx().request_repaint();
 }
 
 fn deletion_blocked(form: &mut drive_state::DriveForm, busy: bool) -> bool {

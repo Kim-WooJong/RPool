@@ -30,7 +30,13 @@ fn status(job: &Journal) -> Result<()> {
     // Status never changes a checkpoint or mistakes an active owner's intent
     // for an abandoned dispatch. Report unrecorded gaps separately.
     let clock_ok = view.observe(now_unix(), same_boot(job));
-    let due = clock_ok && job.time.phase == Phase::Ready && view.observed_at >= view.next_due;
+    // A closed or expired grant does not claim a slot. Use the same final
+    // admission for due and the projected gap, never the durable miss count.
+    let now = clock_ok.then_some(view.observed_at);
+    let admitted = job.policy.scope.as_ref().is_none_or(|scope| {
+        now.is_some_and(|n| scope.check(n, None).is_ok())
+    });
+    let due = clock_ok && admitted && job.time.phase == Phase::Ready && view.observed_at >= view.next_due;
     let overdue = if due {
         (view.observed_at - view.next_due) / interval
     } else {
@@ -48,10 +54,7 @@ fn status(job: &Journal) -> Result<()> {
     });
     // A distinct schema, so a v1 consumer never reads a scoped job as unbounded.
     if let Some(scope) = &job.policy.scope {
-        let now = clock_ok.then_some(view.observed_at);
-        let open = now.is_some_and(|n| scope.check(n, None).is_ok());
         report["schema"] = json!("rpool.restic.schedule.scoped.v1");
-        report["due"] = json!(due && open);
         report["scope"] = scope.public(now, job.time.phase == Phase::ScopeHeld);
     }
     writeln!(io::stdout().lock(), "{report}")?;

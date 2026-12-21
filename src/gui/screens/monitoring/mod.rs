@@ -8,6 +8,7 @@ mod format;
 mod history;
 mod history_view;
 mod live_view;
+mod peer;
 mod performance;
 mod phase_view;
 mod routes;
@@ -66,6 +67,13 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut GuiState, task: &TaskRunner) {
                 "Check pending changes, phase timings, and account traffic for mounted pools.",
             )),
         );
+        // Optional and collapsed; usable also when nothing is mounted.
+        let workspaces: Vec<&str> = monitoring
+            .mounts
+            .iter()
+            .map(|mount| mount.entry.workspace.as_str())
+            .collect();
+        peer::show(ui, &mut monitoring.peer, &workspaces);
         if monitoring.mounts.is_empty() {
             let has_task_traffic = task_traffic(ui, task);
             if has_task_traffic {
@@ -252,6 +260,9 @@ fn mount_card(
                 if live_view::overview(ui, live, status, now_unix) {
                     tab = CardTab::Queue;
                 }
+            } else if let Some(seconds) = mount.busy_seconds(now_unix) {
+                let color = theme::warning_colors(ui.visuals().dark_mode).1;
+                wrapped(ui, egui::RichText::new(delivery::busy_message(seconds)).color(color));
             } else {
                 wrapped(ui, tr("Waiting for live status from the mount…"));
                 caption(ui, tr("Transfer and publication status unavailable"));

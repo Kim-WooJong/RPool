@@ -1,4 +1,5 @@
-//! App-only collection memberships; never a file namespace or retention root.
+//! App-only collection memberships and file links; neither is a retention root.
+pub(crate) mod links;
 mod model;
 /// One-shot, revision-bound organization of published drive files.
 pub(crate) mod organize;
@@ -54,8 +55,20 @@ struct Target {
     stores: Vec<SharedTransport>,
 }
 
+/// Keep link events unreadable to legacy label readers by using a sibling
+/// namespace, not a new kind of label or a subdirectory of a legacy epoch.
+#[derive(Clone, Copy)]
+enum Family {
+    Collections,
+    FileLinks,
+}
+
 impl Target {
     fn open(rclone: &str, pool: &str) -> Result<Self> {
+        Self::open_family(rclone, pool, Family::Collections)
+    }
+
+    fn open_family(rclone: &str, pool: &str, family: Family) -> Result<Self> {
         let policy = crate::pool::load_pool_store()?
             .pools
             .get(pool)
@@ -108,8 +121,18 @@ impl Target {
         let stores = data_roots
             .iter()
             .map(|root| {
-                check_collection_binding(rclone, root, &scope)?;
-                let path = collection_root(root, &scope);
+                let path = match family {
+                    Family::Collections => {
+                        check_collection_binding(rclone, root, &scope)?;
+                        collection_root(root, &scope)
+                    }
+                    Family::FileLinks => {
+                        let epoch = scope.epoch.as_deref().unwrap_or("original");
+                        let base = remote_join(root, &format!(".rpool-sync/links-v1/{}/{epoch}", scope.pool));
+                        check_layout(rclone, root, &scope, &base)?;
+                        remote_join(&base, &scope.binding)
+                    }
+                };
                 SharedTransport::new(rclone, &path).map(|transport| {
                     transport.with_native_crypt(policy.native_crypt).in_dir("records")
                 })
@@ -210,15 +233,28 @@ impl Target {
 
     /// Let a scoped planner count ineligible paths without revealing them or
     /// inventing a second eligibility policy. No file contents are downloaded.
-    fn sources_observed(&self, rclone: &str, mut held: impl FnMut(&str)) -> Result<BTreeMap<String, (String, Content)>> {
+    fn sources_observed(&self, rclone: &str, held: impl FnMut(&str)) -> Result<BTreeMap<String, (String, Content)>> {
+        self.source_projection(&self.source_events(rclone)?, held)
+    }
+
+    /// The file identity graph and eligible heads must be derived from the
+    /// same complete event set, including metadata covered by checkpoints.
+    fn source_events(&self, rclone: &str) -> Result<BTreeMap<String, crate::mount::history_bridge::Event>> {
         let source =
             metadata_browse::Source::at(rclone, &self.drive_roots, self.policy.native_crypt)?;
         let listed = source.list()?;
-        let events = source
-            .refresh_strict(&listed, metadata_browse::Snapshot::default())?
+        Ok(source
+            .refresh_strict(listed, metadata_browse::Snapshot::default())?
             .snapshot
-            .events;
-        let projected = peer_projection::project(&events)?;
+            .events)
+    }
+
+    fn source_projection(
+        &self,
+        events: &BTreeMap<String, crate::mount::history_bridge::Event>,
+        mut held: impl FnMut(&str),
+    ) -> Result<BTreeMap<String, (String, Content)>> {
+        let projected = peer_projection::project(events)?;
         let versions = crate::pool::browse::file_versions(&projected.files, &projected.conflicts);
         Ok(projected
             .files
@@ -306,6 +342,10 @@ fn collection_root(root: &str, scope: &Scope) -> String {
 
 /// Never read another layout's records or treat it as an empty collection.
 fn check_collection_binding(rclone: &str, root: &str, scope: &Scope) -> Result<()> {
+    check_layout(rclone, root, scope, &collection_epoch(root, scope))
+}
+
+fn check_layout(rclone: &str, root: &str, scope: &Scope, base: &str) -> Result<()> {
     use crate::storage::{
         error::StorageErrorKind, rclone::RcloneContext, traits::OperationContext,
     };
@@ -314,8 +354,7 @@ fn check_collection_binding(rclone: &str, root: &str, scope: &Scope) -> Result<(
         std::time::Instant::now() + std::time::Duration::from_secs(30),
     );
     context.ensure_crypt(&deadline, root)?;
-    let base = collection_epoch(root, scope);
-    let bytes = match context.capture(&deadline, &["lsf", "--dirs-only", "--", &base]) {
+    let bytes = match context.capture(&deadline, &["lsf", "--dirs-only", "--", base]) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == StorageErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -497,3 +536,6 @@ pub(crate) fn preview(rclone: &str, pool: &str, scope: &str, member: Member) -> 
         size: content.size,
     })
 }
+
+#[cfg(test)]
+mod qualification;

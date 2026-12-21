@@ -17,6 +17,9 @@ pub(super) enum Outcome {
 struct Progress {
     partial: Option<Arc<File>>,
     written: u64,
+    /// Earliest prefix a sleeper needs. No per-reader queue: after a wake,
+    /// readers still waiting for a longer prefix arm the next threshold.
+    wake_at: Option<u64>,
     served: bool,
     closed: bool,
     outcome: Option<Outcome>,
@@ -26,6 +29,8 @@ pub(super) struct Flight {
     pub(super) mode: Admission,
     /// Count speculative bytes from registration, before disk reservation.
     pub(super) size: u64,
+    /// Only verified publication is shareable across sources and revisions.
+    pub(super) source: blake3::Hash,
     progress: Mutex<Progress>,
     changed: Condvar,
 }
@@ -36,9 +41,9 @@ pub(super) enum Ready {
 }
 
 impl Flight {
-    pub(super) fn new(mode: Admission, size: u64) -> Self {
+    pub(super) fn new(mode: Admission, size: u64, source: blake3::Hash) -> Self {
         Self {
-            mode, size,
+            mode, size, source,
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
         }
@@ -55,8 +60,13 @@ impl Flight {
     }
 
     pub(super) fn advance(&self, bytes: u64) {
-        self.progress().written += bytes;
-        self.changed.notify_all();
+        let mut p = self.progress();
+        p.written += bytes;
+        if p.wake_at.is_some_and(|end| p.written >= end) {
+            p.wake_at = None;
+            drop(p);
+            self.changed.notify_all();
+        }
     }
 
     /// Stop unverified serving even if group reconstruction is still running.
@@ -76,8 +86,13 @@ impl Flight {
         self.progress().written
     }
 
-    pub(super) fn mark_served(&self) {
-        self.progress().served = true;
+    pub(super) fn try_mark_served(&self) -> bool {
+        let mut p = self.progress();
+        if p.closed {
+            return false;
+        }
+        p.served = true;
+        true
     }
 
     pub(super) fn finish(&self, outcome: Outcome) {
@@ -101,6 +116,10 @@ impl Flight {
                     p.served = true;
                     return Ok(Ready::Prefix(file));
                 }
+            }
+            if early && !p.closed && p.written < end {
+                // A cancelled waiter may leave one harmless early wake.
+                p.wake_at = Some(p.wake_at.map_or(end, |old| old.min(end)));
             }
             p = self.changed.wait_timeout(p, Duration::from_millis(100))
                 .unwrap_or_else(|e| e.into_inner()).0;

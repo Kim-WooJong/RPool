@@ -22,6 +22,18 @@ pub(crate) struct Plan {
     pub(crate) candidates: Vec<Candidate>,
 }
 
+/// Mount-only evidence. Never send manifests or archive routes to the client.
+/// The public preview stays a Plan + token.
+#[derive(Serialize)]
+pub(crate) struct Evidence {
+    pub(crate) originals: BTreeMap<String, String>,
+    pub(crate) payloads: BTreeMap<String, super::graph::Payload>,
+    // Both record families are append-only during a mount. A read can save
+    // a new ancestry baseline without adding a revision; it isn't a new edit.
+    pub(crate) events: usize,
+    pub(crate) folders: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preview {
@@ -46,12 +58,12 @@ pub(crate) struct Request {
     pub(crate) confirm: Option<String>,
 }
 
-fn token(pool: &str, mount_id: &str, plan: &Plan) -> Result<String> {
+fn token(pool: &str, mount_id: &str, review: &impl Serialize) -> Result<String> {
     Ok(blake3::hash(&serde_json::to_vec(&(
-        "rpool-conflict-resolution-v1",
+        "rpool-conflict-resolution-v2",
         pool,
         mount_id,
-        plan,
+        review,
     ))?)
     .to_hex()
     .to_string())
@@ -126,36 +138,64 @@ pub(crate) fn receive(
     stopped: &AtomicBool,
 ) -> Result<Value> {
     validate(&req.path, &req.take, req.confirm.as_deref())?;
+    // Reject incomplete observations and stale approvals before remote work.
+    // Preview never pulls; only an explicit apply performs the two strict pulls.
     checkpoint::ensure_running(stopped)?;
-    // Preview the already observed namespace without ingesting new records.
-    // Applying starts with a strict refresh and rechecks the exact token.
-    if req.confirm.is_some() {
-        drive
-            .pull_for_conflict_resolution()
-            .context("could not refresh peer metadata; no resolution was saved")?;
-    }
-    let (plan, content) = core.conflict_plan(&req.path, &req.take)?;
-    let confirm = token(&drive.pool, &req.mount_id, &plan)?;
+    let observed = core.conflict_observation()?;
+    let (plan, evidence) = core.conflict_plan(&req.path, &req.take)?;
+    let fingerprint = |plan: &Plan, evidence: &Evidence| {
+        token(&drive.pool, &req.mount_id, &(plan, evidence))
+    };
+    let reviewed = fingerprint(&plan, &evidence)?;
+    let approval = |observation: u64| {
+        token(&drive.pool, &req.mount_id, &(&reviewed, observation))
+    };
+    let recheck = || -> Result<u64> {
+        checkpoint::ensure_running(stopped)?;
+        let (current, peers) = core.conflict_plan(&req.path, &req.take)?;
+        anyhow::ensure!(
+            fingerprint(&current, &peers)? == reviewed,
+            "peer revisions changed; preview again"
+        );
+        let current_epoch = core.conflict_observation()?;
+        anyhow::ensure!(current_epoch == observed, "metadata reception interrupted; preview again");
+        Ok(current_epoch)
+    };
     let Some(expected) = &req.confirm else {
-        checkpoint::remote_check(drive, &[(plan.selected.clone(), content)].into())?;
+        checkpoint::remote_check(drive, &evidence.payloads)?;
+        let confirm = approval(recheck()?)?;
         return Ok(serde_json::to_value(Preview { plan, confirm })?);
     };
+    // Bind to the uninterrupted observation epoch and exact immutable evidence.
+    // A successful pull which did not change either keeps the review usable.
     anyhow::ensure!(
-        *expected == confirm,
-        "the mount or conflict changed; preview again"
+        *expected == approval(observed)?,
+        "the mount, peer observation or conflict changed; preview again"
     );
-    let payloads = [(plan.selected.clone(), content.clone())].into();
-    checkpoint::remote_check(drive, &payloads)?;
-    super::export::checkpoint_payloads(&drive.rclone, &drive.policy, &payloads, |_, _, write| {
-        checkpoint::ensure_running(stopped)?;
-        write(&mut std::io::sink())
-    })
-    .context("the selected revision could not be verified; no resolution was saved")?;
+    drive
+        .pull_for_conflict_resolution()
+        .context("could not refresh peer metadata; no resolution was saved")?;
+    recheck()?;
+    checkpoint::remote_check(drive, &evidence.payloads)?;
+    // Every edit loses its conflict alias. Verify every exact payload before
+    // making any of them history-only. This does not extend retention.
+    super::export::checkpoint_payloads(
+        &drive.rclone,
+        &drive.policy,
+        &evidence.payloads,
+        |id, _, write| {
+            checkpoint::ensure_running(stopped)?;
+            write(&mut std::io::sink())
+                .with_context(|| format!("could not verify conflict revision {id}"))
+        },
+    )
+    .context("not all conflict copies could be verified; no resolution was saved")?;
+    checkpoint::ensure_running(stopped)?;
     drive
         .pull_for_conflict_resolution()
         .context("could not recheck peer metadata; no resolution was saved")?;
-    checkpoint::remote_check(drive, &payloads)?;
-    let receipt = core.conflict_commit(&plan, &content, stopped)?;
+    checkpoint::remote_check(drive, &evidence.payloads)?;
+    let receipt = core.conflict_commit_observed(&plan, &evidence, observed, stopped)?;
     Ok(serde_json::to_value(receipt)?)
 }
 

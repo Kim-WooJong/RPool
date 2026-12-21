@@ -516,8 +516,15 @@ impl super::virtual_drive::VirtualDrive {
                 state.folder_records.keys().cloned().collect(),
             )
         };
-        let unseen = list_unseen(&stores, &known)?;
+        // Folder records are listed BEFORE file events. A current sender
+        // publishes a folder record only after every file event committed with
+        // or before it was verified on every replica (see `publish_pool`), so a
+        // record listed here has those events in the later event listing: one
+        // intake never applies a move's folder relocation ahead of its files.
+        // Older senders and inconsistent remote listings give no such order;
+        // then this is only the previous best-effort behaviour.
         let unseen_folders = list_unseen(&folder_stores, &known_folders)?;
+        let unseen = list_unseen(&stores, &known)?;
         let incoming_folders = if strict_folders {
             read_folders(&folder_stores, &unseen_folders)?
         } else {
@@ -593,7 +600,27 @@ impl super::virtual_drive::VirtualDrive {
         if transports.is_empty() {
             bail!("invalid metadata publication");
         }
-        let pending = self.state.lock().unwrap().unpublished_ordered()?;
+        // One snapshot for both families: this pass publishes only those of
+        // this device's folder records that already existed with these events.
+        // A move/mkdir saved while the events below are still going out keeps
+        // its folder records for the next pass (a commit notifies the
+        // publisher; otherwise the regular interval) instead of exposing its
+        // folder relocation to peers before its own file events. Re-published
+        // peer records are not ordered by our events and stay eligible, so a
+        // late peer parent can never block its already known peer child.
+        let (pending, folder_scope, move_scope) = {
+            let state = self.state.lock().unwrap();
+            let scope: BTreeSet<String> = state
+                .folder_records
+                .iter()
+                .filter(|(id, record)| {
+                    record.device == state.device && !state.folders_published.contains(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let moves = state.move_outbox.keys().cloned().collect::<Vec<_>>();
+            (state.unpublished_ordered()?, scope, moves)
+        };
         let mut remaining: BTreeMap<String, Event> = pending.into_iter().collect();
         while !remaining.is_empty() {
             let published = self.state.lock().unwrap().published.clone();
@@ -658,7 +685,10 @@ impl super::virtual_drive::VirtualDrive {
             state
                 .folder_records
                 .iter()
-                .filter(|(id, _)| !state.folders_published.contains(*id))
+                .filter(|(id, record)| {
+                    !state.folders_published.contains(*id)
+                        && (record.device != state.device || folder_scope.contains(*id))
+                })
                 .map(|(id, record)| (id.clone(), record.clone()))
                 .collect()
         };
@@ -700,7 +730,9 @@ impl super::virtual_drive::VirtualDrive {
                 },
             )?;
         }
-        Ok(())
+        // A move witness only describes already acknowledged event IDs. Never
+        // publish a link target before the normal file and folder records.
+        super::file_moves::publish(self, &move_scope)
     }
 }
 

@@ -83,5 +83,20 @@
   "{n} new missed slot(s) since the previous check": "직전 확인 이후 건너뛴 슬롯 {n}개 추가",
   "Unreadable for {n} checks in a row": "연속 {n}회 확인에서 읽지 못함",
   "Mark as seen": "확인함으로 표시",
-  "Last check: {time}": "마지막 확인: {time}"
+  "Last check: {time}": "마지막 확인: {time}",
+  "Scope held for review": "범위 보류, 검토 필요",
+  "Inside the allowed UTC time window": "허용 UTC 시간대 안",
+  "Outside the allowed UTC time window": "허용 UTC 시간대 밖",
+  "Scope expired": "범위 만료됨",
+  "Outside allowed UTC window": "허용 UTC 시간대 밖",
+  "Next slot (not runnable now): {time}": "다음 슬롯(지금은 실행 불가): {time}",
+  "Scope and time-window information here is secondary. Settle the unconfirmed run first; do not retry because of it.": "여기의 범위·시간대 정보는 부차적이에요. 먼저 확인되지 않은 실행부터 정리하고, 이 정보를 이유로 재시도하지 마세요.",
+  "A scope limit was exceeded, so the schedule is held for human review. The hold can come before a run started or after a save was already recorded, so do not assume that nothing was saved, or that a save is complete or within limits. This view does not retry, resume or widen anything.": "범위 한도를 넘어서 예약이 사람의 검토를 위해 보류되었어요. 보류는 실행이 시작되기 전에도, 이미 저장이 기록된 뒤에도 생길 수 있어요. 그러니 아무것도 저장되지 않았다고, 또는 저장이 완전하거나 한도 안이라고 단정하지 마세요. 이 화면은 재시도, 재개, 범위 확대를 하지 않아요.",
+  "This schedule's scope has expired, so no new run will start. Expiry only limits new starts: a save begun earlier may still be running or unconfirmed. The schedule is not protecting new data now. Settle anything unconfirmed, held or missed first. A scope review or renew-after-boot cannot renew it, and the authorization is immutable. Nothing here renews or widens it.": "이 예약의 범위가 만료되어 새 실행은 시작되지 않아요. 만료는 새 시작만 막아요. 그 전에 시작된 저장은 아직 진행 중이거나 확인되지 않은 상태일 수 있어요. 지금은 새 데이터를 보호하지 않아요. 먼저 확인되지 않았거나 보류되었거나 건너뛴 항목부터 정리하세요. 범위 검토나 부팅 후 갱신으로는 만료를 갱신할 수 없고, 승인 내용은 바꿀 수 없어요. 여기서는 아무것도 갱신하거나 넓히지 않아요.",
+  "The time is outside the allowed UTC window of this schedule's scope, so no new run will start. The window only limits new starts: a save begun earlier may still be running or unconfirmed. This is expected, not a failure, but it is not an all-clear, and earlier records are not cleared.": "지금 시각은 이 예약 범위의 허용 UTC 시간대 밖이라서 새 실행은 시작되지 않아요. 시간대는 새 시작만 막아요. 그 전에 시작된 저장은 아직 진행 중이거나 확인되지 않은 상태일 수 있어요. 예상된 상태이고 실패는 아니지만 모든 것이 안전하다는 뜻은 아니며, 앞서 기록된 문제도 사라지지 않아요.",
+  "To assess a scope hold: do not start or retry a backup. Compare the last saved slot with what you expect and, if unsure, check the original output first. Then decide yourself why the limit was exceeded. A review never widens the scope and nothing resumes automatically. This panel cannot review, release or resume it.": "범위 보류를 평가하려면 백업을 시작하거나 재시도하지 마세요. 마지막 저장 슬롯을 기대한 내용과 비교하고, 확실하지 않으면 먼저 원래 출력을 확인하세요. 그런 다음 한도를 넘은 이유를 직접 판단하세요. 검토해도 범위는 넓어지지 않고 자동으로 재개되는 것도 없어요. 이 화면에서는 검토, 해제, 재개를 할 수 없어요.",
+  "Releasing a hold needs your own explicit assessment: compare the last saved slot and the repository with what you expect, and decide why the limit was exceeded and whether the scope should stay as it is. Do not raise a limit just to clear the hold. A review never widens the scope and nothing resumes automatically. This guide cannot review, release or resume it.": "보류를 해제하려면 직접 명시적으로 평가해야 해요. 마지막 저장 슬롯과 저장소를 기대한 내용과 비교하고, 한도를 넘은 이유와 범위를 그대로 둘지 판단하세요. 보류를 없애려고 한도를 올리지 마세요. 검토해도 범위는 넓어지지 않고 자동으로 재개되는 것도 없어요. 이 안내에서는 검토, 해제, 재개를 할 수 없어요.",
+  "I do not assume that nothing was saved: a save may already be recorded.": "아무것도 저장되지 않았다고 단정하지 않아요. 저장이 이미 기록되어 있을 수 있어요.",
+  "I will assess the scope hold myself and will not widen a limit just to clear it.": "범위 보류는 내가 직접 평가하고, 보류를 없애려고 한도를 넓히지 않아요.",
+  "I do not assume this schedule is protecting new data while its scope is expired.": "범위가 만료된 동안에는 이 예약이 새 데이터를 보호한다고 단정하지 않아요."
 }

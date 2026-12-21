@@ -542,6 +542,7 @@ fn phase_text(phase: Phase) -> &'static str {
         Phase::BootChanged => tr("Boot changed"),
         Phase::ClockUnavailable => tr("Clock unavailable"),
         Phase::Uncertain => tr("Uncertain"),
+        Phase::ScopeHeld => tr("Scope held for review"),
     }
 }
 
@@ -559,6 +560,32 @@ fn clock_text(clock: Clock) -> &'static str {
         Clock::Backwards => tr("Went backwards"),
         Clock::BootChanged => tr("Boot changed"),
         Clock::Unavailable => tr("Unavailable"),
+        Clock::WindowOpen => tr("Inside the allowed UTC time window"),
+        Clock::OutsideWindow => tr("Outside the allowed UTC time window"),
+        Clock::Expired => tr("Scope expired"),
+    }
+}
+
+/// Whether the time itself can be trusted. The scoped observations (window
+/// open, outside the window, expired) are trusted current times, not clock
+/// failures; only a step back, a changed boot or an unreadable clock are.
+fn clock_trusted(clock: Clock) -> bool {
+    match clock {
+        Clock::Current | Clock::WindowOpen | Clock::OutsideWindow | Clock::Expired => true,
+        Clock::Backwards | Clock::BootChanged | Clock::Unavailable => false,
+    }
+}
+
+/// Whether a run can be due under this clock. Never outside the window and
+/// never once the scope has expired.
+fn clock_allows_due(clock: Clock) -> bool {
+    match clock {
+        Clock::Current | Clock::WindowOpen => true,
+        Clock::OutsideWindow
+        | Clock::Expired
+        | Clock::Backwards
+        | Clock::BootChanged
+        | Clock::Unavailable => false,
     }
 }
 
@@ -591,6 +618,15 @@ fn utc(seconds: u64) -> String {
 /// Every field is shown, including zero counts; nothing is folded into one
 /// verdict, and a current clock is never read as healthy.
 fn show_schedule(ui: &mut egui::Ui, report: &ScheduleReport) {
+    let uncertain = matches!(report.phase, Phase::Intent | Phase::Uncertain);
+    // An unconfirmed run outranks every other message; a held scope is next.
+    // Neither one is ever read as a reason to retry.
+    if uncertain {
+        warn_text(ui, seen_message(Seen::Alert(AlertKind::Unconfirmed)));
+    } else if report.phase == Phase::ScopeHeld {
+        warn_text(ui, seen_message(Seen::Alert(AlertKind::ScopeHeld)));
+        ui.label(scope_review_note());
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Phase"));
         status_badge(ui, phase_text(report.phase), phase_tone(report.phase));
@@ -603,10 +639,19 @@ fn show_schedule(ui: &mut egui::Ui, report: &ScheduleReport) {
         "Interval: {value}",
         &[("value", &interval_text(report.interval_seconds))],
     ));
-    let clock_ok = report.clock == Clock::Current;
-    if clock_ok {
-        ui.label(trf("Next due: {time}", &[("time", &utc(report.next_due))]));
-        ui.label(if report.due {
+    let trusted = clock_trusted(report.clock);
+    let may_be_due = clock_allows_due(report.clock);
+    if trusted {
+        if may_be_due {
+            ui.label(trf("Next due: {time}", &[("time", &utc(report.next_due))]));
+        } else {
+            // Outside the window or expired: a slot time, but nothing can run.
+            ui.label(trf(
+                "Next slot (not runnable now): {time}",
+                &[("time", &utc(report.next_due))],
+            ));
+        }
+        ui.label(if report.due && may_be_due {
             tr("Due now: yes")
         } else {
             tr("Due now: no")
@@ -631,14 +676,32 @@ fn show_schedule(ui: &mut egui::Ui, report: &ScheduleReport) {
     ));
     ui.label(trf("Missed slots in total: {n}", &[("n", &skipped)]));
 
-    if report.phase != Phase::Ready {
+    let scoped = matches!(
+        report.clock,
+        Clock::WindowOpen | Clock::OutsideWindow | Clock::Expired
+    );
+    if uncertain && scoped {
+        ui.label(tr("Scope and time-window information here is secondary. Settle the unconfirmed run first; do not retry because of it."));
+    }
+    if report.phase != Phase::Ready && !uncertain && report.phase != Phase::ScopeHeld {
         warn_text(ui, tr("The schedule is not in the Ready phase. Treat it as needing attention and decide yourself."));
     }
-    if !clock_ok {
+    if !trusted {
         warn_text(
             ui,
             tr("The clock is not current, so timing in this status cannot be trusted."),
         );
+    }
+    match report.clock {
+        Clock::Expired => warn_text(ui, seen_message(Seen::Alert(AlertKind::Expired))),
+        Clock::OutsideWindow => {
+            ui.label(seen_message(Seen::Alert(AlertKind::OutsideWindow)));
+        }
+        Clock::Current
+        | Clock::WindowOpen
+        | Clock::Backwards
+        | Clock::BootChanged
+        | Clock::Unavailable => {}
     }
     if skipped > 0 {
         warn_text(
@@ -646,7 +709,7 @@ fn show_schedule(ui: &mut egui::Ui, report: &ScheduleReport) {
             tr("Slots were missed. A current clock does not make up for skipped slots."),
         );
     }
-    if clock_ok && report.due {
+    if may_be_due && report.due {
         warn_text(
             ui,
             tr("A run is due. This panel never starts it; decide and run it yourself."),
@@ -664,8 +727,9 @@ fn seen_tone(seen: Seen) -> StatusTone {
         Seen::Alert(kind) => match kind {
             AlertKind::PreviewFailed | AlertKind::Unconfirmed => StatusTone::Error,
             AlertKind::PolicyChanged | AlertKind::Clock | AlertKind::Missed => StatusTone::Warning,
+            AlertKind::ScopeHeld | AlertKind::Expired => StatusTone::Warning,
             AlertKind::Due | AlertKind::Clear => StatusTone::Info,
-            AlertKind::Preparing => StatusTone::Neutral,
+            AlertKind::Preparing | AlertKind::OutsideWindow => StatusTone::Neutral,
         },
     }
 }
@@ -681,6 +745,9 @@ fn seen_label(seen: Seen) -> &'static str {
             AlertKind::Missed => tr("Missed slots"),
             AlertKind::Due => tr("Run due"),
             AlertKind::Preparing => tr("Preparing"),
+            AlertKind::ScopeHeld => tr("Scope held for review"),
+            AlertKind::Expired => tr("Scope expired"),
+            AlertKind::OutsideWindow => tr("Outside allowed UTC window"),
             AlertKind::Clear => tr("No warning"),
         },
     }
@@ -699,9 +766,18 @@ fn seen_message(seen: Seen) -> &'static str {
             AlertKind::Missed => tr("Scheduled slots were missed. Look into why the backup did not run; this panel does not make them up."),
             AlertKind::Due => tr("A run is due. This is not a failure. This panel never starts it; decide and run it yourself."),
             AlertKind::Preparing => tr("A run is being prepared. This is normal activity, not a failure."),
+            AlertKind::ScopeHeld => tr("A scope limit was exceeded, so the schedule is held for human review. The hold can come before a run started or after a save was already recorded, so do not assume that nothing was saved, or that a save is complete or within limits. This view does not retry, resume or widen anything."),
+            AlertKind::Expired => tr("This schedule's scope has expired, so no new run will start. Expiry only limits new starts: a save begun earlier may still be running or unconfirmed. The schedule is not protecting new data now. Settle anything unconfirmed, held or missed first. A scope review or renew-after-boot cannot renew it, and the authorization is immutable. Nothing here renews or widens it."),
+            AlertKind::OutsideWindow => tr("The time is outside the allowed UTC window of this schedule's scope, so no new run will start. The window only limits new starts: a save begun earlier may still be running or unconfirmed. This is expected, not a failure, but it is not an all-clear, and earlier records are not cleared."),
             AlertKind::Clear => tr("No warning in the local schedule record. This is not a health verdict."),
         },
     }
+}
+
+/// Guidance for a held scope, shown next to its message. A person must assess
+/// it; nothing here reviews, releases, resumes or widens anything.
+fn scope_review_note() -> &'static str {
+    tr("To assess a scope hold: do not start or retry a backup. Compare the last saved slot with what you expect and, if unsure, check the original output first. Then decide yourself why the limit was exceeded. A review never widens the scope and nothing resumes automatically. This panel cannot review, release or resume it.")
 }
 
 /// Compact local attention message for the running monitor. Fixed texts and
@@ -723,6 +799,9 @@ fn show_watch(ui: &mut egui::Ui, watch: &mut Watch) {
         warn_text(ui, seen_message(status.seen));
     } else {
         ui.label(seen_message(status.seen));
+    }
+    if status.seen == Seen::Alert(AlertKind::ScopeHeld) {
+        ui.label(scope_review_note());
     }
     if status.seen != Seen::Unreadable && status.missed > 0 {
         ui.label(trf("Missed slots in total: {n}", &[("n", &status.missed)]));

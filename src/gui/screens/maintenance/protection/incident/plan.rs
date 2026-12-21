@@ -37,6 +37,16 @@ pub(super) enum Note {
     PreviewHeld,
     /// Phase PolicyChanged.
     PolicyChanged,
+    /// Phase ScopeHeld: a cap was exceeded before a run or after a recorded
+    /// save. Never read as "nothing was saved".
+    ScopeHeld,
+    /// A held scope needs a person's own assessment; no automatic action and
+    /// no widening.
+    ScopeReview,
+    /// The scoped time limit has expired: nothing new runs.
+    ScopeExpired,
+    /// The time is outside the allowed window: a notice, not a failure.
+    OutsideWindow,
     /// A clock or restart problem in the record or right now.
     ClockTrouble,
     /// A lock exists.
@@ -76,6 +86,8 @@ impl Note {
                 | Self::CountCaveat
                 | Self::CountMissing
                 | Self::NothingRecorded
+                | Self::ScopeReview
+                | Self::OutsideWindow
                 | Self::OriginalReturns
                 | Self::KeepAsIs
                 | Self::FullIds
@@ -105,6 +117,12 @@ pub(super) enum Check {
     RecordAndKey,
     /// A new destination gets its own approval later.
     NewDestination,
+    /// A scope hold is not read as "nothing was saved".
+    ScopeNotNothing,
+    /// The scope hold is assessed by the person, not cleared by widening it.
+    ScopeAssess,
+    /// An expired scope is not read as protection of new data.
+    ScopeInactive,
 }
 
 impl Check {
@@ -128,9 +146,33 @@ pub(super) fn newer_attempt(facts: &Facts) -> bool {
     }
 }
 
+/// A clock reading that cannot be trusted. The scoped observations (window
+/// open, outside the window, expired) are trusted times, not clock failures.
+fn clock_untrusted(clock: Clock) -> bool {
+    match clock {
+        Clock::Current | Clock::WindowOpen | Clock::OutsideWindow | Clock::Expired => false,
+        Clock::Backwards | Clock::BootChanged | Clock::Unavailable => true,
+    }
+}
+
+/// The scope is held for human review (a cap was exceeded).
+fn scope_held(facts: &Facts) -> bool {
+    facts.checkpoint.phase == Phase::ScopeHeld
+}
+
+/// The scoped time limit has expired as observed now.
+fn scope_expired(facts: &Facts) -> bool {
+    facts.checkpoint.clock == Clock::Expired
+}
+
+/// The time now is outside the allowed window.
+fn outside_window(facts: &Facts) -> bool {
+    facts.checkpoint.clock == Clock::OutsideWindow
+}
+
 /// The record itself, or the clock now, shows a clock or restart problem.
 fn clock_trouble(facts: &Facts) -> bool {
-    facts.checkpoint.clock != Clock::Current
+    clock_untrusted(facts.checkpoint.clock)
         || matches!(
             facts.checkpoint.phase,
             Phase::ClockBackwards | Phase::BootChanged | Phase::ClockUnavailable
@@ -152,6 +194,7 @@ fn record_headline(facts: &Facts) -> Headline {
     } else if facts.checkpoint.phase != Phase::Ready
         || clock_trouble(facts)
         || newer_attempt(facts)
+        || scope_expired(facts)
         || facts.lock != Lock::NoneObserved
     {
         Headline::Attention
@@ -180,16 +223,27 @@ pub(super) fn notes(evidence: &Evidence) -> Vec<Note> {
 /// Notes that come from a record that was read.
 fn record_notes(facts: &Facts, out: &mut Vec<Note>) {
     if uncertain(facts) {
+        // An unconfirmed run is first. Scope and window information stays
+        // secondary and never suggests a retry.
         out.push(Note::Unconfirmed);
         if clock_trouble(facts) {
             out.push(Note::RestartKeepsUncertain);
         }
+        scope_time_notes(facts, out);
     } else {
         match facts.checkpoint.phase {
             Phase::Preparing => out.push(Note::Preparing),
             Phase::PreviewFailed => out.push(Note::PreviewHeld),
             Phase::PolicyChanged => out.push(Note::PolicyChanged),
-            _ => {}
+            Phase::ScopeHeld => out.extend([Note::ScopeHeld, Note::ScopeReview]),
+            // Intent and Uncertain were handled above; clock phases have the
+            // clock note below.
+            Phase::Ready
+            | Phase::Intent
+            | Phase::Uncertain
+            | Phase::ClockBackwards
+            | Phase::BootChanged
+            | Phase::ClockUnavailable => {}
         }
         if newer_attempt(facts) {
             out.push(Note::NewerAttempt);
@@ -197,6 +251,7 @@ fn record_notes(facts: &Facts, out: &mut Vec<Note>) {
         if clock_trouble(facts) {
             out.push(Note::ClockTrouble);
         }
+        scope_time_notes(facts, out);
         if record_headline(facts) == Headline::Quiet {
             out.push(Note::NothingRecorded);
         }
@@ -210,6 +265,16 @@ fn record_notes(facts: &Facts, out: &mut Vec<Note>) {
         Count::NotRequested => {}
         Count::Unavailable => out.push(Note::CountMissing),
         Count::Objects(_) => out.push(Note::CountCaveat),
+    }
+}
+
+/// Expired scope and outside-window notes. Only the time observation; the held
+/// scope has its own notes.
+fn scope_time_notes(facts: &Facts, out: &mut Vec<Note>) {
+    if scope_expired(facts) {
+        out.push(Note::ScopeExpired);
+    } else if outside_window(facts) {
+        out.push(Note::OutsideWindow);
     }
 }
 
@@ -228,6 +293,14 @@ pub(super) fn checks(evidence: &Evidence) -> Vec<Check> {
         out.push(Check::NoNewRun);
     }
     out.push(Check::KeepAsIs);
+    if let Evidence::Record(facts) = evidence {
+        if scope_held(facts) {
+            out.extend([Check::ScopeNotNothing, Check::ScopeAssess]);
+        }
+        if scope_expired(facts) {
+            out.push(Check::ScopeInactive);
+        }
+    }
     if matches!(evidence, Evidence::Unavailable) {
         out.push(Check::OriginalKept);
     }
