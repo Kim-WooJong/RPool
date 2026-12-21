@@ -63,6 +63,7 @@ pub(crate) fn show(
         POOL_DEFAULTS => pool_defaults(ui, state),
         _ => {
             general(ui, state);
+            state.updates.show(ui);
             super::diagnostics_export::show(ui, state, task);
         }
     });

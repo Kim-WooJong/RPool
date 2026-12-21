@@ -1,10 +1,7 @@
-# Builds RPool for each OS and attaches the archives to a GitHub release.
-#
-# - Pushing a tag `vX.Y.Z` builds that tag and publishes its release.
-#   (GitHub sends no tag events when more than three tags are pushed at once,
-#   so a bulk `git push --tags` does not start a build per old tag.)
-# - "Run workflow" (Actions tab) builds an existing tag with this workflow,
-#   e.g. a tag created before this file existed.
+# Signed RPool 2.x stable releases. The environment must independently
+# allow the exact reviewed tag and require a human reviewer. No signing
+# credential in checkout, builds, tests, artifacts or the publishing job.
+# Keep the engine format and minimum compatible with the original launcher.
 name: release
 
 on:
@@ -13,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and release (e.g. v2.12.0)"
+        description: "Existing qualified stable tag; select the same tag as workflow ref"
         required: true
 
 permissions:
@@ -22,6 +19,7 @@ permissions:
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
+  MINIMUM_TAG: v2.32.1
 
 jobs:
   qualification:
@@ -29,11 +27,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.q.outputs.sha }}
+      update_public_key: ${{ steps.u.outputs.update_public_key }}
     permissions:
       contents: read
       actions: read
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         id: q
         with:
           script: |
@@ -48,6 +47,8 @@ jobs:
             }
             if (object.type !== 'commit') throw new Error('Tag must resolve to a commit.');
             const sha = object.sha;
+            const latest = (await github.rest.repos.getLatestRelease({owner, repo})).data.tag_name;
+            if (!/^v2\./.test(latest)) throw new Error('Unexpected stable release line; review before publication.');
             const response = await github.rest.actions.listWorkflowRunsForRepo({owner, repo, event: 'push', per_page: 100});
             const runs = response.data.workflow_runs.filter(r =>
               r.head_sha === sha &&
@@ -61,6 +62,23 @@ jobs:
             }
             core.setOutput('sha', sha);
             core.info('Qualified ' + sha + ' by ' + runs[0].html_url);
+
+      - name: Require a pinned v2 publisher and the qualified tag
+        id: u
+        shell: bash
+        env:
+          CONFIGURED_PUBLIC_KEY: ${{ vars.RPOOL_UPDATE_PUBLIC_KEY_V2 }}
+          VERIFIED_COMMIT: ${{ steps.q.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == Kim-WooJong/RPool && "$GITHUB_REF" == "refs/tags/$TAG" && "$GITHUB_SHA" == "$VERIFIED_COMMIT" ]]
+          [[ "$TAG" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [ "$(printf '%s\n' "$MINIMUM_TAG" "$TAG" | sort -V | head -n 1)" = "$MINIMUM_TAG" ]
+          [[ "$CONFIGURED_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Missing or invalid v2 publisher.'; exit 1; }
+          pin=$(printf '%s' "$CONFIGURED_PUBLIC_KEY" | xxd -r -p | sha256sum | cut -d ' ' -f 1)
+          [ "$pin" = "62efab7487a85cf8f626c044fdd49fbd0a7245550ef31778c051927624606f5a" ] || { echo '::error::Unexpected v2 publisher.'; exit 1; }
+          echo "update_public_key=$CONFIGURED_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
+
   build:
     needs: qualification
     name: build ${{ matrix.target }}
@@ -75,7 +93,7 @@ jobs:
           - { os: macos-15, target: x86_64-apple-darwin, name: macos-x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.qualification.outputs.sha }}
           persist-credentials: false
@@ -85,6 +103,30 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
+
+      # Stable builds embed the reviewed key and their exact tag.
+      - name: Release identity
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          UPDATE_PUBLIC_KEY: ${{ needs.qualification.outputs.update_public_key }}
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rpool") | .version' | tr -d '\r')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not equal v + CARGO_PKG_VERSION (v$version); publication refused."
+            exit 1
+          fi
+          case "$MATRIX_NAME" in
+            linux-x86_64|macos-arm64|macos-x86_64|windows-x86_64) ;;
+            *) echo "::error::Unsupported update target $MATRIX_NAME."; exit 1 ;;
+          esac
+          echo "RPOOL_RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          if ! [[ "$UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Update public key is malformed; publication refused."
+            exit 1
+          fi
+          echo "RPOOL_UPDATE_PUBLIC_KEY=$UPDATE_PUBLIC_KEY" >> "$GITHUB_ENV"
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -97,10 +139,6 @@ jobs:
       - name: WinFsp SDK
         if: runner.os == 'Windows'
         run: choco install winfsp -y --no-progress
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
 
       - name: Build
         shell: bash
@@ -115,7 +153,10 @@ jobs:
 
       - name: Package
         shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
         run: |
+          set -euo pipefail
           dir="rpool-${TAG}-${{ matrix.name }}"
           mkdir "$dir"
           bin="target/${{ matrix.target }}/release"
@@ -124,7 +165,33 @@ jobs:
           else
             cp "$bin/rpool" "$bin/rpool-gui" "$dir/"
           fi
-          cp README.md LICENSE "$dir/" 2>/dev/null || cp README.md "$dir/"
+          cp README.md LICENSE "$dir/"
+          # Marks an official signed-update install; fixed ASCII + LF.
+          printf 'rpool-runtime-v1\n' > "$dir/rpool-update.lock"
+          if [ "$(od -An -v -tx1 "$dir/rpool-update.lock" | tr -d ' \n\r')" != 72706f6f6c2d72756e74696d652d76310a ]; then
+            echo "::error::rpool-update.lock content is wrong."
+            exit 1
+          fi
+          # The raw main engine (not the launcher), byte-identical to the archive.
+          engine="$bin/rpool"
+          if [ "$RUNNER_OS" = Windows ]; then engine="$bin/rpool.exe"; fi
+          mkdir update-bin
+          cp "$engine" "update-bin/rpool-update-v1-${TAG}-${MATRIX_NAME}.bin"
+          cmp "$engine" "update-bin/rpool-update-v1-${TAG}-${MATRIX_NAME}.bin"
+          if [ "$RUNNER_OS" != Windows ]; then
+            chmod 755 "$dir" "$dir/rpool" "$dir/rpool-gui"
+            chmod 644 "$dir/rpool-update.lock"
+          fi
+          # Exercise the real engine and shared lease on native build hosts.
+          # A cross-compiled copy is verified as bytes, not executed.
+          case "$MATRIX_NAME:$RUNNER_ARCH" in
+            linux-x86_64:X64|windows-x86_64:X64|macos-arm64:ARM64|macos-x86_64:X64)
+              installed="$dir/rpool"
+              if [ "$RUNNER_OS" = Windows ]; then installed+=.exe; fi
+              "$installed" --version | tr -d '\r' | grep -Fx "rpool ${TAG#v}"
+              echo "Native release start verified: $MATRIX_NAME" ;;
+            *) echo "Cross-compiled package, no native start: $MATRIX_NAME" ;;
+          esac
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -tzip "$dir.zip" "$dir" >/dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
@@ -133,26 +200,149 @@ jobs:
             echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rpool-update-bin-${{ matrix.name }}
+          path: update-bin/
+          if-no-files-found: error
+
+  # Signs the four raw engines. No checkout: nothing from the repository runs
+  # here, the token has no permissions, and only the signing step sees the key.
+  sign_update:
+    needs: [qualification, build]
+    name: sign update engines
+    runs-on: ubuntu-latest
+    environment: rpool-update-signing-v2
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: rpool-update-bin-*
+          path: update
+          merge-multiple: true
+
+      - name: Sign
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY: ${{ needs.qualification.outputs.update_public_key }}
+          RPOOL_UPDATE_SIGNING_KEY: ${{ secrets.RPOOL_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          set +x
+          signing_pem=${RPOOL_UPDATE_SIGNING_KEY:?Missing protected v2 signing key}
+          unset RPOOL_UPDATE_SIGNING_KEY
+          die() { echo "::error::$1 Publication refused."; exit 1; }
+          names=(linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64)
+          minimum="$MINIMUM_TAG"
+          [[ "$TAG" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Signing is only for stable v2.X.Y tags."
+          [[ "$UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]] || die "Update public key is malformed."
+          work="$(mktemp -d "$RUNNER_TEMP/sign.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%b' "$(printf '302a300506032b6570032100%s' "$UPDATE_PUBLIC_KEY" | sed 's/../\\x&/g')" > "$work/pub.der"
+          openssl pkey -pubin -inform DER -in "$work/pub.der" -out "$work/pub.pem" || die "Update public key is not an Ed25519 key."
+          printf '%s\n' "$signing_pem" | openssl pkey -pubout -outform DER -out "$work/derived.der" 2>/dev/null || die "Signing key cannot be read."
+          cmp -s "$work/derived.der" "$work/pub.der" || die "Signing key is not the Ed25519 key for RPOOL_UPDATE_PUBLIC_KEY."
+          expected=""
+          for name in "${names[@]}"; do expected+="rpool-update-v1-${TAG}-${name}.bin"$'\n'; done
+          [ "$(cd update && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"$'\n' = "$(printf '%s' "$expected" | LC_ALL=C sort)"$'\n' ] || die "Expected exactly the four update engines."
+          expires=$(( $(date -u +%s) + 90 * 86400 ))
+          mkdir proof
+          for name in "${names[@]}"; do
+            bin="update/rpool-update-v1-${TAG}-${name}.bin"
+            [ -f "$bin" ] && [ ! -L "$bin" ] || die "$bin is not a regular file."
+            size="$(stat -c %s -- "$bin")"
+            [[ "$size" =~ ^[1-9][0-9]*$ ]] && [ "$size" -le 268435456 ] || die "$bin has an unsupported size."
+            sha="$(sha256sum -- "$bin" | cut -d ' ' -f 1)"
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "Cannot hash $bin."
+            printf 'RPOOL-UPDATE-V1\n%s\n%s\n%s\n%s\n%s\n%s\n' "$TAG" "$name" "$size" "$sha" "$expires" "$minimum" > "$work/msg"
+            rm -f -- "$work/sig"
+            openssl pkeyutl -sign -inkey <(printf '%s\n' "$signing_pem") -rawin -in "$work/msg" -out "$work/sig" </dev/null 2>/dev/null || die "Signing $name failed."
+            [ "$(stat -c %s -- "$work/sig")" = 64 ] || die "Signature for $name has the wrong size."
+            openssl pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$work/msg" -sigfile "$work/sig" >/dev/null || die "Signature for $name does not verify."
+            sig="$(od -An -v -tx1 "$work/sig" | tr -d ' \n')"
+            [[ "$sig" =~ ^[0-9a-f]{128}$ ]] || die "Signature for $name cannot be encoded."
+            { cat "$work/msg"; printf '%s\n' "$sig"; } > "proof/rpool-update-v1-${TAG}-${name}.proof"
+          done
+          unset signing_pem
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rpool-update-proof
+          path: proof/
+          if-no-files-found: error
 
   release:
-    needs: [qualification, build]
+    needs: [qualification, build, sign_update]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.qualification.outputs.sha }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+
+      # Re-verifies the signed engine of every platform before
+      # checksumming; uses only the public key.
+      - name: Check update assets
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY: ${{ needs.qualification.outputs.update_public_key }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          die() { echo "::error::$1 Publication refused."; exit 1; }
+          bins=(dist/*.bin)
+          proofs=(dist/*.proof)
+          [[ "$TAG" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Signing is only for stable v2.X.Y tags."
+          [[ "$UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]] || die "Update public key is malformed."
+          [ "${#bins[@]}" -eq 4 ] && [ "${#proofs[@]}" -eq 4 ] || die "Expected exactly four update engines and four proofs."
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%b' "$(printf '302a300506032b6570032100%s' "$UPDATE_PUBLIC_KEY" | sed 's/../\\x&/g')" > "$work/pub.der"
+          openssl pkey -pubin -inform DER -in "$work/pub.der" -out "$work/pub.pem" || die "Update public key is not an Ed25519 key."
+          now="$(date -u +%s)"
+          [ "$(find dist -mindepth 1 -maxdepth 1 | wc -l)" -eq 12 ] || die "Unexpected release asset count."
+          printf 'rpool-runtime-v1\n' > "$work/marker"
+          for name in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
+            bin="dist/rpool-update-v1-${TAG}-${name}.bin"
+            proof="dist/rpool-update-v1-${TAG}-${name}.proof"
+            [ -f "$bin" ] && [ ! -L "$bin" ] && [ -f "$proof" ] && [ ! -L "$proof" ] || die "Update assets for $name are missing."
+            folder="rpool-${TAG}-${name}"
+            if [ "$name" = windows-x86_64 ]; then
+              unzip -p "dist/$folder.zip" "$folder/rpool.exe" | cmp - "$bin"
+              unzip -p "dist/$folder.zip" "$folder/rpool-update.lock" | cmp - "$work/marker"
+            else
+              tar -xOzf "dist/$folder.tar.gz" "$folder/rpool" | cmp - "$bin"
+              tar -xOzf "dist/$folder.tar.gz" "$folder/rpool-update.lock" | cmp - "$work/marker"
+            fi
+            size="$(stat -c %s -- "$bin")"
+            [ "$size" -ge 1 ] && [ "$size" -le 268435456 ] || die "$bin has an unsupported size."
+            sha="$(sha256sum -- "$bin" | cut -d ' ' -f 1)"
+            mapfile -t lines < "$proof"
+            [ "${#lines[@]}" -eq 8 ] || die "Proof for $name is malformed."
+            expires="${lines[5]}"
+            sig="${lines[7]}"
+            [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] && [ "$expires" -gt "$now" ] && [ "$expires" -le $(( now + 90 * 86400 + 3600 )) ] || die "Proof for $name has a bad expiry."
+            [[ "$sig" =~ ^[0-9a-f]{128}$ ]] || die "Proof for $name has a malformed signature."
+            printf 'RPOOL-UPDATE-V1\n%s\n%s\n%s\n%s\n%s\n%s\n' "$TAG" "$name" "$size" "$sha" "$expires" "$MINIMUM_TAG" > "$work/msg"
+            { cat "$work/msg"; printf '%s\n' "$sig"; } > "$work/expected"
+            cmp -s "$work/expected" "$proof" || die "Proof for $name does not match its engine."
+            printf '%b' "$(printf '%s' "$sig" | sed 's/../\\x&/g')" > "$work/sig"
+            openssl pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$work/msg" -sigfile "$work/sig" >/dev/null || die "Proof for $name does not verify."
+          done
 
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
@@ -171,7 +361,7 @@ jobs:
           ' CHANGELOG.md > RELEASE_NOTES.md
 
       - name: Recheck immutable tag identity before publication
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           QUALIFIED_SHA: ${{ needs.qualification.outputs.sha }}
         with:
@@ -188,8 +378,14 @@ jobs:
             if (object.type !== 'commit') throw new Error('Tag must resolve to a commit.');
             const sha = object.sha;
             if (sha !== process.env.QUALIFIED_SHA) throw new Error('Tag changed after qualification; publication refused.');
+            const latest = (await github.rest.repos.getLatestRelease({owner, repo})).data.tag_name;
+            if (!/^v2\./.test(latest)) throw new Error('Stable line changed after qualification.');
+            try {
+              await github.rest.repos.getReleaseByTag({owner, repo, tag});
+              throw new Error('Release already exists; refusing replacement.');
+            } catch (error) { if (error.status !== 404) throw error; }
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ needs.qualification.outputs.sha }}
@@ -197,4 +393,6 @@ jobs:
           prerelease: ${{ contains(env.TAG, '-') }}
           make_latest: ${{ contains(env.TAG, '-') && 'false' || 'true' }}
           body_path: RELEASE_NOTES.md
+          fail_on_unmatched_files: true
+          overwrite_files: false
           files: dist/*

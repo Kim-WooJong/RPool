@@ -137,6 +137,7 @@ impl RpoolGui {
             state.page = Page::Drive;
         }
         super::i18n::set_language(state.settings.language);
+        state.updates.start(from_login);
         let mut usage = UsageRefresh::default();
         usage.start(state.settings.rclone.clone(), state.settings.workers);
         Self {
@@ -420,6 +421,17 @@ impl eframe::App for RpoolGui {
         // Keep draining child output and handling completion while hidden,
         // instead of leaving the whole backlog for the first restored frame.
         self.poll_background();
+        // A mounted but idle drive can remain open for weeks. It prevents
+        // activation via the runtime lease, not a small scheduled check.
+        let now = crate::utils::now_unix();
+        let defer_update = self.task.is_running() || self.input_job() || self.usage.is_running()
+            || self.login_due.is_some() || self.quitting
+            || self.state.monitoring.mounts.iter().any(|m| {
+                m.busy_seconds(now).is_some() || m.status.as_ref().is_some_and(|s| {
+                    s.matches_mount(&m.entry, now) && (s.queue.pending_files > 0 || s.queue.pending_bytes > 0)
+                })
+            });
+        self.state.updates.tick(ctx, defer_update);
         self.handle_tray(ctx);
         // A close request can also arrive while minimized or hidden, without `ui`.
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -516,6 +528,7 @@ impl eframe::App for RpoolGui {
                 });
             });
         self.rclone_banner.show(ui);
+        self.state.updates.banner(ui);
         self.state
             .inventory
             .drive

@@ -188,6 +188,25 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ci-winfsp-smoke.ps1
+      - name: Disposable signed updater qualification
+        shell: bash
+        timeout-minutes: 12
+        env:
+          RPOOL_UPDATER_QA: disposable
+          # Public test vector from proof.rs, scoped to this non-distributed test only.
+          RPOOL_UPDATE_PUBLIC_KEY: '2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "rpool") | .version' | tr -d '\r')
+          export RPOOL_RELEASE_TAG="v$version"
+          cargo test --release --locked --bin rpool-gui qualification::signed_update_cycle -- --ignored --exact --test-threads=1 --nocapture | tee target/updater-cycle.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' target/updater-cycle.log
+          if ! grep -Fq 'RPOOL-UPDATER-QUALIFICATION: PASS activation=verified' target/updater-cycle.log; then
+            test "$RUNNER_OS" = Windows
+            grep -F 'RPOOL-UPDATER-QUALIFICATION: PARTIAL activation=refused-elevated-windows independent-checks=verified' target/updater-cycle.log
+            echo '::notice::Elevated Windows activation was refused. Non-elevated replacement was not exercised.'
+          fi
       - name: Preserve bounded smoke diagnostics
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4

@@ -22,6 +22,8 @@ mod task;
 mod theme;
 /// Tray icon: closing the window keeps mounts running (Windows/macOS).
 mod tray;
+/// Operator opt-in and background update checks, independent of pool jobs.
+mod updates;
 /// Background provider discovery and usage refresh.
 mod usage_refresh;
 /// Reusable UI pieces (status badges, capacity bars, banners, task console).

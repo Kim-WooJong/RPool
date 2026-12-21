@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.32.1 — 2026-12-22
+
+- **Optional automatic updates only.** In Settings → General → Software updates, choose Off (default), notifications or automatic staging. The GUI checks the public release catalog when idle, normally once a day. No pool credentials or pool data are sent.
+- **Install this release manually once.** Extract the complete platform archive into a new, private, writable local folder. Keep `rpool`, `rpool-gui` and `rpool-update.lock` together. Do not install individual `.bin` or `.proof` files; they are updater inputs. [Installation and recovery](https://github.com/Kim-WooJong/RPool/blob/v2.32.1/docs/UPDATES.md).
+- **Future compatible 2.x releases:** verify the publisher signature, version, target, expiry, length and SHA-256. Staging never stops a running mount. Close all managed processes normally and reopen with `rpool-gui` to apply the verified engine. A major upgrade still requires manual installation.
+
 ## 2.32.0 — 2026-12-21
 
 - **One file, many locations.** Create [shared file links](https://github.com/Kim-WooJong/RPool/blob/v2.32.0/docs/FILE_LINKS.md) in Explorer. Follow a file across ordinary published edits and supported file or folder moves, or keep a link fixed to one revision. Moving or removing a link changes only metadata, not the original. An uncertain history, conflicting heads or deletion followed by re-creation never authorizes guessing by name or hash. Links are not backups or OS shortcuts.

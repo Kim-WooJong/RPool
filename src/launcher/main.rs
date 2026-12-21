@@ -8,6 +8,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![warn(clippy::missing_docs_in_private_items)]
 
+/// Offline verification and engine activation only; the launcher has no downloader.
+mod apply;
+#[cfg(test)]
+mod qualification;
+#[path = "../update/disk.rs"]
+mod disk;
+#[path = "../update/proof.rs"]
+mod proof;
+#[path = "../update/state.rs"]
+mod state;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -69,7 +80,7 @@ fn show_error(text: &str) {
 }
 
 fn main() -> ExitCode {
-    match start() {
+    match apply::start(start) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             show_error(&error);

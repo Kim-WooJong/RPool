@@ -95,8 +95,9 @@ macro_rules! table {
     };
 }
 /// Translation areas compiled into the binary (see `table!`).
-const TABLES: [(&str, [&str; 3]); 26] = [
+const TABLES: [(&str, [&str; 3]); 27] = [
     table!("links"),
+    table!("updates"),
     table!("assistant"),
     table!("organize"),
     table!("organize_actions"),

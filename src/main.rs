@@ -108,10 +108,13 @@ mod remote_root;
 mod speedtest;
 /// Storage backends, readers/writers and provider admin.
 mod storage;
+/// Opt-in, signed updates staged by the GUI and applied by the launcher.
+mod update;
 /// Small shared helpers (file I/O, hashing, durable writes, time).
 mod utils;
 
 fn main() -> anyhow::Result<std::process::ExitCode> {
+    let _installation = update::guard()?;
     // Stops this process's shared rclone read daemons when main returns.
     let _rclone_daemons = storage::rclone::DaemonShutdownGuard;
     let argv = std::env::args_os().collect::<Vec<_>>();

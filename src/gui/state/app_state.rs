@@ -22,6 +22,8 @@ pub(crate) struct GuiState {
     pub(crate) maintenance_section: MaintenanceSection,
     /// Settings saved between runs (`gui::settings`).
     pub(crate) settings: GuiSettings,
+    /// This installation's update status, never part of a portable profile.
+    pub(crate) updates: crate::gui::updates::Panel,
     /// Overview page data.
     pub(crate) dashboard: DashboardData,
     /// Files › Library (archive inventory and drive view).
@@ -106,6 +108,7 @@ impl GuiState {
             storage_section: StorageSection::default(),
             maintenance_section: MaintenanceSection::default(),
             dashboard: DashboardData::load(),
+            updates: Default::default(),
             settings,
             inventory: InventoryForm::default(),
             upload: UploadForm::for_pools(&pool_names),
