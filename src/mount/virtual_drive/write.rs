@@ -18,6 +18,21 @@ impl VirtualDrive {
     }
     /// [`Self::begin_intent`] for a write whose editor saw `visible`.
     pub(crate) fn begin_observed(&self, path: &str, visible: Option<&Revision>) -> Result<Intent> {
+        // Observing a vacant peer slot is a create, not an edit of a previous
+        // occupant. Order it after the deletion (including a move departure),
+        // never after an unobserved live head. Preserve older editors' bases.
+        if visible.is_none() && !self.pool_sync_roots.is_empty() {
+            valid_path(path)?;
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("namespace lock poisoned"))?;
+            if state.version == 6 {
+                let ancestry = Self::selected_ancestry(&state, path, None)?;
+                drop(state);
+                return self.begin_based(path, None, &ancestry);
+            }
+        }
         self.begin_intent(path, visible)
     }
     /// Begins a write to `path`: records the edit base (recorded base, the

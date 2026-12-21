@@ -6,8 +6,16 @@ const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc
 
 fn filled() -> Inputs {
     let mut inputs = Inputs::default();
-    inputs.key_file = "/keys/this-pc.key".into();
-    inputs.workspace = "/data/workspace".into();
+    inputs.key_file = if cfg!(windows) {
+        r"C:\keys\this-pc.key"
+    } else {
+        "/keys/this-pc.key"
+    }.into();
+    inputs.workspace = if cfg!(windows) {
+        r"C:\data\workspace"
+    } else {
+        "/data/workspace"
+    }.into();
     inputs.pool = " pool-a ".into();
     inputs.folder = "Projects/Plans".into();
     inputs.peer_key = KEY.into();

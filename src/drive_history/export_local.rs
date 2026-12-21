@@ -284,6 +284,9 @@ impl LocalRoot {
         name: &str,
         write: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
         // A chosen shared folder is never asked to host an empty staging
         // directory that another account could swap before the pin is taken.
         let (private_dir, private) = self.protected_staging()?;
@@ -291,8 +294,25 @@ impl LocalRoot {
         write(temp.as_file_mut())?;
         temp.as_file().sync_all()?;
         self.check_path()?;
-        temp.persist_noclobber(self.path.join(name))
-            .map_err(|error| error.error)?;
+        // This file was created with FILE_ATTRIBUTE_NORMAL, not TEMPORARY.
+        // tempfile's persist resets the attributes and would unseal a read-only
+        // file. Keep the protected handle open and move without copy or replace.
+        let wide = |path: &Path| -> io::Result<Vec<u16>> {
+            let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            units.push(0);
+            Ok(units)
+        };
+        let from = wide(temp.path())?;
+        let to = wide(&self.path.join(name))?;
+        // SAFETY: both names are NUL-terminated under pinned same-volume roots.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        temp.disable_cleanup(true);
+        drop(temp);
         drop(private);
         drop(private_dir);
         Ok(())
